@@ -1526,20 +1526,25 @@ void TestIndexPressureHysteresis() {
     src.trackpad_touch = true;
     src.trackpad_force = 0.8f;
     src.grip_force = 0.0f;
-    EXPECT_TRUE(map(left, 1010).system_button == 0);
+    const auto idle = map(left, 1010);
+    EXPECT_TRUE(idle.system_button == 0 && idle.grip == 0 && (idle.buttons & PIB_BTN_GRIP) == 0);
     EXPECT_TRUE(map(left, 1310).system_button == 0);
     src.trackpad_force = 0.20f;
     EXPECT_TRUE(map(left, 1320).system_button == 0);
     src.trackpad_force = 0.24f;
+    src.grip_force = 0.12f;
+    const auto preload = map(left, 1325);
+    EXPECT_TRUE(preload.grip == 71 && preload.grip < 217 && (preload.buttons & PIB_BTN_GRIP) == 0);
     src.grip_force = 0.14f;
     auto light = map(left, 1330);
     EXPECT_TRUE(light.system_button == 0 && light.touches == PIB_TOUCH_THUMBREST);
-    EXPECT_TRUE((light.buttons & PIB_BTN_GRIP) == 0 && light.grip == pib_encode_unit(0.14f));
+    EXPECT_TRUE((light.buttons & PIB_BTN_GRIP) == 0 && light.grip == 92);
 
     src.trackpad_force = 0.25f;
     src.grip_force = 0.15f;
     auto down = map(left, 1400);
     EXPECT_TRUE(down.system_button == 0 && (down.buttons & PIB_BTN_GRIP) != 0);
+    EXPECT_TRUE(down.grip >= 243 && down.grip < 255); // VD's strict > 0.95 threshold
     EXPECT_TRUE((down.buttons & (PIB_BTN_APP | PIB_BTN_TOUCHPAD | PIB_BTN_HOME)) == 0);
     src.trackpad_force = 0.22f;
     src.grip_force = 0.10f;
@@ -1548,11 +1553,18 @@ void TestIndexPressureHysteresis() {
     auto other = map(right, 1600, true);
     EXPECT_TRUE(held.system_button == 1 && (held.buttons & PIB_BTN_GRIP) != 0);
     EXPECT_TRUE(other.system_button == 0 && (other.buttons & PIB_BTN_GRIP) == 0);
+    EXPECT_TRUE(held.grip >= 243 && held.grip < down.grip && other.grip == 51);
     EXPECT_TRUE(map(left, 2700).system_button == 1); // sustained Home, not a pulse
     EXPECT_TRUE(map(right, 2700, true).system_button == 0);
+    src.grip_force = 0.50f;
+    const auto full = map(left, 2705);
+    EXPECT_TRUE(full.grip == 255 && (full.buttons & PIB_BTN_GRIP) != 0);
+    src.grip_force = 0.051f;
+    const auto almost_up = map(left, 2709);
+    EXPECT_TRUE(almost_up.grip == 246 && (almost_up.buttons & PIB_BTN_GRIP) != 0);
     src.grip_force = 0.05f;
     auto up = map(left, 2710);
-    EXPECT_TRUE(up.system_button == 0 && (up.buttons & PIB_BTN_GRIP) == 0);
+    EXPECT_TRUE(up.system_button == 0 && up.grip == 0 && (up.buttons & PIB_BTN_GRIP) == 0);
     src.grip_force = 2.0f;
     EXPECT_TRUE(map(left, 2720).grip == 255);
     EXPECT_TRUE(map(left, 2919).system_button == 0);
@@ -1566,12 +1578,15 @@ void TestIndexPressureHysteresis() {
     src.grip_force = 0.10f;
     src.serial = "replacement";
     auto replaced = map(left, 3150);
-    EXPECT_TRUE(replaced.system_button == 0 && replaced.buttons == 0);
+    EXPECT_TRUE(replaced.system_button == 0 && replaced.buttons == 0 && replaced.grip == 0);
+    const auto replacement_preload = map(left, 3151);
+    EXPECT_TRUE(replacement_preload.grip == 51 && (replacement_preload.buttons & PIB_BTN_GRIP) == 0);
     src.trackpad_force = src.grip_force = 1.0f;
     EXPECT_TRUE(map(left, 3160).system_button == 0);
     EXPECT_TRUE(map(left, 3360).system_button == 1);
     src.connected = false;
-    EXPECT_TRUE(map(left, 3370).buttons == 0 && !left.recenter_since_ms &&
+    const auto disconnected = map(left, 3370);
+    EXPECT_TRUE(disconnected.buttons == 0 && disconnected.grip == 0 && !left.recenter_since_ms &&
                 !left.trackpad_pressed && !left.grip_pressed);
     src.connected = true;
     src.trackpad_force = 0.22f;

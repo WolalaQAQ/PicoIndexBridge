@@ -24,6 +24,8 @@ constexpr float kPadPress = 0.25f;
 constexpr float kPadRelease = 0.20f;
 constexpr float kGripPress = 0.15f;
 constexpr float kGripRelease = 0.05f;
+constexpr float kGripFullForce = 0.50f;
+constexpr float kGripHeldMin = 0.965f;
 constexpr uint64_t kSinglePressMs = 400;
 constexpr uint64_t kLongPressMs = 450;
 constexpr uint64_t kDoubleClickGapMs = 320;
@@ -121,7 +123,9 @@ PibControllerHand MapIndexToPicoHand(const LighthouseControllerSample& src,
         out.stick_x = out.stick_y = out.pad_x = out.pad_y = 128;
         return out;
     }
-    if (input_state.serial != src.serial) {
+    const bool serial_changed = input_state.serial != src.serial;
+    const bool replacing_device = serial_changed && !input_state.serial.empty();
+    if (serial_changed) {
         input_state.Reset();
         input_state.serial = src.serial;
     }
@@ -171,7 +175,7 @@ PibControllerHand MapIndexToPicoHand(const LighthouseControllerSample& src,
     // The PICO Menu only exists on the left. Never set the right Capture bit.
     if (now_ms < input_state.menu_until_ms) btns |= is_right ? PIB_BTN_LEFT_MENU_REQUEST : PIB_BTN_APP;
 
-    const float grip = std::clamp(src.grip_force, 0.0f, 1.0f);
+    const float grip = replacing_device ? 0.0f : std::clamp(src.grip_force, 0.0f, 1.0f);
     input_state.grip_pressed = PressureDown(input_state.grip_pressed, grip, kGripPress, kGripRelease);
     input_state.trackpad_pressed = PressureDown(input_state.trackpad_pressed, src.trackpad_force, kPadPress, kPadRelease);
     if (input_state.grip_pressed && input_state.trackpad_pressed) {
@@ -197,7 +201,14 @@ PibControllerHand MapIndexToPicoHand(const LighthouseControllerSample& src,
 
     // Analog channels
     out.trigger = pib_encode_unit(src.trigger);
-    out.grip = pib_encode_unit(grip);
+    // Keep PICO's digital Grip and VD's squeeze/value > 0.95 in the same latch.
+    if (input_state.grip_pressed) {
+        const float strength = (std::min(grip, kGripFullForce) - kGripRelease) / (kGripFullForce - kGripRelease);
+        out.grip = pib_encode_unit(kGripHeldMin + (1.0f - kGripHeldMin) * strength);
+    } else if (grip > kGripRelease) {
+        const float strength = (grip - kGripRelease) / (kGripPress - kGripRelease);
+        out.grip = pib_encode_unit(0.40f * strength);
+    }
     out.stick_x = pib_encode_axis(src.stick_x);
     out.stick_y = pib_encode_axis(src.stick_y);
     out.pad_x = pib_encode_axis(src.trackpad_touch ? src.pad_x : 0.0f);
