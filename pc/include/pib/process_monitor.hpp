@@ -6,6 +6,7 @@ namespace pib {
 struct SteamVrProcessState {
     bool vrserver = false;  // vrserver.exe is running (active SteamVR session)
     bool launcher = false;  // vrstartup.exe or vrmonitor.exe is running (early launch / monitor)
+    bool vrmonitor = false; // Exact vrmonitor.exe state for the status API
 
     bool any() const { return vrserver || launcher; }
 };
@@ -27,7 +28,7 @@ SteamVrProcessState QuerySteamVrProcessViews(Snapshot snapshot, Openable openabl
     SteamVrProcessState state{};
     const auto visit = [&](const wchar_t* name) { return RecordSteamVrProcess(state, name); };
     snapshot(visit);
-    if (!state.vrserver || !state.launcher) openable(visit);
+    if (!state.vrserver || !state.vrmonitor) openable(visit);
     return state;
 }
 

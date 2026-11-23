@@ -45,10 +45,13 @@ struct BridgeConfig {
     // Networking & auth
     std::string headset_ip; // Empty = auto-discover via LAN broadcast
     uint16_t    headset_port = 29755;
+    uint16_t    status_port = 29756; // Loopback HTTP; 0 disables the listener
     std::string token_hex;  // 64-hex shared PSK matching headset /data/adb/pico_index_bridge/token.txt
 
     // Devices & roles
     std::string head_tracker_serial;
+    std::string left_controller_serial;  // Discovered from cached Steam Lighthouse roles
+    std::string right_controller_serial;
     std::vector<std::string> keep_on_serials;          // Never powered off on SteamVR exit (head tracker + controllers)
     std::vector<std::string> body_tracker_serials;     // Explicitly powered off on SteamVR exit (plus any non-allowlisted tracker)
     bool auto_power_off_unknown_trackers_on_exit = true;
@@ -67,8 +70,8 @@ struct BridgeConfig {
     // Power management & timing
     std::vector<BaseStationConfig> base_stations;
     bool     enable_ble_power = true;
-    int      hmd_no_pose_grace_sec = 15;        // Allow a temporary loss of SLAM while heartbeat continues
-    int      bs_sleep_grace_sec = 120;          // Wait before sleeping base stations after all consumers end
+    int      no_pose_grace_sec = 60;            // Allow a temporary loss of SLAM while heartbeat continues
+    int      bs_sleep_grace_sec = 180;          // Wait before sleeping base stations after all consumers end
     int      head_tracker_idle_off_sec = 120;   // Power off head tracker after PICO native ends/goes idle
     int      controller_idle_off_sec = 300;     // Optional idle auto-off for controllers (0 = disabled)
     bool     power_off_body_trackers_on_steamvr_exit = true;
@@ -93,7 +96,8 @@ bool DiscoverOvrBaseStations(std::vector<BaseStationConfig>& out);
 bool DiscoverSpaceSyncMount(MountCalibration& out);
 void DiscoverSteamLighthouseRoles(std::string& head_tracker,
                                   std::vector<std::string>& controllers,
-                                  std::vector<std::string>& trackers);
+                                  std::vector<std::string>& trackers,
+                                  std::string& left_controller, std::string& right_controller);
 
 // Build default config populated from live read-only discovery
 BridgeConfig BuildAutoDiscoveredConfig();

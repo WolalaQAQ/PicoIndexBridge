@@ -25,6 +25,15 @@ bool PowerManager::IsExplicitBodyTracker(const std::string& serial) const {
     return body_tracker_set_.count(serial) > 0;
 }
 
+double PowerManager::NoPoseSeconds(double now_sec) const {
+    return no_pose_since_sec_ ? now_sec - *no_pose_since_sec_ : 0.0;
+}
+
+double PowerManager::BaseStationGraceRemaining(double now_sec) const {
+    return bs_state_ == BaseStationState::GraceCountdown && grace_start_sec_
+        ? std::max(0.0, cfg_.bs_sleep_grace_sec - (now_sec - *grace_start_sec_)) : 0.0;
+}
+
 PowerActions PowerManager::Evaluate(const PowerInputs& in) {
     PowerActions act{};
 
@@ -34,7 +43,9 @@ PowerActions PowerManager::Evaluate(const PowerInputs& in) {
         no_pose_since_sec_ = in.now_sec;
     }
     const bool sustained_no_pose = no_pose_since_sec_ &&
-        in.now_sec - *no_pose_since_sec_ >= cfg_.hmd_no_pose_grace_sec;
+        NoPoseSeconds(in.now_sec) >= cfg_.no_pose_grace_sec;
+    if (!in.headset_reachable || sustained_no_pose) hmd_session_has_pose_ = false;
+    else if (in.hmd_pose_valid) hmd_session_has_pose_ = true;
 
     const bool steamvr_active = in.steamvr_running || in.steamvr_launching;
     if (in.steamvr_running) {
@@ -60,6 +71,7 @@ PowerActions PowerManager::Evaluate(const PowerInputs& in) {
         head_tracker_powered_off_for_sleep_ = false;
         grace_start_sec_.reset();
         controller_activity_sec_.clear();
+        previous_wake_activity_.clear();
         act.want_pico_bridge_active = false;
         act.bs_reason = "steamvr_handoff";
         if (bs_state_ == BaseStationState::UnknownAsleep) {
@@ -97,16 +109,31 @@ PowerActions PowerManager::Evaluate(const PowerInputs& in) {
     auto live_controller = [](const PowerDeviceSnapshot& d) {
         return d.connected && d.is_controller && !d.charging;
     };
+    const auto wake_device = [&](const PowerDeviceSnapshot& d) {
+        return live_controller(d) || (d.connected && !d.charging && d.is_tracker &&
+                                     d.serial == cfg_.head_tracker_serial);
+    };
     std::erase_if(controller_activity_sec_, [&](const auto& entry) {
         return std::none_of(in.devices.begin(), in.devices.end(), [&](const auto& d) {
             return live_controller(d) && d.serial == entry.first;
         });
     });
+    std::erase_if(previous_wake_activity_, [&](const auto& entry) {
+        return std::none_of(in.devices.begin(), in.devices.end(), [&](const auto& d) {
+            return wake_device(d) && d.serial == entry.first;
+        });
+    });
     bool any_active_knuckles = false;
     bool any_nonidle_knuckles = false;
     bool any_optical_tracking = false;
+    bool wake_intent = false;
     for (const auto& d : in.devices) {
         if (!d.connected) continue;
+        if (wake_device(d)) {
+            auto [prev, newly_online] = previous_wake_activity_.try_emplace(d.serial, false);
+            wake_intent |= newly_online || (d.any_button_or_motion && !prev->second);
+            prev->second = d.any_button_or_motion;
+        }
         if (live_controller(d)) {
             any_active_knuckles = true;
             auto activity = controller_activity_sec_.try_emplace(d.serial, in.now_sec).first;
@@ -121,8 +148,8 @@ PowerActions PowerManager::Evaluate(const PowerInputs& in) {
         if (d.tracking_valid) any_optical_tracking = true;
     }
 
-    const bool pico_needs_lh = any_nonidle_knuckles && in.headset_reachable &&
-                              !in.phys_pico_controllers_active && !sustained_no_pose;
+    const bool pico_needs_lh = any_nonidle_knuckles && hmd_session_has_pose_ &&
+                              !in.phys_pico_controllers_active;
 
     act.want_pico_bridge_active = pico_needs_lh;
 
@@ -132,7 +159,7 @@ PowerActions PowerManager::Evaluate(const PowerInputs& in) {
         head_tracker_powered_off_for_sleep_ = false;
         if (bs_state_ == BaseStationState::UnknownAsleep) {
             // Wake base stations immediately on demand!
-            if (cfg_.enable_ble_power && (in.now_sec - last_wake_send_sec_ >= 15.0)) {
+            if (cfg_.enable_ble_power) {
                 act.wake_base_stations = true;
                 last_wake_send_sec_ = in.now_sec;
             }
@@ -147,6 +174,21 @@ PowerActions PowerManager::Evaluate(const PowerInputs& in) {
             last_wake_send_sec_ = in.now_sec;
         }
         return act;
+    }
+
+    // Before wearing the headset, an online/activity edge starts a bounded
+    // grace period. A held button or a device left online cannot renew it.
+    const bool prewear_grace = bs_state_ == BaseStationState::GraceCountdown && grace_reason_ == "prewear_input";
+    if (wake_intent && !hmd_session_has_pose_ && !in.phys_pico_controllers_active &&
+        (bs_state_ == BaseStationState::UnknownAsleep || prewear_grace)) {
+        if (bs_state_ == BaseStationState::UnknownAsleep && cfg_.enable_ble_power) {
+            act.wake_base_stations = true;
+            last_wake_send_sec_ = in.now_sec;
+        }
+        bs_state_ = BaseStationState::GraceCountdown;
+        grace_reason_ = "prewear_input";
+        grace_start_sec_ = in.now_sec;
+        head_tracker_powered_off_for_sleep_ = false;
     }
 
     // 4. Neither SteamVR nor PICO native needs Lighthouse:

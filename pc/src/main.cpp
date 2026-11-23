@@ -21,7 +21,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
-#include <queue>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -35,6 +35,7 @@
 #include "pib/lighthouse_host.hpp"
 #include "pib/power_manager.hpp"
 #include "pib/process_monitor.hpp"
+#include "pib/status_api.hpp"
 #include "pib/udp_bridge.hpp"
 
 namespace {
@@ -138,8 +139,9 @@ const char* TrackerPairName(pib::TrackerPairMode mode) {
 class AsyncBleWorker {
 public:
     AsyncBleWorker(std::unique_ptr<pib::IBaseStationBleController> ctrl,
-                   std::vector<pib::BaseStationConfig> stations)
-        : ctrl_(std::move(ctrl)), stations_(std::move(stations)) {
+                   std::vector<pib::BaseStationConfig> stations, pib::StatusApi& status)
+        : ctrl_(std::move(ctrl)), stations_(std::move(stations)), status_(status),
+          managed_(std::count_if(stations_.begin(), stations_.end(), [](const auto& s) { return s.managed; })) {
         worker_ = std::thread([this]() { Run(); });
     }
 
@@ -160,42 +162,72 @@ public:
         cv_.notify_one();
     }
 
+    bool EnqueueManual(pib::BaseStationPowerCommand cmd) {
+        if (!ctrl_ || managed_ == 0) return false;
+        int empty = -1;
+        if (!manual_.compare_exchange_strong(empty, static_cast<int>(cmd))) return false;
+        cv_.notify_one();
+        return true;
+    }
+
 private:
     struct Request {
         pib::BaseStationPowerCommand cmd;
         std::string_view reason;
     };
 
+    void Log(std::string message) {
+        auto line = LogPrefix("[BLE]") + message;
+        status_.BleLog(line);
+        std::cout << line << std::endl;
+    }
+
     void Run() {
-        const auto managed = std::count_if(stations_.begin(), stations_.end(),
-                                           [](const auto& station) { return station.managed; });
         for (;;) {
             Request req{};
             {
                 std::unique_lock<std::mutex> lk(mtx_);
-                cv_.wait(lk, [&]() { return stopping_ || pending_.has_value(); });
+                // Manual requests come from HTTP without sharing the tracking loop's mutex.
+                cv_.wait_for(lk, std::chrono::milliseconds(100),
+                             [&]() { return stopping_ || pending_.has_value() || manual_.load() != -1; });
                 if (stopping_) break;
-                req = *pending_;
+                if (const int manual = manual_.exchange(-1); manual != -1) {
+                    req = {static_cast<pib::BaseStationPowerCommand>(manual), "manual"};
+                } else if (pending_) {
+                    req = *pending_;
+                } else {
+                    continue;
+                }
                 pending_.reset();
             }
-            if (!ctrl_ || managed == 0) continue;
+            if (!ctrl_ || managed_ == 0) continue;
             const std::string label = (req.cmd == pib::BaseStationPowerCommand::Wake) ? "WAKE" : "SLEEP";
             const std::string reason = " reason=" + std::string(req.reason);
-            std::cout << (LogPrefix("[BLE]") + "Sending " + label + " to " + std::to_string(managed) +
-                          " base station(s)" + reason) << std::endl;
-            std::vector<std::string> logs;
-            int ok = ctrl_->SendCommandAll(stations_, req.cmd, &logs);
-            for (const auto& l : logs) std::cout << (LogPrefix("[BLE]") + "  " + l) << std::endl;
-            std::cout << (LogPrefix("[BLE]") + label + " completed (" + std::to_string(ok) + "/" +
-                          std::to_string(managed) + " succeeded)" + reason) << std::endl;
+            Log("Sending " + label + " to " + std::to_string(managed_) + " base station(s)" + reason);
+            int ok_count = 0;
+            for (size_t i = 0; i < stations_.size(); ++i) {
+                const auto& station = stations_[i];
+                if (!station.managed) continue;
+                std::string err;
+                const bool ok = ctrl_->SendCommand(station, req.cmd, &err);
+                status_.BleResult(i, req.cmd, ok);
+                ok_count += ok;
+                Log(std::string(ok ? "  BLE OK: " : "  BLE FAIL: ") + station.name +
+                    " (" + station.mac + ")" + (ok ? "" : ": " + err));
+            }
+            Log(label + " completed (" + std::to_string(ok_count) + "/" +
+                std::to_string(managed_) + " succeeded)" + reason);
         }
     }
 
     std::unique_ptr<pib::IBaseStationBleController> ctrl_;
     std::vector<pib::BaseStationConfig> stations_;
+    pib::StatusApi& status_;
+    size_t managed_;
     std::mutex mtx_;
     std::condition_variable cv_;
     std::optional<Request> pending_;
+    std::atomic<int> manual_{-1};
     bool stopping_ = false;
     std::thread worker_;
 };
@@ -328,15 +360,23 @@ int main(int argc, char** argv) {
     pib::FollowSlamAligner aligner(cfg.mount);
     pib::PowerManager power(cfg);
     pib::LighthouseHost lh_host(cfg);
+    pib::StatusApi status_api(cfg.base_stations);
     AsyncBleWorker ble_worker(cfg.enable_ble_power ? pib::CreateWinRtBleController() : nullptr,
-                              cfg.base_stations);
-    std::cout << LogPrefix("[PWR]") << "no_pose_grace=" << cfg.hmd_no_pose_grace_sec
-              << "s bs_sleep_grace=" << cfg.bs_sleep_grace_sec << "s head_tracker_idle="
-              << cfg.head_tracker_idle_off_sec << "s controller_idle=" << cfg.controller_idle_off_sec << "s" << std::endl;
+                              cfg.base_stations, status_api);
+    const auto log = [&](const char* tag, std::string message, bool stamp_console = true) {
+        auto line = LogPrefix(tag) + message;
+        if (cfg.status_port) status_api.MainLog(line);
+        if (!stamp_console) line.erase(0, 9);
+        std::cout << (line + '\n') << std::flush;
+    };
+    log("[PWR]", "no_pose_grace=" + std::to_string(cfg.no_pose_grace_sec) +
+        "s bs_sleep_grace=" + std::to_string(cfg.bs_sleep_grace_sec) + "s head_tracker_idle=" +
+        std::to_string(cfg.head_tracker_idle_off_sec) + "s controller_idle=" +
+        std::to_string(cfg.controller_idle_off_sec) + "s");
     const auto managed_stations = std::count_if(cfg.base_stations.begin(), cfg.base_stations.end(),
                                                 [](const auto& station) { return station.managed; });
-    std::cout << LogPrefix("[BLE]") << "Automatic power " << (cfg.enable_ble_power ? "enabled" : "disabled")
-              << ", managed_stations=" << managed_stations << std::endl;
+    log("[BLE]", std::string("Automatic power ") + (cfg.enable_ble_power ? "enabled" : "disabled") +
+        ", managed_stations=" + std::to_string(managed_stations));
 
     pib::ReceivedHmdState hmd_state{};
     std::optional<uint64_t> tracker_origin_epoch;
@@ -362,17 +402,27 @@ int main(int argc, char** argv) {
     const uint64_t start_ms = SteadyNowMs();
     uint64_t last_discover_ms = start_ms;
     uint64_t last_status_log_ms = start_ms;
+    uint64_t last_api_ms = 0;
     unsigned loop_count = 0;
     unsigned tx_count = 0;
+    double loop_hz = 0, tx_hz = 0;
+    std::string left_serial = cfg.left_controller_serial, right_serial = cfg.right_controller_serial;
+    std::string_view last_power_reason;
 
     const int send_hz = std::clamp(cfg.send_hz, 30, 250);
 
     udp.SendDiscover();
     SendCadence cadence(send_hz);
-    std::cout << "[RUN] PicoIndexBridge PC daemon started (" << send_hz << " Hz, " << cadence.mode()
-              << "). Press Ctrl+C to stop." << std::endl;
+    log("[RUN]", "PicoIndexBridge PC daemon started (" + std::to_string(send_hz) + " Hz, " +
+        cadence.mode() + "). Press Ctrl+C to stop.");
+    bool api_enabled = false;
+    if (cfg.status_port != 0) {
+        std::string err;
+        api_enabled = status_api.Start(cfg.status_port, [&](auto cmd) { return ble_worker.EnqueueManual(cmd); }, err);
+        log("[HTTP]", api_enabled ? "Listening on 127.0.0.1:" + std::to_string(status_api.port()) : err);
+    }
 
-    while (!g_stop.load()) {
+    while (!g_stop.load() && !status_api.shutdown_requested()) {
         const uint64_t now_ms = SteadyNowMs();
         const double now_sec = SteadyNowSec();
         ++loop_count;
@@ -381,9 +431,8 @@ int main(int argc, char** argv) {
         const pib::SteamVrProcessState svr = steamvr_snapshot.load(std::memory_order_relaxed);
         const bool steamvr_any = svr.any();
         if (steamvr_any && !prev_steamvr) {
-            std::cout << LogPrefix("[PWR]") << "[HANDOFF] SteamVR started ("
-                      << (svr.vrserver ? "vrserver" : "vrstartup/vrmonitor")
-                      << ") -> releasing USB HID & pausing headset virtual controllers. reason=steamvr_handoff" << std::endl;
+            log("[HANDOFF]", std::string("SteamVR started (") + (svr.vrserver ? "vrserver" : "vrstartup/vrmonitor") +
+                ") -> releasing USB HID & pausing headset virtual controllers. reason=steamvr_handoff");
             if (lh_host.IsRunning()) lh_host.Stop();
             aligner.Reset();
             tracker_origin_epoch.reset();
@@ -398,8 +447,8 @@ int main(int argc, char** argv) {
                 udp.SendControllerFrame(off_pkt);
             }
         } else if (!steamvr_any && prev_steamvr) {
-            std::cout << LogPrefix("[PWR]") << "[HANDOFF] SteamVR exited -> waiting " << cfg.steamvr_handoff_delay_ms
-                      << " ms before reclaiming USB HID. reason=steamvr_handoff" << std::endl;
+            log("[HANDOFF]", "SteamVR exited -> waiting " + std::to_string(cfg.steamvr_handoff_delay_ms) +
+                " ms before reclaiming USB HID. reason=steamvr_handoff");
             steamvr_exit_ms = now_ms;
             last_power_off_ms.clear();
         }
@@ -410,7 +459,7 @@ int main(int argc, char** argv) {
             if (steamvr_exit_ms == 0 || (now_ms - steamvr_exit_ms) >= static_cast<uint64_t>(cfg.steamvr_handoff_delay_ms)) {
                 std::string lh_err;
                 if (lh_host.Start(&lh_err)) {
-                    std::cout << "[LH] OpenHouse liblh session started." << std::endl;
+                    log("[LH]", "OpenHouse liblh session started.");
                 } else if (now_ms - last_status_log_ms > 5000) {
                     std::cout << "[LH] Waiting for Lighthouse session: " << lh_err << std::endl;
                 }
@@ -429,13 +478,13 @@ int main(int argc, char** argv) {
         if (headset_reachable != prev_headset_reachable) {
             prev_headset_reachable = headset_reachable;
             if (headset_reachable) {
-                std::cout << "[HMD] Connected to " << udp.PeerIp()
-                          << " (6dof=" << (hmd_state.hmd_pose_valid ? 1 : 0)
-                          << ", phys=" << (hmd_state.phys_left_connected ? 1 : 0)
-                          << "," << (hmd_state.phys_right_connected ? 1 : 0)
-                          << ", flags=0x" << std::hex << hmd_state.status_flags << std::dec << ")" << std::endl;
+                std::ostringstream message;
+                message << "Connected to " << udp.PeerIp()
+                        << " (6dof=" << hmd_state.hmd_pose_valid << ", phys=" << hmd_state.phys_left_connected
+                        << "," << hmd_state.phys_right_connected << ", flags=0x" << std::hex << hmd_state.status_flags << ")";
+                log("[HMD]", message.str());
             } else {
-                std::cout << "[HMD] Lost connection to headset." << std::endl;
+                log("[HMD]", "Lost connection to headset.");
             }
         }
 
@@ -462,13 +511,14 @@ int main(int argc, char** argv) {
 
         const auto old_bs = power.bs_state();
         pib::PowerActions pact = power.Evaluate(pin);
+        if (!pact.bs_reason.empty()) last_power_reason = pact.bs_reason;
         if (old_bs != power.bs_state()) {
-            std::cout << LogPrefix("[PWR]") << "Base stations " << BaseStationStateName(old_bs)
-                      << " -> " << BaseStationStateName(power.bs_state()) << " reason=" << pact.bs_reason;
+            auto message = std::string("Base stations ") + BaseStationStateName(old_bs) +
+                           " -> " + BaseStationStateName(power.bs_state()) + " reason=" + std::string(pact.bs_reason);
             if (power.bs_state() == pib::BaseStationState::GraceCountdown) {
-                std::cout << " sleep_in=" << cfg.bs_sleep_grace_sec << "s";
+                message += " sleep_in=" + std::to_string(cfg.bs_sleep_grace_sec) + "s";
             }
-            std::cout << std::endl;
+            log("[PWR]", std::move(message));
         }
 
         if (pact.wake_base_stations) ble_worker.Enqueue(pib::BaseStationPowerCommand::Wake, pact.bs_reason);
@@ -477,8 +527,8 @@ int main(int argc, char** argv) {
             if ((it == last_power_off_ms.end() || now_ms - it->second >= 20000ull) && lh_host.IsRunning()) {
                 last_power_off_ms[device.serial] = now_ms;
                 const bool queued = lh_host.PowerOff(device.serial);
-                std::cout << LogPrefix("[PWR]") << "PowerOff " << device.serial
-                          << " reason=" << device.reason << " result=" << (queued ? "queued" : "rejected") << std::endl;
+                log("[PWR]", "PowerOff " + device.serial + " reason=" + std::string(device.reason) +
+                    " result=" + (queued ? "queued" : "rejected"));
             }
         }
         if (pact.sleep_base_stations) ble_worker.Enqueue(pib::BaseStationPowerCommand::Sleep, pact.bs_reason);
@@ -506,6 +556,7 @@ int main(int argc, char** argv) {
         // 6. Stream controller frame to PICO headset (only once alignment is locked!)
         const bool send_active = pact.want_pico_bridge_active && aligner.IsLocked();
         const bool can_stream = send_active && udp.HasPeer();
+        unsigned active_mask = 0;
         if (!can_stream || !lh_frame.left || !lh_frame.left->connected) left_input_state = {};
         if (!can_stream || !lh_frame.right || !lh_frame.right->connected) right_input_state = {};
         if (can_stream) {
@@ -533,6 +584,7 @@ int main(int argc, char** argv) {
                 fp.hands[1] = pib::MapIndexToPicoHand(*lh_frame.right, true, aligner,
                                                        cfg.right_aim_offset, cfg.right_grip_offset, right_input_state);
             }
+            active_mask = (fp.hands[0].connected ? 1u : 0u) | (fp.hands[1].connected ? 2u : 0u);
             if (udp.SendControllerFrame(fp)) ++tx_count;
         } else if (prev_bridge_active && !send_active && udp.HasPeer()) {
             PibControllerFramePacket off_pkt{};
@@ -553,6 +605,8 @@ int main(int argc, char** argv) {
         if (now_ms - last_status_log_ms >= 5000ull) {
             const double window_sec = (now_ms - last_status_log_ms) / 1000.0;
             last_status_log_ms = now_ms;
+            loop_hz = loop_count / window_sec;
+            tx_hz = tx_count / window_sec;
             const auto& st = aligner.Stats();
             int htrk_conn = 0, htrk_valid = 0;
             for (const auto& t : lh_frame.trackers) {
@@ -566,7 +620,9 @@ int main(int argc, char** argv) {
             const int l_valid = (lh_frame.left && lh_frame.left->tracking_valid) ? 1 : 0;
             const int r_conn = (lh_frame.right && lh_frame.right->connected) ? 1 : 0;
             const int r_valid = (lh_frame.right && lh_frame.right->tracking_valid) ? 1 : 0;
-            std::printf("[STAT] steamvr=%d/%d lh=%d hmd=%s(%s) phys=(%d,%d) ctl=(L:%d/%d,R:%d/%d) htrk=%d/%d align=%d(%.1fmm/%.2fdeg) pair=%s(%+.1fms) reject=%llu coast=%llu relocal=%llu active=%d bs=%d loop=%.1fHz tx=%.1fHz\n",
+            char message[512];
+            std::snprintf(message, sizeof(message),
+                        "steamvr=%d/%d lh=%d hmd=%s(%s) phys=(%d,%d) ctl=(L:%d/%d,R:%d/%d) htrk=%d/%d align=%d(%.1fmm/%.2fdeg) pair=%s(%+.1fms) reject=%llu coast=%llu relocal=%llu active=%d bs=%d loop=%.1fHz tx=%.1fHz",
                         svr.vrserver ? 1 : 0,
                         svr.launcher ? 1 : 0,
                         lh_host.IsRunning() ? 1 : 0,
@@ -586,9 +642,65 @@ int main(int argc, char** argv) {
                         (unsigned long long)st.relocalizations,
                         send_active ? 1 : 0,
                         static_cast<int>(power.bs_state()),
-                        loop_count / window_sec, tx_count / window_sec);
+                        loop_hz, tx_hz);
+            log("[STAT]", message, false);
             loop_count = tx_count = 0;
-            std::fflush(stdout);
+        }
+
+        if (api_enabled && now_ms - last_api_ms >= 200) {
+            last_api_ms = now_ms;
+            pib::StatusSnapshot s{};
+            s.pid = GetCurrentProcessId();
+            s.uptime_sec = (now_ms - start_ms) / 1000.0;
+            s.loop_hz = loop_hz;
+            s.tx_hz = tx_hz;
+            s.steamvr = svr;
+            s.lh_active = lh_host.IsRunning();
+            s.hmd_reachable = headset_reachable;
+            s.hmd_6dof = headset_reachable && hmd_state.hmd_pose_valid;
+            s.headset_ip = udp.HasPeer() ? udp.PeerIp() : cfg.headset_ip;
+            s.active_mask = active_mask;
+            s.virtual_active = active_mask != 0;
+            if (headset_reachable) {
+                s.phys_pico_mask = (hmd_state.phys_left_connected ? 1u : 0u) |
+                                  (hmd_state.phys_right_connected ? 2u : 0u);
+            }
+            const auto& st = aligner.Stats();
+            s.align_locked = st.locked;
+            s.pos_err_mm = st.last_pos_residual_mm;
+            s.rot_err_deg = st.last_rot_residual_deg;
+            s.hmd_scale = cfg.mount.hmd_scale;
+            s.mount_valid = cfg.mount.valid;
+            s.pair_mode = TrackerPairName(st.pair_mode);
+            s.pair_dt_ms = st.pair_skew_ms;
+            s.reject_count = st.outliers_rejected;
+            s.relocal_count = st.relocalizations;
+            s.bs_state = power.bs_state();
+            s.no_pose_sec = power.NoPoseSeconds(now_sec);
+            s.no_pose_grace_sec = cfg.no_pose_grace_sec;
+            s.bs_grace_remaining_sec = power.BaseStationGraceRemaining(now_sec);
+            s.bs_sleep_grace_sec = cfg.bs_sleep_grace_sec;
+            s.last_reason = last_power_reason;
+            if (lh_frame.left) left_serial = lh_frame.left->serial;
+            if (lh_frame.right) right_serial = lh_frame.right->serial;
+            const auto add_device = [&](const char* role, const std::string& serial) {
+                if (serial.empty()) return;
+                const auto it = std::find_if(lh_frame.power_devices.begin(), lh_frame.power_devices.end(),
+                    [&](const auto& d) { return d.serial == serial; });
+                pib::StatusDevice d{role, serial};
+                if (it != lh_frame.power_devices.end() && it->connected) {
+                    d.connected = true;
+                    d.tracking = it->tracking_valid;
+                    d.battery_pct = it->battery_pct;
+                    d.charging = it->charging;
+                }
+                s.devices.push_back(std::move(d));
+            };
+            add_device("head", cfg.head_tracker_serial);
+            add_device("left", left_serial);
+            add_device("right", right_serial);
+            for (const auto& serial : cfg.body_tracker_serials) add_device("body", serial);
+            status_api.Publish(std::move(s));
         }
 
         cadence.WaitNext();
@@ -601,6 +713,7 @@ int main(int argc, char** argv) {
         udp.SendControllerFrame(off_pkt);
     }
     lh_host.Stop();
+    status_api.Stop();
     udp.Close();
     std::cout << "[EXIT] PicoIndexBridge PC daemon stopped cleanly." << std::endl;
     return 0;

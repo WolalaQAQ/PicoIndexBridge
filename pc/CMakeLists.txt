@@ -39,6 +39,7 @@ add_library(pib_core STATIC
     src/ble_basestation.cpp
     src/power_manager.cpp
     src/process_monitor.cpp
+    src/status_api.cpp
     src/udp_bridge.cpp
     src/lighthouse_host.cpp)
 target_include_directories(pib_core PUBLIC

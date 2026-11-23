@@ -203,6 +203,7 @@ LighthouseFrame LighthouseHost::Poll() {
         pd.connected = live_connected;
         pd.charging = d.info.charging;
         pd.tracking_valid = live_connected && d.pose.valid;
+        pd.battery_pct = live_connected ? d.info.batteryPercent.value_or(-1) : -1;
         pd.is_controller = (d.info.role == lh::DeviceRole::Controller);
         pd.is_tracker = (d.info.role == lh::DeviceRole::Tracker);
 

@@ -88,7 +88,10 @@ adb shell "ip -4 addr show wlan0"
 2. **开机接管**：打开双 Index 指虎与头戴 Tracker，观察基站自动唤醒、对齐残差收敛至毫米级，并确认系统射线及下表中的按键响应正常。
 3. **无双影进入 SteamVR**：用指虎打开 Virtual Desktop 并启动 SteamVR，确认 `pib_daemon` 日志打印释放 HID，SteamVR 内正常进入 `openhouse` + `SpaceSync` 且无双控制器冲突。
 4. **退出 SteamVR 返回原生系统**：关闭 SteamVR，确认腰腿身体 Tracker 自动关机，头戴 Tracker 与指虎保持在线并恢复 PICO 系统操控。
-5. **结束后自动收尾**：SteamVR 未运行时，关闭指虎或让头显连续无有效位姿达到 `hmd_no_pose_grace_sec`（默认 15 秒），即可开始基站与头戴 Tracker 各自的倒计时（默认均为 120 秒）。指虎各自按 `controller_idle_off_sec`（默认 300 秒）判断空闲，不必等头戴 Tracker。`[PWR]` 记录倒计时原因，`[BLE]` 记录各基站写入结果。
+5. **先开设备再戴头显**：指虎或头戴 Tracker 新上线，或已在线设备产生新的按键或动作时，可以预唤醒基站。头显尚未取得位姿时，预唤醒不会启用虚拟手柄；若没有新的活动，基站在 `bs_sleep_grace_sec`（默认 180 秒）后休眠。
+6. **结束后自动收尾**：SteamVR 未运行时，头显连续无有效位姿达到 `no_pose_grace_sec`（默认 60 秒）后，基站进入 180 秒休眠倒计时，头戴 Tracker 进入自己的倒计时（默认 120 秒）。指虎独立按 `controller_idle_off_sec`（默认 300 秒）判断空闲。`[PWR]` 记录倒计时原因，`[BLE]` 记录逐站写入结果。
+
+守护进程的状态接口只监听本机回环地址。默认用 `GET http://127.0.0.1:29756/api/status` 查看状态；`pib_config.json` 中的 `status_port` 可更改端口，设为 `0` 可禁用接口。
 
 ### 键位映射与常用调优
 

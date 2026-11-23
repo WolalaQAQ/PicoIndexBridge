@@ -3,8 +3,8 @@
 //
 // Core responsibilities:
 //   1. Ref-counted base station power: BS stays awake while (SteamVR active) OR (PICO native active).
-//   2. Wake on demand: when user turns on Knuckles (!charging) while headset is reachable
-//      (or SteamVR starts), wake HTC BS 1.0 / LH 2.0 over BLE.
+//   2. Wake on demand: Knuckles or the head tracker can pre-wake bases before the headset
+//      is tracking. A finite grace period does not activate the PICO bridge.
 //   3. SteamVR exit selective power-off:
 //      - Immediately queue PowerOff() for body trackers (all connected trackers not in keep_on_serials).
 //      - Keep head tracker + Knuckles ON so user seamlessly returns to PICO OS control.
@@ -31,6 +31,7 @@ struct PowerDeviceSnapshot {
     bool charging = false;
     bool tracking_valid = false;
     bool any_button_or_motion = false;
+    int battery_pct = -1; // Unknown until reported by the device
 };
 
 struct PowerInputs {
@@ -66,6 +67,8 @@ public:
     PowerActions Evaluate(const PowerInputs& in);
 
     BaseStationState bs_state() const { return bs_state_; }
+    double NoPoseSeconds(double now_sec) const;
+    double BaseStationGraceRemaining(double now_sec) const;
     bool steamvr_was_running() const { return prev_steamvr_running_; }
 
 private:
@@ -82,9 +85,11 @@ private:
     bool   pending_post_steamvr_body_off_ = false;
     double post_steamvr_body_off_deadline_ = 0.0;
     std::optional<double> no_pose_since_sec_;
+    bool hmd_session_has_pose_ = false;
     std::optional<double> grace_start_sec_;
     std::string_view grace_reason_;
     std::map<std::string, double> controller_activity_sec_;
+    std::map<std::string, bool> previous_wake_activity_;
     double last_wake_send_sec_ = -1e9;
     bool   head_tracker_powered_off_for_sleep_ = false;
 };

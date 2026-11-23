@@ -14,10 +14,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <initializer_list>
 #include <iostream>
 #include <string>
 #include <vector>
+#include <nlohmann/json.hpp>
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -36,6 +38,7 @@
 #include "pib/lighthouse_host.hpp"
 #include "pib/power_manager.hpp"
 #include "pib/process_monitor.hpp"
+#include "pib/status_api.hpp"
 #include "pib/udp_bridge.hpp"
 #include "controller_shm.h"
 #include "virtual_state.h"
@@ -450,7 +453,7 @@ void TestPowerManagerLifecycle() {
 void TestNoPoseSleepAndIndependentControllerIdle() {
     pib::BridgeConfig cfg;
     cfg.head_tracker_serial = "head";
-    EXPECT_TRUE(cfg.hmd_no_pose_grace_sec == 15 && cfg.bs_sleep_grace_sec == 120 &&
+    EXPECT_TRUE(cfg.no_pose_grace_sec == 60 && cfg.bs_sleep_grace_sec == 180 &&
                 cfg.head_tracker_idle_off_sec == 120 && cfg.controller_idle_off_sec == 300);
     pib::PowerManager pm(cfg);
     pib::PowerInputs in{};
@@ -472,20 +475,24 @@ void TestNoPoseSleepAndIndependentControllerIdle() {
     EXPECT_TRUE(step(19.5).want_pico_bridge_active); // short pose gap does not count towards the next one
     in.hmd_pose_valid = false;
     EXPECT_TRUE(step(20).want_pico_bridge_active);
-    EXPECT_TRUE(step(34.99).want_pico_bridge_active);
-    auto grace = step(35);
+    EXPECT_TRUE(step(79.99).want_pico_bridge_active);
+    EXPECT_NEAR(pm.NoPoseSeconds(79.99), 59.99, 1e-9);
+    auto grace = step(80);
     EXPECT_TRUE(pm.bs_state() == pib::BaseStationState::GraceCountdown);
     EXPECT_TRUE(!grace.want_pico_bridge_active && !grace.sleep_base_stations && grace.bs_reason == "sustained_no_pose");
+    EXPECT_NEAR(pm.BaseStationGraceRemaining(80), 180.0, 1e-9);
+    auto head_idle = step(200);
+    EXPECT_TRUE(!head_idle.sleep_base_stations && head_idle.power_off_devices.size() == 1 &&
+                head_idle.power_off_devices[0].serial == "head" && head_idle.power_off_devices[0].reason == "head_tracker_idle");
 
     in.devices[1].any_button_or_motion = true;
-    auto before_sleep = step(154.99);
+    auto before_sleep = step(259.99);
     EXPECT_TRUE(!before_sleep.sleep_base_stations && before_sleep.power_off_devices.empty());
     in.devices[1].any_button_or_motion = false;
-    auto sleep = step(155);
+    auto sleep = step(260);
     EXPECT_TRUE(sleep.sleep_base_stations && sleep.bs_reason == "sustained_no_pose");
     EXPECT_TRUE(pm.bs_state() == pib::BaseStationState::UnknownAsleep);
-    EXPECT_TRUE(sleep.power_off_devices.size() == 1 && sleep.power_off_devices[0].serial == "head" &&
-                sleep.power_off_devices[0].reason == "head_tracker_idle");
+    EXPECT_TRUE(sleep.power_off_devices.empty() && pm.BaseStationGraceRemaining(260) == 0);
 
     EXPECT_TRUE(step(300.99).power_off_devices.empty());
     auto left_idle = step(301);
@@ -493,13 +500,78 @@ void TestNoPoseSleepAndIndependentControllerIdle() {
                 left_idle.power_off_devices[0].serial == "left" && left_idle.power_off_devices[0].reason == "controller_idle");
     in.devices[0].connected = false;
     EXPECT_TRUE(step(302).power_off_devices.empty());
-    auto right_idle = step(455);
+    auto right_idle = step(560);
     EXPECT_TRUE(right_idle.power_off_devices.size() == 1 && right_idle.power_off_devices[0].serial == "right");
 
     in.devices[0].connected = true;
     in.hmd_pose_valid = true;
-    auto resumed = step(456);
+    auto resumed = step(561);
     EXPECT_TRUE(resumed.want_pico_bridge_active && resumed.wake_base_stations);
+}
+
+void TestPrewearWakeAndSleep() {
+    pib::BridgeConfig cfg;
+    cfg.head_tracker_serial = "head";
+    pib::PowerManager pm(cfg);
+    pib::PowerInputs in{};
+    in.headset_reachable = true;
+    in.devices = {
+        {"head", false, true, false, false, false, false},
+        {"left", true, false, false, false, false, false},
+        {"body", false, true, true, false, false, true},
+        {"charging", true, false, true, true, false, true},
+    };
+    auto step = [&](double time) {
+        in.now_sec = time;
+        return pm.Evaluate(in);
+    };
+    EXPECT_TRUE(!step(1).wake_base_stations && !step(60).wake_base_stations);
+    EXPECT_TRUE(pm.bs_state() == pib::BaseStationState::UnknownAsleep);
+
+    // Tracker-only wake while the headset is still reachable but has never sent a pose.
+    in.devices[0].connected = true;
+    const auto tracker = step(70);
+    EXPECT_TRUE(tracker.wake_base_stations && !tracker.want_pico_bridge_active);
+    EXPECT_TRUE(tracker.bs_reason == "prewear_input" && pm.bs_state() == pib::BaseStationState::GraceCountdown);
+    const auto tracker_idle = step(190);
+    EXPECT_TRUE(!tracker_idle.sleep_base_stations && tracker_idle.power_off_devices.size() == 1 &&
+                tracker_idle.power_off_devices[0].serial == "head");
+    EXPECT_TRUE(!step(249.99).sleep_base_stations);
+    const auto unused_tracker = step(250);
+    EXPECT_TRUE(unused_tracker.sleep_base_stations && !unused_tracker.want_pico_bridge_active);
+    EXPECT_TRUE(unused_tracker.power_off_devices.empty());
+    EXPECT_TRUE(!step(251).wake_base_stations); // stale connected state cannot re-arm
+
+    // Knuckles can also wake from fully offline. A new activity edge extends
+    // the window once; keeping the button held does not renew it.
+    in.headset_reachable = false;
+    in.devices[0].connected = false;
+    in.devices[1].connected = true;
+    const auto controller = step(260);
+    EXPECT_TRUE(controller.wake_base_stations && !controller.want_pico_bridge_active);
+    in.headset_reachable = true; // heartbeat returning without a pose does not activate the bridge
+    EXPECT_TRUE(!step(270).want_pico_bridge_active);
+    in.devices[1].any_button_or_motion = true;
+    EXPECT_TRUE(!step(310).wake_base_stations); // bases already on; extend existing window
+    EXPECT_TRUE(!step(440).sleep_base_stations && !step(489.99).sleep_base_stations);
+    EXPECT_TRUE(step(490).sleep_base_stations && pm.bs_state() == pib::BaseStationState::UnknownAsleep);
+    EXPECT_TRUE(!step(491).wake_base_stations);
+    in.devices[1].any_button_or_motion = false;
+    EXPECT_TRUE(!step(492).wake_base_stations);
+    in.devices[1].any_button_or_motion = true;
+    EXPECT_TRUE(step(493).wake_base_stations);
+
+    // First valid pose promotes the pending wake without an extra BLE write.
+    in.hmd_pose_valid = true;
+    const auto worn = step(500);
+    EXPECT_TRUE(worn.want_pico_bridge_active && !worn.wake_base_stations && pm.bs_state() == pib::BaseStationState::Awake);
+    in.hmd_pose_valid = false;
+    EXPECT_TRUE(step(520).want_pico_bridge_active && step(579.99).want_pico_bridge_active);
+    const auto taken_off = step(580);
+    EXPECT_TRUE(!taken_off.want_pico_bridge_active && taken_off.bs_reason == "sustained_no_pose");
+    EXPECT_TRUE(!step(759.99).sleep_base_stations);
+    EXPECT_TRUE(step(760).sleep_base_stations && pm.bs_state() == pib::BaseStationState::UnknownAsleep);
+    EXPECT_TRUE(!step(761).wake_base_stations);
 }
 
 void TestHeadsetVirtualStateAndAbi() {
@@ -839,7 +911,9 @@ void TestIndexToPicoMappingAndConfigRoundTrip() {
     cfg.headset_ip = "192.0.2.88";
     cfg.token_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     cfg.bs_sleep_grace_sec = 90;
-    cfg.hmd_no_pose_grace_sec = 18;
+    cfg.no_pose_grace_sec = 18;
+    EXPECT_TRUE(cfg.status_port == 29756);
+    cfg.status_port = 0;
     EXPECT_TRUE(cfg.send_hz == 120);
     cfg.send_hz = 144;
     std::string tmp_path = "pib_test_cfg.tmp.json";
@@ -850,9 +924,18 @@ void TestIndexToPicoMappingAndConfigRoundTrip() {
     EXPECT_TRUE(loaded.headset_ip == "192.0.2.88");
     EXPECT_TRUE(loaded.token_hex == cfg.token_hex);
     EXPECT_TRUE(loaded.bs_sleep_grace_sec == 90);
-    EXPECT_TRUE(loaded.hmd_no_pose_grace_sec == 18);
+    EXPECT_TRUE(loaded.no_pose_grace_sec == 18);
+    EXPECT_TRUE(loaded.status_port == 0);
     EXPECT_TRUE(loaded.send_hz == 144);
     EXPECT_TRUE(loaded.base_stations.size() == cfg.base_stations.size());
+    std::ofstream(tmp_path) << "{}";
+    EXPECT_TRUE(pib::LoadBridgeConfig(tmp_path, loaded, &err));
+    EXPECT_TRUE(loaded.no_pose_grace_sec == 60 && loaded.bs_sleep_grace_sec == 180 && loaded.status_port == 29756);
+    std::ofstream(tmp_path) << R"({"hmd_no_pose_grace_sec":15,"no_pose_grace_sec":60,"bs_sleep_grace_sec":180})";
+    EXPECT_TRUE(pib::LoadBridgeConfig(tmp_path, loaded, &err));
+    EXPECT_TRUE(loaded.no_pose_grace_sec == 60 && loaded.bs_sleep_grace_sec == 180);
+    std::ofstream(tmp_path) << R"({"hmd_no_pose_grace_sec":15})";
+    EXPECT_TRUE(pib::LoadBridgeConfig(tmp_path, loaded, &err) && loaded.no_pose_grace_sec == 15);
     std::remove(tmp_path.c_str());
 }
 
@@ -1329,7 +1412,7 @@ void TestBatteryPackingAimOffsetsAndHandoffHardening() {
 void TestSteamVrProcessViews() {
     auto check = [](std::initializer_list<const wchar_t*> snapshot,
                     std::initializer_list<const wchar_t*> openable,
-                    bool server, bool launcher, bool use_openable) {
+                    bool server, bool launcher, bool monitor, bool use_openable) {
         auto enumerate = [](const auto& names, const auto& visit) {
             for (const auto* name : names) {
                 if (visit(name)) break;
@@ -1342,16 +1425,120 @@ void TestSteamVrProcessViews() {
                 used_openable = true;
                 enumerate(openable, visit);
             });
-        EXPECT_TRUE(st.vrserver == server && st.launcher == launcher);
+        EXPECT_TRUE(st.vrserver == server && st.launcher == launcher && st.vrmonitor == monitor);
         EXPECT_TRUE(used_openable == use_openable);
     };
     // A successful snapshot listing unrelated processes must not mean SteamVR is stopped.
-    check({L"pib_daemon.exe"}, {L"VRSERVER.EXE", L"vrmonitor.exe"}, true, true, true);
-    check({L"vrmonitor.exe"}, {L"vrserver.exe"}, true, true, true);
-    check({L"vrserver.exe"}, {L"VrStartUp.exe"}, true, true, true);
-    check({L"vrserver.exe", L"vrmonitor.exe"}, {}, true, true, false);
-    check({}, {L"vrstartup.exe", L"vrserver.exe.bak"}, false, true, true);
-    check({}, {L"not-vrserver.exe", L"vrmonitor-helper.exe"}, false, false, true);
+    check({L"pib_daemon.exe"}, {L"VRSERVER.EXE", L"vrmonitor.exe"}, true, true, true, true);
+    check({L"vrmonitor.exe"}, {L"vrserver.exe"}, true, true, true, true);
+    check({L"vrserver.exe"}, {L"VrStartUp.exe"}, true, true, false, true);
+    check({L"vrserver.exe", L"vrmonitor.exe"}, {}, true, true, true, false);
+    check({L"vrserver.exe", L"vrstartup.exe"}, {L"vrmonitor.exe"}, true, true, true, true);
+    check({}, {L"vrstartup.exe", L"vrserver.exe.bak"}, false, true, false, true);
+    check({}, {L"not-vrserver.exe", L"vrmonitor-helper.exe"}, false, false, false, true);
+}
+
+void TestStatusHttpLoopback() {
+    using json = nlohmann::json;
+    using Cmd = pib::BaseStationPowerCommand;
+    std::atomic<unsigned> command_mask{0};
+    pib::StatusApi api({{"Station \"1\"", "02:00:00:00:00:03", 0x123ABCu}, {"Unmanaged", "", 0,
+                         pib::BaseStationVersion::V1_HTC, false}});
+    std::string error;
+    const bool started = api.Start(0, [&](Cmd cmd) {
+        command_mask.fetch_or(cmd == Cmd::Wake ? 1u : 2u);
+        return true;
+    }, error);
+    EXPECT_TRUE(started && api.port() != 0);
+    if (!started) return;
+    const std::string host = "127.0.0.1:" + std::to_string(api.port());
+    const auto request = [&](std::string_view method_path, std::string_view headers = {}) {
+        const SOCKET client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (client == INVALID_SOCKET) return std::string{};
+        const DWORD timeout_ms = 1500;
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(api.port());
+        std::string response;
+        if (connect(client, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0) {
+            const auto req = std::string(method_path) + " HTTP/1.1\r\nHost: " + host +
+                             "\r\n" + std::string(headers) + "\r\n";
+            if (send(client, req.data(), static_cast<int>(req.size()), 0) == req.size()) {
+                char buf[1024];
+                for (int n; (n = recv(client, buf, sizeof(buf), 0)) > 0;) response.append(buf, n);
+            }
+        }
+        closesocket(client);
+        return response;
+    };
+    const auto body = [](const std::string& response) {
+        const auto end = response.find("\r\n\r\n");
+        return end == std::string::npos ? json{} : json::parse(response.substr(end + 4), nullptr, false);
+    };
+    const auto check_keys = [](const json& item, std::initializer_list<const char*> fields) {
+        EXPECT_TRUE(item.is_object() && item.size() == fields.size());
+        for (const char* field : fields) EXPECT_TRUE(item.contains(field));
+    };
+
+    for (unsigned i = 0; i < 85; ++i) api.MainLog("01:02:03 [STAT] line " + std::to_string(i));
+    api.BleResult(0, Cmd::Wake, true);
+    api.BleResult(0, Cmd::Sleep, false);
+    api.BleLog("01:02:04 [BLE] write failed");
+    pib::StatusSnapshot snapshot{};
+    snapshot.pid = 42;
+    snapshot.loop_hz = 120.0;
+    snapshot.steamvr = {false, true, true};
+    snapshot.headset_ip = "192.0.2.2";
+    snapshot.bs_state = pib::BaseStationState::GraceCountdown;
+    snapshot.last_reason = "prewear_input";
+    snapshot.devices.push_back({"left", "LHR-L", true, true, 63, false});
+    api.Publish(snapshot);
+
+    const auto response = request("GET /api/status");
+    EXPECT_TRUE(response.starts_with("HTTP/1.1 200 OK\r\n"));
+    EXPECT_TRUE(response.find("\r\nContent-Type: application/json\r\n") != std::string::npos);
+    const auto j = body(response);
+    check_keys(j, {"pid", "uptime_sec", "loop_hz", "tx_hz", "steamvr_running", "vrserver_running",
+                   "vrmonitor_running", "lh_active", "hmd_reachable", "hmd_6dof", "headset_ip",
+                   "virtual_active", "active_mask", "phys_pico_mask", "align", "power", "base_stations", "devices", "logs"});
+    if (j.is_object() && j.contains("align") && j.contains("power") && j.contains("devices") &&
+        j.contains("base_stations") && j.contains("logs")) {
+        check_keys(j.at("align"), {"locked", "pos_err_mm", "rot_err_deg", "hmd_scale", "mount_valid",
+                                    "pair_mode", "pair_dt_ms", "reject_count", "relocal_count"});
+        check_keys(j.at("power"), {"bs_state", "bs_state_code", "no_pose_sec", "no_pose_grace_sec",
+                                    "bs_grace_remaining_sec", "bs_sleep_grace_sec", "last_reason"});
+        EXPECT_TRUE(j.value("pid", 0) == 42 && j.value("loop_hz", 0.0) == 120.0);
+        EXPECT_TRUE(j.value("steamvr_running", false) && !j.value("vrserver_running", true) &&
+                    j.value("vrmonitor_running", false));
+        EXPECT_TRUE(j["power"]["bs_state"] == "grace" && j["power"]["bs_state_code"] == 2);
+        EXPECT_TRUE(j["power"]["no_pose_grace_sec"] == 60 && j["power"]["bs_sleep_grace_sec"] == 180);
+        EXPECT_TRUE(j["devices"].is_array() && j["devices"].size() == 1);
+        if (j["devices"].size() == 1) {
+            check_keys(j["devices"][0], {"role", "serial", "connected", "tracking", "battery_pct", "charging"});
+            EXPECT_TRUE(j["devices"][0]["role"] == "left" && j["devices"][0]["battery_pct"] == 63);
+        }
+        EXPECT_TRUE(j["base_stations"].is_array() && j["base_stations"].size() == 2);
+        if (j["base_stations"].size() == 2) {
+            const auto& station = j["base_stations"][0];
+            check_keys(station, {"name", "id_hex", "managed", "awake", "last_ok"});
+            EXPECT_TRUE(station["name"] == "Station \"1\"" && station["id_hex"] == "00123ABC");
+            EXPECT_TRUE(station["awake"] == true && station["last_ok"] == false);
+            EXPECT_TRUE(j["base_stations"][1]["managed"] == false);
+        }
+        EXPECT_TRUE(j["logs"].size() == 80 && j["logs"].front() == "01:02:03 [STAT] line 6" &&
+                    j["logs"].back() == "01:02:04 [BLE] write failed");
+    }
+    EXPECT_TRUE(request("GET /api/shutdown").starts_with("HTTP/1.1 404 "));
+    EXPECT_TRUE(request("POST /api/shutdown", "Origin: https://example.invalid\r\n").starts_with("HTTP/1.1 403 "));
+    EXPECT_TRUE(request("POST /api/shutdown", "host: example.invalid\r\n").starts_with("HTTP/1.1 403 "));
+    EXPECT_TRUE(!api.shutdown_requested() && command_mask == 0);
+    EXPECT_TRUE(body(request("POST /api/ble/wake")).value("ok", false) && command_mask == 1);
+    EXPECT_TRUE(body(request("POST /api/ble/sleep")).value("ok", false) && command_mask == 3);
+    const auto shutdown = request("POST /api/shutdown");
+    EXPECT_TRUE(shutdown.starts_with("HTTP/1.1 200 OK\r\n") && body(shutdown).value("ok", false));
+    EXPECT_TRUE(api.shutdown_requested());
 }
 
 } // namespace
@@ -1365,6 +1552,7 @@ int main(int argc, char** argv) {
     TestBleDiscoveryAfterCacheMiss();
     TestPowerManagerLifecycle();
     TestNoPoseSleepAndIndependentControllerIdle();
+    TestPrewearWakeAndSleep();
     TestHeadsetVirtualStateAndAbi();
     TestDirectPosePassthrough();
     TestLiveInputExtension();
@@ -1376,6 +1564,7 @@ int main(int argc, char** argv) {
     TestUdpLoopbackEndToEnd();
     TestBatteryPackingAimOffsetsAndHandoffHardening();
     TestSteamVrProcessViews();
+    TestStatusHttpLoopback();
     if (argc == 2 && std::strcmp(argv[1], "--expect-steamvr") == 0) {
         // Run with the real vrserver and vrmonitor already active on the test PC.
         const auto st = pib::QuerySteamVrProcesses();

@@ -213,9 +213,12 @@ bool DiscoverSpaceSyncMount(MountCalibration& out) {
 
 void DiscoverSteamLighthouseRoles(std::string& head_tracker,
                                   std::vector<std::string>& controllers,
-                                  std::vector<std::string>& trackers) {
+                                  std::vector<std::string>& trackers,
+                                  std::string& left_controller, std::string& right_controller) {
     controllers.clear();
     trackers.clear();
+    left_controller.clear();
+    right_controller.clear();
 #ifdef _WIN32
     std::vector<fs::path> candidates = {
         R"(C:\Program Files (x86)\Steam\config\lighthouse)",
@@ -236,6 +239,9 @@ void DiscoverSteamLighthouseRoles(std::string& head_tracker,
                 std::string cls = j.value("device_class", "");
                 if (cls == "controller") {
                     AddUnique(controllers, serial);
+                    const auto role = j.value("tracked_controller_role", "");
+                    if (role == "left_hand") left_controller = serial;
+                    if (role == "right_hand") right_controller = serial;
                 } else if (cls == "generic_tracker") {
                     if (serial != head_tracker) {
                         AddUnique(trackers, serial);
@@ -258,7 +264,8 @@ BridgeConfig BuildAutoDiscoveredConfig() {
 
     std::vector<std::string> controllers;
     std::vector<std::string> body_trackers;
-    DiscoverSteamLighthouseRoles(cfg.head_tracker_serial, controllers, body_trackers);
+    DiscoverSteamLighthouseRoles(cfg.head_tracker_serial, controllers, body_trackers,
+                                 cfg.left_controller_serial, cfg.right_controller_serial);
 
     AddUnique(cfg.keep_on_serials, cfg.head_tracker_serial);
     for (const auto& c : controllers) AddUnique(cfg.keep_on_serials, c);
@@ -277,6 +284,12 @@ bool LoadBridgeConfig(const std::string& path, BridgeConfig& out, std::string* e
         auto j = json::parse(StripUtf8Bom(text));
         if (j.contains("headset_ip")) out.headset_ip = j["headset_ip"].get<std::string>();
         if (j.contains("headset_port")) out.headset_port = j["headset_port"].get<uint16_t>();
+        const int status_port = j.value("status_port", static_cast<int>(out.status_port));
+        if (status_port < 0 || status_port > 65535) {
+            if (err) *err = "status_port must be between 0 and 65535";
+            return false;
+        }
+        out.status_port = static_cast<uint16_t>(status_port);
         if (j.contains("token_hex")) out.token_hex = j["token_hex"].get<std::string>();
         if (j.contains("head_tracker_serial") && !j["head_tracker_serial"].get<std::string>().empty()) {
             out.head_tracker_serial = j["head_tracker_serial"].get<std::string>();
@@ -290,7 +303,8 @@ bool LoadBridgeConfig(const std::string& path, BridgeConfig& out, std::string* e
         }
         out.auto_power_off_unknown_trackers_on_exit = j.value("auto_power_off_unknown_trackers_on_exit", out.auto_power_off_unknown_trackers_on_exit);
         out.enable_ble_power = j.value("enable_ble_power", out.enable_ble_power);
-        out.hmd_no_pose_grace_sec = j.value("hmd_no_pose_grace_sec", out.hmd_no_pose_grace_sec);
+        out.no_pose_grace_sec = j.contains("no_pose_grace_sec") ? j.at("no_pose_grace_sec").get<int>()
+            : j.value("hmd_no_pose_grace_sec", out.no_pose_grace_sec);
         out.bs_sleep_grace_sec = j.value("bs_sleep_grace_sec", out.bs_sleep_grace_sec);
         out.head_tracker_idle_off_sec = j.value("head_tracker_idle_off_sec", out.head_tracker_idle_off_sec);
         out.controller_idle_off_sec = j.value("controller_idle_off_sec", out.controller_idle_off_sec);
@@ -357,13 +371,14 @@ bool SaveBridgeConfig(const std::string& path, const BridgeConfig& cfg, std::str
         json j;
         j["headset_ip"] = cfg.headset_ip;
         j["headset_port"] = cfg.headset_port;
+        j["status_port"] = cfg.status_port;
         j["token_hex"] = cfg.token_hex;
         j["head_tracker_serial"] = cfg.head_tracker_serial;
         j["keep_on_serials"] = cfg.keep_on_serials;
         j["body_tracker_serials"] = cfg.body_tracker_serials;
         j["auto_power_off_unknown_trackers_on_exit"] = cfg.auto_power_off_unknown_trackers_on_exit;
         j["enable_ble_power"] = cfg.enable_ble_power;
-        j["hmd_no_pose_grace_sec"] = cfg.hmd_no_pose_grace_sec;
+        j["no_pose_grace_sec"] = cfg.no_pose_grace_sec;
         j["bs_sleep_grace_sec"] = cfg.bs_sleep_grace_sec;
         j["head_tracker_idle_off_sec"] = cfg.head_tracker_idle_off_sec;
         j["controller_idle_off_sec"] = cfg.controller_idle_off_sec;

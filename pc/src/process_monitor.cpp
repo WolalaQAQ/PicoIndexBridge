@@ -82,14 +82,15 @@ bool detail::RecordSteamVrProcess(SteamVrProcessState& state, const wchar_t* exe
 #ifdef _WIN32
     if (_wcsicmp(exe_name, L"vrserver.exe") == 0) {
         state.vrserver = true;
-    } else if (_wcsicmp(exe_name, L"vrstartup.exe") == 0 ||
-               _wcsicmp(exe_name, L"vrmonitor.exe") == 0) {
+    } else if (_wcsicmp(exe_name, L"vrmonitor.exe") == 0) {
+        state.launcher = state.vrmonitor = true;
+    } else if (_wcsicmp(exe_name, L"vrstartup.exe") == 0) {
         state.launcher = true;
     }
 #else
     (void)exe_name;
 #endif
-    return state.vrserver && state.launcher;
+    return state.vrserver && state.vrmonitor;
 }
 
 SteamVrProcessState QuerySteamVrProcesses() {

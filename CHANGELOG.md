@@ -5,8 +5,10 @@
 ### Features
 
 - PC: 120 Hz pose and input forwarding, SteamVR HID handoff, and BLE power control for Lighthouse base stations.
+- PC: Pre-wake Lighthouse when a controller or head tracker becomes active, use a 60-second pose-loss grace and 180-second base-station sleep grace, and expose status and controls over loopback HTTP.
 - Headset: Clock-correct controller shared memory, per-hand input sharing, and articulated Knuckles with independent battery and LED states in XRShell and Unity HOME.
 - PC 端：以 120 Hz 透传位姿与输入，支持 SteamVR HID 交接与 Lighthouse 基站 BLE 电源控制。
+- PC 端：指虎或头戴 Tracker 可在佩戴前预唤醒基站；失去位姿后默认宽限 60 秒，基站休眠另有 180 秒倒计时。状态与控制接口仅监听本机回环。
 - 头显端：修正控制器共享内存的时钟，分别发布左右手输入；XRShell 和 Unity HOME 显示可动 Knuckles，并分别显示电量与 LED 状态。
 
 ### Design Rationale
