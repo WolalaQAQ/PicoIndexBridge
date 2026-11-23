@@ -107,8 +107,9 @@ adb shell "ip -4 addr show wlan0"
 | 握持压力（Grip） | 侧键握持；仅使用背部压力，不靠手指弯曲 |
 | 摇杆（X/Y + 按下） | 页面滚动 / 摇杆点击 |
 | A / B（左为 X / Y） | 确认 / 返回等常规按键 |
-| 触控板按下 | 原生 Home：短按打开系统菜单，长按重置视角；轻触不触发 Home |
-| 左、右 System 键 | PICO 三横线 Menu（左手按键）；右侧截图键不绑定 |
+| 单独按压或轻触触控板 | 不触发 Home |
+| 同一只手握紧 Grip 并用力按住触控板 | 约 200 ms 后开始持续按住 Home；保持到原生重置视角圆环完成 |
+| 左、右 System 键 | 单击打开三横线菜单（松开后等 320 ms），双击打开 Home，长按保留给指虎关机；不绑定截图键 |
 
 如需微调激光射线俯仰角或握持偏移，直接修改 `pib_config.json` 中的 `left_aim_offset`、`right_aim_offset`（默认 `pitch_deg: -35.0`）并重启 `pib_daemon.exe`。
 

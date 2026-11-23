@@ -557,8 +557,8 @@ int main(int argc, char** argv) {
         const bool send_active = pact.want_pico_bridge_active && aligner.IsLocked();
         const bool can_stream = send_active && udp.HasPeer();
         unsigned active_mask = 0;
-        if (!can_stream || !lh_frame.left || !lh_frame.left->connected) left_input_state = {};
-        if (!can_stream || !lh_frame.right || !lh_frame.right->connected) right_input_state = {};
+        if (!can_stream || !lh_frame.left || !lh_frame.left->connected) left_input_state.Reset();
+        if (!can_stream || !lh_frame.right || !lh_frame.right->connected) right_input_state.Reset();
         if (can_stream) {
             PibControllerFramePacket fp{};
             fp.lease_ms = static_cast<uint32_t>(cfg.lease_ms);
@@ -578,11 +578,11 @@ int main(int argc, char** argv) {
             fp.host_time_ns = static_cast<uint64_t>(send_sec * 1e9);
             if (lh_frame.left && lh_frame.left->connected) {
                 fp.hands[0] = pib::MapIndexToPicoHand(*lh_frame.left, false, aligner,
-                                                      cfg.left_aim_offset, cfg.left_grip_offset, left_input_state);
+                                                       cfg.left_aim_offset, cfg.left_grip_offset, left_input_state, now_ms);
             }
             if (lh_frame.right && lh_frame.right->connected) {
                 fp.hands[1] = pib::MapIndexToPicoHand(*lh_frame.right, true, aligner,
-                                                       cfg.right_aim_offset, cfg.right_grip_offset, right_input_state);
+                                                        cfg.right_aim_offset, cfg.right_grip_offset, right_input_state, now_ms);
             }
             active_mask = (fp.hands[0].connected ? 1u : 0u) | (fp.hands[1].connected ? 2u : 0u);
             if (udp.SendControllerFrame(fp)) ++tx_count;

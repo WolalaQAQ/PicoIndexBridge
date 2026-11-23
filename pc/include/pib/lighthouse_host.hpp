@@ -48,9 +48,19 @@ struct LighthouseControllerSample {
 };
 
 struct IndexHandInputState {
+    enum class SystemPhase { WaitRelease, Idle, FirstDown, WaitSecond, SecondDown };
+
     std::string serial;
-    bool home_down = false;
-    bool grip_down = false;
+    SystemPhase system_phase = SystemPhase::WaitRelease;
+    uint64_t system_edge_ms = 0;
+    bool single_pending = false;
+    uint64_t menu_until_ms = 0;
+    uint64_t home_until_ms = 0;
+    bool grip_pressed = false;
+    bool trackpad_pressed = false;
+    std::optional<uint64_t> recenter_since_ms;
+
+    void Reset() { *this = {}; }
 };
 
 #ifdef PIB_WITH_LIBLH
@@ -76,13 +86,14 @@ struct LighthouseFrame {
     std::vector<PowerDeviceSnapshot> power_devices;
 };
 
-// Keep one pressure latch per streamed hand; clear it when not streaming that hand.
+// Keep one input state per streamed hand; Reset it when not streaming that hand.
 PibControllerHand MapIndexToPicoHand(const LighthouseControllerSample& src,
                                      bool is_right,
                                      const FollowSlamAligner& aligner,
                                      const HandOffsetConfig& aim_off,
                                      const HandOffsetConfig& grip_off,
-                                      IndexHandInputState& input_state);
+                                      IndexHandInputState& input_state,
+                                      uint64_t now_ms);
 
 // Live liblh session host (compiled with PIB_WITH_LIBLH=1 when openhouse liblh is linked)
 class LighthouseHost {

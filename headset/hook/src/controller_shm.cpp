@@ -15,6 +15,17 @@ constexpr double kLeverLeftMm[3]  = {-7.2606, -16.4648, 6.4187};
 constexpr double kLeverRightMm[3] = { 7.2606, -16.4648, 6.4187};
 
 constexpr double kMaxPosMeters = 100.0;
+constexpr double kMaxLinearMmPerSec = 4000.0;
+constexpr double kMaxAngularRadPerSec = 12.0;
+
+void LimitMagnitude(double (&v)[3], double limit) {
+    const double norm = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if (!std::isfinite(norm)) {
+        v[0] = v[1] = v[2] = 0.0;
+    } else if (norm > limit) {
+        for (double& axis : v) axis *= limit / norm;
+    }
+}
 
 // Rotate 3D vector v by unit quaternion q = (w, x, y, z): q * (0, v) * conj(q).
 void RotateByQuat(double qw, double qx, double qy, double qz,
@@ -57,6 +68,7 @@ bool ValidateControllerRingHeader(const void* ring_base, size_t ring_bytes) {
 void EncodeControllerAlgoResult(int hand,
                                 const PibControllerHand& src,
                                 int64_t qtimer_ns,
+                                uint64_t frame_age_ms,
                                 PibAlgoResult* out) {
     if (!out) return;
     InitEmptySlot(out, qtimer_ns);
@@ -120,8 +132,29 @@ void EncodeControllerAlgoResult(int hand,
     out->is_6dof_hw = 1;
     out->track_state = 1;
 
-    // Leave the zero-initialized motion fields untouched. Native 6DoF still
-    // applies the inverse basis/lever transforms but does not advance this pose.
+    if (frame_age_ms >= kControllerShmMotionMaxAgeMs) return;
+
+    double world_omega[3] = {src.ang_vel[0], src.ang_vel[1], src.ang_vel[2]};
+    LimitMagnitude(world_omega, kMaxAngularRadPerSec);
+    const auto [wx, wy, wz] = world_omega;
+    // The stored point is before the native lever correction. Remove the lever's
+    // tangent velocity too, or native rotation would move the Aim anchor twice.
+    double world_v[3] = {
+        src.lin_vel[0] * 1000.0 - (wy * rot_lever[2] - wz * rot_lever[1]),
+        src.lin_vel[1] * 1000.0 - (wz * rot_lever[0] - wx * rot_lever[2]),
+        src.lin_vel[2] * 1000.0 - (wx * rot_lever[1] - wy * rot_lever[0]),
+    };
+    LimitMagnitude(world_v, kMaxLinearMmPerSec);
+    out->lin_vel[0] = world_v[1];
+    out->lin_vel[1] = -world_v[0];
+    out->lin_vel[2] = world_v[2];
+
+    double body_omega[3] = {};
+    RotateByQuat(qw, -qx, -qy, -qz, wx, wy, wz, body_omega);
+    out->ang_vel[0] = body_omega[1];
+    out->ang_vel[1] = -body_omega[0];
+    out->ang_vel[2] = body_omega[2];
+    // Both acceleration arrays stay zero.
 }
 
 bool PublishControllerRingSlot(void* ring_base,

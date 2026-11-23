@@ -607,6 +607,7 @@ void publish_controller_shm(uint64_t now_ms) {
     }
 
     const int64_t qtimer_ns = now_qtimer_ns();
+    const uint64_t frame_age_ms = now_ms - g_last_frame_rx_ms;
     bool write_hand[2] = {false, false};
     PibAlgoResult encoded[2] {};
     for (int h = 0; h < 2; ++h) {
@@ -617,12 +618,12 @@ void publish_controller_shm(uint64_t now_ms) {
         }
         if (virt_active[h]) {
             write_hand[h] = true;
-            pib::EncodeControllerAlgoResult(h, snap[h], qtimer_ns, &encoded[h]);
+            pib::EncodeControllerAlgoResult(h, snap[h], qtimer_ns, frame_age_ms, &encoded[h]);
         } else if (g_shm_hand_published[h]) {
             // Virtual hand just deactivated -> write one clean offline slot so tracking stops immediately.
             write_hand[h] = true;
             PibControllerHand offline {};
-            pib::EncodeControllerAlgoResult(h, offline, qtimer_ns, &encoded[h]);
+            pib::EncodeControllerAlgoResult(h, offline, qtimer_ns, frame_age_ms, &encoded[h]);
         }
     }
 
@@ -944,9 +945,9 @@ void* worker_thread(void*) {
         }
         if (!(tick_tr.connect_changed[0] || tick_tr.connect_changed[1]) &&
             (g_shm_hand_published[0] || g_shm_hand_published[1]) &&
-            now - g_last_frame_rx_ms >= 80ull &&
+            now - g_last_frame_rx_ms >= pib::kControllerShmMotionMaxAgeMs &&
             now - g_last_shm_publish_ms >= 20ull) {
-            // Keep the held pose's native ring timestamp current until the lease expires.
+            // Refresh QTimer on the held pose; the encoder clears stale motion.
             publish_controller_shm(now);
         }
 

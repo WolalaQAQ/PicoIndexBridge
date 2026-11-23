@@ -24,9 +24,56 @@ constexpr float kPadPress = 0.25f;
 constexpr float kPadRelease = 0.20f;
 constexpr float kGripPress = 0.15f;
 constexpr float kGripRelease = 0.05f;
+constexpr uint64_t kSinglePressMs = 400;
+constexpr uint64_t kLongPressMs = 450;
+constexpr uint64_t kDoubleClickGapMs = 320;
+constexpr uint64_t kButtonPulseMs = 100;
+constexpr uint64_t kRecenterDebounceMs = 200;
 
 bool PressureDown(bool was_down, float force, float press, float release) {
     return was_down ? force > release : force >= press;
+}
+
+void UpdateSystemClick(IndexHandInputState& state, bool down, uint64_t now_ms) {
+    using Phase = IndexHandInputState::SystemPhase;
+    auto& phase = state.system_phase;
+    auto& edge_ms = state.system_edge_ms;
+    if (phase == Phase::WaitSecond && now_ms - edge_ms >= kDoubleClickGapMs) {
+        if (state.single_pending) state.menu_until_ms = now_ms + kButtonPulseMs;
+        phase = Phase::Idle;
+    }
+    switch (phase) {
+        case Phase::WaitRelease:
+            if (!down) phase = Phase::Idle;
+            break;
+        case Phase::Idle:
+            if (down) {
+                phase = Phase::FirstDown;
+                edge_ms = now_ms;
+            }
+            break;
+        case Phase::FirstDown:
+            if (!down) {
+                const auto duration = now_ms - edge_ms;
+                state.single_pending = duration < kSinglePressMs;
+                phase = duration < kLongPressMs ? Phase::WaitSecond : Phase::Idle;
+                edge_ms = now_ms;
+            }
+            break;
+        case Phase::WaitSecond:
+            if (down) {
+                state.single_pending = false;
+                phase = Phase::SecondDown;
+                edge_ms = now_ms;
+            }
+            break;
+        case Phase::SecondDown:
+            if (!down) {
+                if (now_ms - edge_ms < kLongPressMs) state.home_until_ms = now_ms + kButtonPulseMs;
+                phase = Phase::Idle;
+            }
+            break;
+    }
 }
 
 } // namespace
@@ -36,16 +83,18 @@ PibControllerHand MapIndexToPicoHand(const LighthouseControllerSample& src,
                                      const FollowSlamAligner& aligner,
                                      const HandOffsetConfig& aim_off,
                                      const HandOffsetConfig& grip_off,
-                                      IndexHandInputState& input_state) {
+                                      IndexHandInputState& input_state,
+                                      uint64_t now_ms) {
     PibControllerHand out{};
     if (!src.connected) {
-        input_state = {};
+        input_state.Reset();
         out.pose_q[3] = out.grip_q[3] = 1.0f;
         out.stick_x = out.stick_y = out.pad_x = out.pad_y = 128;
         return out;
     }
     if (input_state.serial != src.serial) {
-        input_state = {src.serial};
+        input_state.Reset();
+        input_state.serial = src.serial;
     }
 
     out.connected = src.connected ? 1 : 0;
@@ -89,15 +138,21 @@ PibControllerHand MapIndexToPicoHand(const LighthouseControllerSample& src,
     uint16_t btns = 0;
     if (src.a_click) btns |= PIB_BTN_AX;
     if (src.b_click) btns |= PIB_BTN_BY;
+    UpdateSystemClick(input_state, src.system_click, now_ms);
     // The PICO Menu only exists on the left. Never set the right Capture bit.
-    if (src.system_click) btns |= is_right ? PIB_BTN_LEFT_MENU_REQUEST : PIB_BTN_APP;
+    if (now_ms < input_state.menu_until_ms) btns |= is_right ? PIB_BTN_LEFT_MENU_REQUEST : PIB_BTN_APP;
 
-    // Home (including long-press recenter) uses the virtual key, not an input bit.
-    input_state.home_down = PressureDown(input_state.home_down, src.trackpad_force, kPadPress, kPadRelease);
-    out.system_button = input_state.home_down;
     const float grip = std::clamp(src.grip_force, 0.0f, 1.0f);
-    input_state.grip_down = PressureDown(input_state.grip_down, grip, kGripPress, kGripRelease);
-    if (input_state.grip_down) btns |= PIB_BTN_GRIP;
+    input_state.grip_pressed = PressureDown(input_state.grip_pressed, grip, kGripPress, kGripRelease);
+    input_state.trackpad_pressed = PressureDown(input_state.trackpad_pressed, src.trackpad_force, kPadPress, kPadRelease);
+    if (input_state.grip_pressed && input_state.trackpad_pressed) {
+        if (!input_state.recenter_since_ms) input_state.recenter_since_ms = now_ms;
+    } else {
+        input_state.recenter_since_ms.reset();
+    }
+    const bool recenter = input_state.recenter_since_ms && now_ms - *input_state.recenter_since_ms >= kRecenterDebounceMs;
+    out.system_button = recenter || now_ms < input_state.home_until_ms;
+    if (input_state.grip_pressed) btns |= PIB_BTN_GRIP;
     if (src.thumbstick_click) btns |= PIB_BTN_THUMBSTICK;
     if (src.trigger_click || src.trigger >= 0.85f) btns |= PIB_BTN_TRIGGER;
     out.buttons = btns;

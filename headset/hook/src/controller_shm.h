@@ -11,6 +11,8 @@
 
 namespace pib {
 
+constexpr uint64_t kControllerShmMotionMaxAgeMs = 80;
+
 // Validate a mapped mControllerTrackingDataBuffer header and backing size.
 bool ValidateControllerRingHeader(const void* ring_base, size_t ring_bytes);
 
@@ -19,13 +21,16 @@ bool ValidateControllerRingHeader(const void* ring_base, size_t ring_bytes);
 // the type=3 ashmem ring buffer so that:
 //   libtrackingclient.pxr.so::GetControllerData1 -> alg_get_controller_data_new
 // outputs the exact global pose and applies PICO's native pose_offset + origin_offset
-// for the local pose. Virtual velocity/acceleration stay zero to disable native extrapolation.
+// for the local pose. Fresh frames include bounded motion for native consumers.
 //
 // `hand`: 0 = left, 1 = right.
 // `qtimer_ns`: current ARM CNTVCT_EL0 time in nanoseconds (matching TrackingUtils::getQtimerNs).
+// `frame_age_ms`: elapsed BOOTTIME since the last accepted frame. At 80 ms the pose
+// is still published with the fresh QTimer timestamp, but all motion fields are zero.
 void EncodeControllerAlgoResult(int hand,
                                 const PibControllerHand& src,
                                 int64_t qtimer_ns,
+                                uint64_t frame_age_ms,
                                 PibAlgoResult* out);
 
 // Publish selected hand(s) into the next ring-buffer slot with release ordering.

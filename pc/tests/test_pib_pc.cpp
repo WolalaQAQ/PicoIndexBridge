@@ -887,13 +887,13 @@ void TestIndexToPicoMappingAndConfigRoundTrip() {
     pib::HandOffsetConfig aim_off{{0.0, 0.0, 0.0}, 0.0, -35.0, 0.0};
     pib::HandOffsetConfig grip_off{};
     pib::IndexHandInputState input_state;
-    PibControllerHand right = pib::MapIndexToPicoHand(src, true, aligner, aim_off, grip_off, input_state);
+    PibControllerHand right = pib::MapIndexToPicoHand(src, true, aligner, aim_off, grip_off, input_state, 1000);
     EXPECT_TRUE(right.connected == 1 && right.tracking_valid == 1);
     EXPECT_TRUE(right.battery_level == 4);
-    EXPECT_TRUE(right.system_button == 1);
+    EXPECT_TRUE(right.system_button == 0);
     EXPECT_TRUE((right.buttons & (PIB_BTN_HOME | PIB_BTN_TOUCHPAD | PIB_BTN_APP)) == 0);
     EXPECT_TRUE((right.buttons & PIB_BTN_AX) != 0);
-    EXPECT_TRUE((right.buttons & PIB_BTN_LEFT_MENU_REQUEST) != 0);
+    EXPECT_TRUE((right.buttons & PIB_BTN_LEFT_MENU_REQUEST) == 0);
     EXPECT_TRUE(right.app_virtual_key == 0);
     EXPECT_TRUE((right.buttons & PIB_BTN_GRIP) != 0);
     EXPECT_TRUE((right.buttons & PIB_BTN_THUMBSTICK) != 0);
@@ -953,7 +953,7 @@ void TestOpenHousePosePassthrough() {
     src.lin_vel = {0.4, 0, 0};
     src.ang_vel = {0, 0, 2};
     pib::IndexHandInputState input;
-    const auto fresh = pib::MapIndexToPicoHand(src, false, aligner, {{0.1, 0, 0}}, {{0, 0.2, 0}}, input);
+    const auto fresh = pib::MapIndexToPicoHand(src, false, aligner, {{0.1, 0, 0}}, {{0, 0.2, 0}}, input, 1000);
     EXPECT_NEAR(fresh.lin_vel[0], 0.0, 1e-6);
     EXPECT_NEAR(fresh.lin_vel[1], 0.1, 1e-6);
     EXPECT_NEAR(fresh.ang_vel[2], 2.0, 1e-6);
@@ -963,7 +963,7 @@ void TestOpenHousePosePassthrough() {
     EXPECT_NEAR(pib::Quat::AngleRad(pib::Quat::FromWireXYZW(fresh.grip_q), q), 0.0, 1e-6);
 
     src.lin_vel = src.ang_vel = {};
-    const auto stopped = pib::MapIndexToPicoHand(src, false, aligner, {{0.1, 0, 0}}, {{0, 0.2, 0}}, input);
+    const auto stopped = pib::MapIndexToPicoHand(src, false, aligner, {{0.1, 0, 0}}, {{0, 0.2, 0}}, input, 1010);
     EXPECT_TRUE(std::memcmp(stopped.pose_p, fresh.pose_p, sizeof(fresh.pose_p)) == 0);
     EXPECT_TRUE(std::memcmp(stopped.grip_p, fresh.grip_p, sizeof(fresh.grip_p)) == 0);
     EXPECT_TRUE(std::memcmp(stopped.pose_q, fresh.pose_q, sizeof(fresh.pose_q)) == 0);
@@ -1074,14 +1074,102 @@ void TestLiveInputExtension() {
     expect_neutral(off, 1110, 1);
 }
 
+void TestIndexSystemGestures() {
+    pib::FollowSlamAligner aligner({});
+    pib::IndexHandInputState states[2];
+    pib::LighthouseControllerSample src{};
+    src.connected = true;
+    src.serial = "first";
+    const auto step = [&](bool down, uint64_t now, unsigned hand = 0) {
+        src.system_click = down;
+        return pib::MapIndexToPicoHand(src, hand == 1, aligner, {}, {}, states[hand], now);
+    };
+    const auto neutral = [](const PibControllerHand& h) {
+        return h.buttons == 0 && h.system_button == 0 && h.app_virtual_key == 0;
+    };
+    EXPECT_TRUE(neutral(step(false, 1000)));
+    EXPECT_TRUE(neutral(step(true, 1010)));
+    EXPECT_TRUE(neutral(step(false, 1409))); // 399 ms qualifies
+    EXPECT_TRUE(neutral(step(false, 1728))); // 319 ms after release
+    const auto single = step(false, 1729);
+    EXPECT_TRUE(single.buttons == PIB_BTN_APP && single.system_button == 0);
+    EXPECT_TRUE(step(false, 1828).buttons == PIB_BTN_APP);
+    EXPECT_TRUE(neutral(step(false, 1829)));
+    EXPECT_TRUE(neutral(step(false, 1900, 1)));
+    EXPECT_TRUE(neutral(step(true, 1910, 1)));
+    EXPECT_TRUE(neutral(step(false, 2010, 1)));
+    EXPECT_TRUE(neutral(step(false, 2330, 0))); // right-hand timer never sets a left button
+    const auto right_single = step(false, 2331, 1);
+    EXPECT_TRUE(right_single.buttons == PIB_BTN_LEFT_MENU_REQUEST && right_single.system_button == 0 &&
+                right_single.app_virtual_key == 0);
+    // Verify the real right-only consumer still emits left Menu without a phantom left hand.
+    pib::VirtualControllerState headset;
+    PibControllerFramePacket frame{};
+    frame.hdr.seq = 1;
+    frame.flags = PIB_FLAG_ACTIVE;
+    frame.lease_ms = 2000;
+    frame.hands[1] = right_single;
+    headset.ApplyFrame(frame, 2331, 2331 * kNsPerMs, false);
+    pxrControllerInputData_ menu{};
+    headset.MergeInputData(&menu, 2331);
+    EXPECT_TRUE(menu.buttons == PIB_BTN_APP && !headset.IsVirtualHandActive(0, 2331) &&
+                headset.IsVirtualHandActive(1, 2331));
+
+    EXPECT_TRUE(neutral(step(true, 3000)));
+    EXPECT_TRUE(neutral(step(false, 3100)));
+    EXPECT_TRUE(neutral(step(true, 3419))); // second edge at 319 ms, no pending Menu
+    EXPECT_TRUE(neutral(step(true, 3867)));
+    const auto double_click = step(false, 3868); // second held for 449 ms
+    EXPECT_TRUE(double_click.system_button == 1 && double_click.buttons == 0);
+    EXPECT_TRUE(step(false, 3967).system_button == 1);
+    EXPECT_TRUE(neutral(step(false, 3968)));
+    EXPECT_TRUE(neutral(step(false, 4300))); // canceled single must not arrive later
+
+    EXPECT_TRUE(neutral(step(true, 5000)));
+    EXPECT_TRUE(neutral(step(true, 5450)));
+    EXPECT_TRUE(neutral(step(false, 5451)));
+    EXPECT_TRUE(neutral(step(false, 6000)));
+    EXPECT_TRUE(neutral(step(true, 6100)));
+    EXPECT_TRUE(neutral(step(false, 6200)));
+    EXPECT_TRUE(neutral(step(true, 6300)));
+    EXPECT_TRUE(neutral(step(false, 6750))); // long second press cancels both outputs
+    EXPECT_TRUE(neutral(step(false, 7100)));
+    EXPECT_TRUE(neutral(step(true, 7200)));
+    EXPECT_TRUE(neutral(step(false, 7600))); // exactly 400 ms: no single
+    EXPECT_TRUE(neutral(step(false, 7920)));
+
+    EXPECT_TRUE(neutral(step(true, 8000)));
+    EXPECT_TRUE(neutral(step(false, 8050)));
+    src.connected = false;
+    EXPECT_TRUE(neutral(step(false, 8100)) && states[0].serial.empty());
+    src.connected = true;
+    EXPECT_TRUE(neutral(step(false, 8500)));
+    EXPECT_TRUE(neutral(step(true, 8600)));
+    EXPECT_TRUE(neutral(step(false, 8650)));
+    src.serial = "replacement";
+    EXPECT_TRUE(neutral(step(false, 9000)));
+
+    EXPECT_TRUE(neutral(step(true, 9100)));
+    EXPECT_TRUE(neutral(step(false, 9150)));
+    EXPECT_TRUE(neutral(step(true, 9200)));
+    EXPECT_TRUE(step(false, 9250).system_button == 1);
+    states[0].Reset(); // the same reset used by bridge OFF and SteamVR handoff
+    EXPECT_TRUE(neutral(step(false, 9260)));
+    EXPECT_TRUE(neutral(step(true, 9300)));
+    states[0].Reset();
+    EXPECT_TRUE(neutral(step(true, 9310))); // already held when streaming resumes
+    EXPECT_TRUE(neutral(step(false, 9350)));
+    EXPECT_TRUE(neutral(step(false, 9800))); // no ghost single after resuming mid-press
+}
+
 void TestIndexPressureHysteresis() {
     pib::FollowSlamAligner aligner({});
     pib::IndexHandInputState left, right;
     pib::LighthouseControllerSample src{};
     src.connected = true;
     src.serial = "first";
-    auto map = [&](pib::IndexHandInputState& state, bool is_right = false) {
-        return pib::MapIndexToPicoHand(src, is_right, aligner, {}, {}, state);
+    auto map = [&](pib::IndexHandInputState& state, uint64_t now, bool is_right = false) {
+        return pib::MapIndexToPicoHand(src, is_right, aligner, {}, {}, state, now);
     };
 
 #ifdef PIB_WITH_LIBLH
@@ -1090,7 +1178,7 @@ void TestIndexPressureHysteresis() {
     raw.fingerIndex = raw.fingerMiddle = raw.fingerRing = raw.fingerPinky = 1.0;
     raw.gripClick = raw.trackpadClick = true; // Wand-only fields must not affect Index
     pib::CopyIndexInput(raw, src);
-    auto curled = map(left);
+    auto curled = map(left, 1000);
     EXPECT_TRUE(curled.grip == 0 && (curled.buttons & PIB_BTN_GRIP) == 0);
     EXPECT_TRUE(curled.system_button == 0 && curled.touches == PIB_TOUCH_THUMBREST);
     raw.trackpadForce = 0.25;
@@ -1099,48 +1187,68 @@ void TestIndexPressureHysteresis() {
     EXPECT_TRUE(src.trackpad_force == 0.25f && src.grip_force == 0.15f);
 #endif
     src.trackpad_touch = true;
+    src.trackpad_force = 0.8f;
+    src.grip_force = 0.0f;
+    EXPECT_TRUE(map(left, 1010).system_button == 0);
+    EXPECT_TRUE(map(left, 1310).system_button == 0);
+    src.trackpad_force = 0.20f;
+    EXPECT_TRUE(map(left, 1320).system_button == 0);
     src.trackpad_force = 0.24f;
     src.grip_force = 0.14f;
-    auto light = map(left);
+    auto light = map(left, 1330);
     EXPECT_TRUE(light.system_button == 0 && light.touches == PIB_TOUCH_THUMBREST);
     EXPECT_TRUE((light.buttons & PIB_BTN_GRIP) == 0 && light.grip == pib_encode_unit(0.14f));
 
     src.trackpad_force = 0.25f;
     src.grip_force = 0.15f;
-    auto down = map(left);
-    EXPECT_TRUE(down.system_button == 1 && (down.buttons & PIB_BTN_GRIP) != 0);
+    auto down = map(left, 1400);
+    EXPECT_TRUE(down.system_button == 0 && (down.buttons & PIB_BTN_GRIP) != 0);
     EXPECT_TRUE((down.buttons & (PIB_BTN_APP | PIB_BTN_TOUCHPAD | PIB_BTN_HOME)) == 0);
     src.trackpad_force = 0.22f;
     src.grip_force = 0.10f;
-    auto held = map(left);
-    auto other = map(right, true);
+    EXPECT_TRUE(map(left, 1599).system_button == 0);
+    auto held = map(left, 1600);
+    auto other = map(right, 1600, true);
     EXPECT_TRUE(held.system_button == 1 && (held.buttons & PIB_BTN_GRIP) != 0);
     EXPECT_TRUE(other.system_button == 0 && (other.buttons & PIB_BTN_GRIP) == 0);
-    src.trackpad_force = 0.20f;
+    EXPECT_TRUE(map(left, 2700).system_button == 1); // sustained Home, not a pulse
+    EXPECT_TRUE(map(right, 2700, true).system_button == 0);
     src.grip_force = 0.05f;
-    auto up = map(left);
+    auto up = map(left, 2710);
     EXPECT_TRUE(up.system_button == 0 && (up.buttons & PIB_BTN_GRIP) == 0);
-
-    src.trackpad_force = 1.0f;
     src.grip_force = 2.0f;
-    EXPECT_TRUE(map(left).grip == 255);
+    EXPECT_TRUE(map(left, 2720).grip == 255);
+    EXPECT_TRUE(map(left, 2919).system_button == 0);
+    EXPECT_TRUE(map(left, 2920).system_button == 1);
+    src.trackpad_force = 0.20f;
+    EXPECT_TRUE(map(left, 2930).system_button == 0);
+    src.trackpad_force = 0.25f;
+    EXPECT_TRUE(map(left, 2940).system_button == 0);
+    EXPECT_TRUE(map(left, 3140).system_button == 1);
     src.trackpad_force = 0.22f;
     src.grip_force = 0.10f;
     src.serial = "replacement";
-    src.system_click = true;
-    auto replaced = map(left);
-    EXPECT_TRUE(replaced.system_button == 0 && (replaced.buttons & PIB_BTN_GRIP) == 0);
-    EXPECT_TRUE(replaced.buttons == PIB_BTN_APP && replaced.app_virtual_key == 0);
-    src.system_click = false;
+    auto replaced = map(left, 3150);
+    EXPECT_TRUE(replaced.system_button == 0 && replaced.buttons == 0);
     src.trackpad_force = src.grip_force = 1.0f;
-    EXPECT_TRUE(map(left).system_button == 1);
+    EXPECT_TRUE(map(left, 3160).system_button == 0);
+    EXPECT_TRUE(map(left, 3360).system_button == 1);
     src.connected = false;
-    EXPECT_TRUE(map(left).buttons == 0 && !left.home_down && !left.grip_down);
+    EXPECT_TRUE(map(left, 3370).buttons == 0 && !left.recenter_since_ms &&
+                !left.trackpad_pressed && !left.grip_pressed);
     src.connected = true;
     src.trackpad_force = 0.22f;
     src.grip_force = -1.0f;
-    auto reconnected = map(left);
+    auto reconnected = map(left, 3600);
     EXPECT_TRUE(reconnected.system_button == 0 && reconnected.buttons == 0 && reconnected.grip == 0);
+
+    src.trackpad_force = 0.0f;
+    src.grip_force = 1.0f;
+    EXPECT_TRUE(map(left, 3610).system_button == 0);
+    src.trackpad_force = 1.0f;
+    src.grip_force = 0.0f;
+    EXPECT_TRUE(map(right, 3610, true).system_button == 0);
+    EXPECT_TRUE(map(right, 3810, true).system_button == 0); // no cross-hand chord
 }
 
 void TestControllerShmEncoderAndRingBuffer() {
@@ -1262,13 +1370,13 @@ void TestControllerShmEncoderAndRingBuffer() {
 
     const int64_t t0 = 500000000000ll;
     PibAlgoResult enc[2]{};
-    pib::EncodeControllerAlgoResult(0, hl, t0, &enc[0]);
-    pib::EncodeControllerAlgoResult(1, hr, t0, &enc[1]);
+    pib::EncodeControllerAlgoResult(0, hl, t0, 0, &enc[0]);
+    pib::EncodeControllerAlgoResult(1, hr, t0, 79, &enc[1]);
     const double zero_motion[3]{};
     for (const auto& h : enc) {
         EXPECT_TRUE(h.timestamp_ns == t0);
-        EXPECT_TRUE(std::memcmp(h.lin_vel, zero_motion, sizeof(zero_motion)) == 0);
-        EXPECT_TRUE(std::memcmp(h.ang_vel, zero_motion, sizeof(zero_motion)) == 0);
+        EXPECT_TRUE(std::memcmp(h.lin_vel, zero_motion, sizeof(zero_motion)) != 0);
+        EXPECT_TRUE(std::memcmp(h.ang_vel, zero_motion, sizeof(zero_motion)) != 0);
         EXPECT_TRUE(std::memcmp(h.lin_acc, zero_motion, sizeof(zero_motion)) == 0);
         EXPECT_TRUE(std::memcmp(h.ang_acc, zero_motion, sizeof(zero_motion)) == 0);
     }
@@ -1294,22 +1402,28 @@ void TestControllerShmEncoderAndRingBuffer() {
     simulate_pico_forward(0, slot42[0], t0, recenter, gl, ll);
     simulate_pico_forward(1, slot42[1], t0, recenter, gr, lr);
 
-    // Check dt=0 exact global pose, orientation, zero motion and flags.
+    // At dt=0 preserve the measured pose and round-trip world motion.
     EXPECT_TRUE(gl.type == 1 && gl.confidence == 1 && gl.error == 0);
     EXPECT_TRUE(gr.type == 1 && gr.confidence == 1 && gr.error == 0);
     EXPECT_NEAR(gl.x / 1000.0, want_l.p.x, 1e-5);
     EXPECT_NEAR(gl.y / 1000.0, want_l.p.y, 1e-5);
     EXPECT_NEAR(gl.z / 1000.0, want_l.p.z, 1e-5);
     EXPECT_NEAR(pib::Quat::AngleRad({gl.rw, gl.rx, gl.ry, gl.rz}, want_l.q), 0.0, 1e-5);
-    EXPECT_TRUE(gl.lin_vel[0] == 0 && gl.lin_vel[1] == 0 && gl.lin_vel[2] == 0);
-    EXPECT_TRUE(gl.ang_vel[0] == 0 && gl.ang_vel[1] == 0 && gl.ang_vel[2] == 0);
+    const auto check_motion = [&](const PibAlgoResult& result, const pib::Pose3& pose,
+                                  pib::Vec3 lv, pib::Vec3 av, pib::Vec3 lever_m) {
+        const auto expected_v = lv - av.cross(pose.q.rotate(lever_m));
+        const pib::Vec3 actual_v{result.lin_vel[0], result.lin_vel[1], result.lin_vel[2]};
+        const pib::Vec3 actual_w{result.ang_vel[0], result.ang_vel[1], result.ang_vel[2]};
+        EXPECT_NEAR((actual_v / 1000.0 - expected_v).norm(), 0.0, 1e-6);
+        EXPECT_NEAR((actual_w - av).norm(), 0.0, 1e-6);
+    };
+    check_motion(gl, want_l, want_lv_l, want_av_l, {-0.0072606, -0.0164648, 0.0064187});
 
     EXPECT_NEAR(gr.x / 1000.0, want_r.p.x, 1e-5);
     EXPECT_NEAR(gr.y / 1000.0, want_r.p.y, 1e-5);
     EXPECT_NEAR(gr.z / 1000.0, want_r.p.z, 1e-5);
     EXPECT_NEAR(pib::Quat::AngleRad({gr.rw, gr.rx, gr.ry, gr.rz}, want_r.q), 0.0, 1e-5);
-    EXPECT_TRUE(gr.lin_vel[0] == 0 && gr.lin_vel[1] == 0 && gr.lin_vel[2] == 0);
-    EXPECT_TRUE(gr.ang_vel[0] == 0 && gr.ang_vel[1] == 0 && gr.ang_vel[2] == 0);
+    check_motion(gr, want_r, want_lv_r, want_av_r, {0.0072606, -0.0164648, 0.0064187});
 
     // Check recentered local pose matches recenter * global!
     pib::Pose3 exp_ll = recenter * want_l;
@@ -1318,19 +1432,42 @@ void TestControllerShmEncoderAndRingBuffer() {
     EXPECT_NEAR(ll.z / 1000.0, exp_ll.p.z, 1e-5);
     EXPECT_NEAR(pib::Quat::AngleRad({ll.rw, ll.rx, ll.ry, ll.rz}, exp_ll.q), 0.0, 1e-5);
 
-    // PICO can request +40 ms, but the zero motion fields keep the pose unchanged.
-    const int64_t t40 = t0 + 40000000ll;
+    // At 80 ms the keepalive retains the pose and a new QTimer but clears motion.
+    const int64_t held_qtimer = t0 + 80 * kNsPerMs;
+    const int64_t query_qtimer = held_qtimer + 40 * kNsPerMs;
+    PibAlgoResult held{};
+    pib::EncodeControllerAlgoResult(0, hl, held_qtimer, 80, &held);
+    EXPECT_TRUE(held.timestamp_ns == held_qtimer && held.type == 1 && held.confidence == 1);
+    EXPECT_TRUE(std::memcmp(held.lin_vel, zero_motion, sizeof(zero_motion)) == 0);
+    EXPECT_TRUE(std::memcmp(held.ang_vel, zero_motion, sizeof(zero_motion)) == 0);
     PibAlgoResult gl40{}, ll40{};
-    simulate_pico_forward(0, slot42[0], t40, recenter, gl40, ll40);
-    EXPECT_TRUE(gl40.timestamp_ns == t40 && ll40.timestamp_ns == t40);
+    simulate_pico_forward(0, held, query_qtimer, recenter, gl40, ll40);
+    EXPECT_TRUE(gl40.timestamp_ns == query_qtimer && ll40.timestamp_ns == query_qtimer);
     EXPECT_TRUE(gl40.x == gl.x && gl40.y == gl.y && gl40.z == gl.z);
-    EXPECT_TRUE(gl40.rw == gl.rw && gl40.rx == gl.rx && gl40.ry == gl.ry && gl40.rz == gl.rz);
+    EXPECT_NEAR(pib::Quat::AngleRad({gl40.rw, gl40.rx, gl40.ry, gl40.rz}, {gl.rw, gl.rx, gl.ry, gl.rz}), 0.0, 1e-6);
     EXPECT_TRUE(ll40.x == ll.x && ll40.y == ll.y && ll40.z == ll.z);
+
+    // Limits are vector magnitudes, not per-axis clamps, and remain above 2 m/s and 2 rad/s.
+    PibControllerHand fast = hl;
+    fast.lin_vel[0] = 3;
+    fast.lin_vel[1] = 4;
+    fast.lin_vel[2] = 12;
+    fast.ang_vel[0] = 10;
+    fast.ang_vel[1] = -10;
+    fast.ang_vel[2] = 10;
+    PibAlgoResult limited{};
+    pib::EncodeControllerAlgoResult(0, fast, t0, 0, &limited);
+    const pib::Vec3 lv{limited.lin_vel[0], limited.lin_vel[1], limited.lin_vel[2]};
+    const pib::Vec3 av{limited.ang_vel[0], limited.ang_vel[1], limited.ang_vel[2]};
+    EXPECT_NEAR(lv.norm(), 4000.0, 1e-9);
+    EXPECT_NEAR(av.norm(), 12.0, 1e-9);
+    EXPECT_TRUE(std::memcmp(limited.lin_acc, zero_motion, sizeof(zero_motion)) == 0 &&
+                std::memcmp(limited.ang_acc, zero_motion, sizeof(zero_motion)) == 0);
 
     // Check offline encoding keeps is_6dof_hw=1 and sets type=0, confidence=0
     PibControllerHand off_h{};
     PibAlgoResult off_r{};
-    pib::EncodeControllerAlgoResult(0, off_h, t40, &off_r);
+    pib::EncodeControllerAlgoResult(0, off_h, held_qtimer, 0, &off_r);
     EXPECT_TRUE(off_r.type == 0 && off_r.confidence == 0 && off_r.is_6dof_hw == 1 && off_r.model_type == 1.0);
 }
 
@@ -1359,7 +1496,7 @@ void TestBatteryPackingAimOffsetsAndHandoffHardening() {
     EXPECT_TRUE(def_cfg.use_explicit_grip == true);
     pib::IndexHandInputState input_state;
     PibControllerHand lh = pib::MapIndexToPicoHand(src, false, aligner,
-                                                    def_cfg.left_aim_offset, def_cfg.left_grip_offset, input_state);
+                                                     def_cfg.left_aim_offset, def_cfg.left_grip_offset, input_state, 1000);
     EXPECT_TRUE(pib_unpack_battery_pct(lh.battery_pct_flags, lh.battery_level) == 63);
     EXPECT_TRUE(pib_unpack_battery_charging(lh.battery_pct_flags) == 1);
 
@@ -1560,6 +1697,7 @@ int main(int argc, char** argv) {
     TestControllerShmEncoderAndRingBuffer();
     TestIndexToPicoMappingAndConfigRoundTrip();
     TestOpenHousePosePassthrough();
+    TestIndexSystemGestures();
     TestIndexPressureHysteresis();
     TestUdpLoopbackEndToEnd();
     TestBatteryPackingAimOffsetsAndHandoffHardening();
