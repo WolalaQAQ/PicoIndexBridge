@@ -43,7 +43,7 @@ public:
     void Begin() { state_.fetch_add(0x100000001ull, std::memory_order_acq_rel); }
     void End() { state_.fetch_add(0xffffffffull, std::memory_order_release); }
 
-    bool Sample(const Type3Ring& ring, ControllerPair& pair, uint64_t& stamp) const {
+    bool Sample(const Type3Ring& ring, ControllerPair& pair, int32_t& index) const {
         const uint64_t before = state_.load(std::memory_order_acquire);
         if (static_cast<uint32_t>(before)) return false;
         const int32_t i = __atomic_load_n(&ring.header.write_index, __ATOMIC_ACQUIRE);
@@ -57,7 +57,7 @@ public:
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (i != __atomic_load_n(&ring.header.write_index, __ATOMIC_RELAXED) ||
             before != state_.load(std::memory_order_acquire)) return false;
-        stamp = before | static_cast<uint32_t>(i);
+        index = i;
         return true;
     }
 
@@ -81,26 +81,28 @@ public:
         uint32_t selected = 0;
         ControllerPair pair{};
         for (int h = 0; h < 2; ++h) {
-            if (wanted & (1u << h)) {
+            const uint32_t bit = 1u << h;
+            if (wanted & bit) {
                 PibLivePoseShm sample = *pose;
                 sample.pose_qtimer_ns = qtimer_ns;
                 sample.sample_boottime_ms = now_ms;
                 EncodeLivePoseControllerSample(h, sample, &pair.hand[h]);
                 if (pair.hand[h].type) {
-                    selected |= 1u << h;
+                    selected |= bit;
+                    awaiting_native_[h] = false;
                     continue;
                 }
             }
-            if (native) {
-                const auto& raw = native->hand[h];
-                // A sample from before a virtual hand relinquished ownership
-                // must not move an active hand's prediction time backward.
-                if (!raw.type || (raw.timestamp_ns > 0 && raw.timestamp_ns <= qtimer_ns &&
-                    qtimer_ns - raw.timestamp_ns <= kNativeMaxAgeNs &&
-                    raw.timestamp_ns >= last_valid_time_[h])) {
-                    pair.hand[h] = raw;
-                    continue;
-                }
+            // Do not replay the slot cached at release. After the stock writer
+            // advances, only it and the stock client interpret native timestamps.
+            if ((last_selected_ & bit) && native) {
+                release_stamp_[h] = native_stamp;
+                awaiting_native_[h] = true;
+            }
+            if (native && (!awaiting_native_[h] || native_stamp != release_stamp_[h])) {
+                awaiting_native_[h] = false;
+                std::memcpy(&pair.hand[h], &native->hand[h], sizeof(pair.hand[h]));
+                continue;
             }
             PibControllerHand offline{};
             EncodeControllerAlgoResult(h, offline, qtimer_ns, 0, &pair.hand[h]);
@@ -121,20 +123,17 @@ public:
             had_native_ = true;
             last_native_stamp_ = native_stamp;
         }
-        for (int h = 0; h < 2; ++h) {
-            if (pair.hand[h].type) last_valid_time_[h] = pair.hand[h].timestamp_ns;
-        }
         return true;
     }
 
     uint32_t virtual_mask() const { return last_selected_; }
 
 private:
-    static constexpr int64_t kNativeMaxAgeNs = 100000000;
     Type3Ring& ring_;
     int32_t index_ = -1;
     uint32_t count_ = 0, last_selected_ = 0, last_valid_ = 0;
-    int64_t last_valid_time_[2]{};
+    uint64_t release_stamp_[2]{};
+    bool awaiting_native_[2]{};
     uint64_t last_native_stamp_ = 0;
     bool had_native_ = false;
 };

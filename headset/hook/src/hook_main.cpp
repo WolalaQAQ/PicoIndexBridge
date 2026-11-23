@@ -115,6 +115,12 @@ unsigned physical_mask_locked() {
     return (g_state.phys_left() ? 1u : 0u) | (g_state.phys_right() ? 2u : 0u);
 }
 
+void observe_physical_input_locked(const pxrControllerInputData_& raw, uint64_t now_ms) {
+    if (!pib::DetectPhysicalUserInput(raw, physical_mask_locked())) return;
+    g_phys_user_until_ms = now_ms + kPhysicalActivityHoldMs;
+    g_state.YieldToPhysical(now_ms);
+}
+
 // UDP socket & peer (PC daemon)
 int g_udp_fd = -1;
 std::mutex g_peer_mtx;
@@ -318,10 +324,7 @@ int proxy_GetPhyControllerInputData(pxrControllerInputData_* out) {
     if (out) {
         uint64_t now = now_boottime_ms();
         std::lock_guard<std::mutex> lk(g_state_mtx);
-        if (rc == 0 && pib::DetectPhysicalUserInput(*out, physical_mask_locked())) {
-            g_phys_user_until_ms = now + kPhysicalActivityHoldMs;
-            g_state.YieldToPhysical(now);
-        }
+        if (rc == 0) observe_physical_input_locked(*out, now);
         g_state.MergeInputData(out, now);
     }
     return rc;
@@ -801,9 +804,19 @@ void send_hmd_pose_to_pc(const struct sockaddr_in& peer, uint64_t now_ms) {
     bool pl = g_orig_GetConnectState ? (g_orig_GetConnectState(0) == 1) : false;
     bool pr = g_orig_GetConnectState ? (g_orig_GetConnectState(1) == 1) : false;
     pkt.status_flags = g_status_flags.load(std::memory_order_relaxed);
+    bool poll_physical;
     {
         std::lock_guard<std::mutex> lk(g_state_mtx);
         g_state.UpdatePhysicalState(pl, pr);
+        poll_physical = (pl || pr) && g_state.IsAnyVirtualActive(now_ms);
+    }
+    // The foreground client may stop polling the physical getter while virtual
+    // controllers are selected. Sample the stock cache without merging inputs.
+    pxrControllerInputData_ raw{};
+    const bool sampled = poll_physical && g_orig_GetInputData && g_orig_GetInputData(&raw) == 0;
+    {
+        std::lock_guard<std::mutex> lk(g_state_mtx);
+        if (sampled) observe_physical_input_locked(raw, now_ms);
         pkt.phys_left_connected = pl ? 1 : 0;
         pkt.phys_right_connected = pr ? 1 : 0;
         pkt.virtual_active = g_state.IsAnyVirtualActive(now_ms) ? 1 : 0;

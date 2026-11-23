@@ -82,7 +82,9 @@ void CheckPublisher() {
         h.model_type = 7.0; // deliberately not normalized on the native path
         h.tail140[22] = 71;
     }
-    CHECK(publisher.Step(&raw, 1, nullptr, now + 81, Tick(now + 81)));
+    CHECK(publisher.Step(nullptr, 0, nullptr, now + 81, Tick(now + 81)));
+    CHECK(latest().hand[0].type == 0 && latest().hand[1].type == 0);
+    CHECK(publisher.Step(&raw, 1, nullptr, now + 82, Tick(now + 82)));
     CHECK(publisher.virtual_mask() == 0 && std::memcmp(&latest(), &raw, sizeof(raw)) == 0);
     CHECK(!publisher.Step(&raw, 1, nullptr, now + 82, Tick(now + 82)));
     live.active_mask = 1;
@@ -99,6 +101,8 @@ void CheckPublisher() {
     live.lease_until_boottime_ms = now + 84;
     for (auto& h : raw.hand) h.timestamp_ns = Tick(now + 85);
     CHECK(publisher.Step(&raw, 2, &live, now + 85, Tick(now + 85)));
+    CHECK(latest().hand[0].type == 0 && latest().hand[1].type == 0);
+    CHECK(publisher.Step(&raw, 3, nullptr, now + 86, Tick(now + 86)));
     CHECK(!publisher.virtual_mask() && std::memcmp(&latest(), &raw, sizeof(raw)) == 0);
     // Supplier fault: no fresh pose and no original frame; do not latch virtual.
     live.lease_until_boottime_ms = now + 90;
@@ -120,18 +124,80 @@ void CheckPublisher() {
 
     pib::NativePublishProgress progress;
     pib::ControllerPair snapshot{};
-    uint64_t stamp = 0;
-    CHECK(progress.Sample(*read_map, snapshot, stamp));
+    int32_t index = -1;
+    CHECK(progress.Sample(*read_map, snapshot, index));
+    const int32_t before_callback = index;
     progress.Begin();
     progress.Begin();
-    CHECK(!progress.Sample(*read_map, snapshot, stamp));
+    CHECK(!progress.Sample(*read_map, snapshot, index));
     progress.End();
-    CHECK(!progress.Sample(*read_map, snapshot, stamp));
+    CHECK(!progress.Sample(*read_map, snapshot, index));
     progress.End();
-    CHECK(progress.Sample(*read_map, snapshot, stamp));
+    CHECK(progress.Sample(*read_map, snapshot, index));
+    CHECK(index == before_callback); // Completed callbacks did not commit a slot.
     CHECK(std::memcmp(&snapshot, &latest(), sizeof(snapshot)) == 0);
     munmap(const_cast<pib::Type3Ring*>(read_map), 0x8fe8);
     std::puts("ring: sealed client write, virtual-first, native/virtual/native, mixed, deadline, wrap");
+}
+
+void CheckNativeHandoff() {
+    pib::Type3Ring ring{};
+    pib::InitType3Ring(ring);
+    pib::DualRingPublisher publisher(ring);
+    const auto latest = [&]() -> const pib::ControllerPair& {
+        return ring.slots[ring.header.write_index];
+    };
+    constexpr uint64_t now = 1000;
+    pib::ControllerPair raw{};
+    std::memset(&raw, 0xa5, sizeof(raw)); // Include OEM bytes outside the interpreted fields.
+    for (auto& h : raw.hand) h.type = h.confidence = 1;
+    raw.hand[0].timestamp_ns = Tick(now + 50);
+    raw.hand[1].timestamp_ns = Tick(now - 150);
+    CHECK(publisher.Step(&raw, 1, nullptr, now, Tick(now)));
+    CHECK(std::memcmp(&latest(), &raw, sizeof(raw)) == 0);
+    raw.hand[0].timestamp_ns = UINT64_C(1600000000000000000); // Different epoch.
+    const int32_t previous = ring.header.write_index;
+    CHECK(publisher.Step(&raw, 2, nullptr, now + 1, Tick(now + 1)));
+    CHECK(ring.header.write_index == previous + 1 && std::memcmp(&latest(), &raw, sizeof(raw)) == 0);
+
+    pib::PibLivePoseShm live{};
+    live.magic = pib::kLivePoseMagic;
+    live.version = pib::kLivePoseVersion;
+    live.active_mask = 1;
+    live.frame_rx_boottime_ms = live.sample_boottime_ms = now;
+    live.lease_until_boottime_ms = now + 20;
+    for (auto& hand : live.hands) {
+        hand.orientation_xyzw[3] = 1;
+        hand.tracking_valid = 1;
+    }
+    CHECK(publisher.Step(&raw, 2, &live, now + 2, Tick(now + 2)));
+    CHECK(publisher.virtual_mask() == 1 && latest().hand[0].type == 1);
+    CHECK(std::memcmp(&latest().hand[1], &raw.hand[1], sizeof(raw.hand[1])) == 0);
+
+    // Left releases while right is acquired: do not replay the frozen left slot.
+    live.active_mask = 2;
+    CHECK(publisher.Step(&raw, 2, &live, now + 3, Tick(now + 3)));
+    CHECK(publisher.virtual_mask() == 2 && latest().hand[0].type == 0 && latest().hand[1].type == 1);
+    CHECK(publisher.Step(&raw, 2, nullptr, now + 4, Tick(now + 4)));
+    CHECK(publisher.virtual_mask() == 0 && latest().hand[0].type == 0 && latest().hand[1].type == 0);
+    CHECK(!publisher.Step(&raw, 2, nullptr, now + 5, Tick(now + 5)));
+
+    // First new stock slot resumes both hands even if the clock runs backwards.
+    raw.hand[0].timestamp_ns = 1;
+    raw.hand[1].timestamp_ns = Tick(now + 55);
+    CHECK(publisher.Step(&raw, 3, nullptr, now + 6, Tick(now + 6)));
+    CHECK(std::memcmp(&latest(), &raw, sizeof(raw)) == 0);
+    const int32_t resumed = ring.header.write_index;
+    CHECK(publisher.Step(&raw, 4, nullptr, now + 7, Tick(now + 7)));
+    CHECK(ring.header.write_index == resumed + 1 && std::memcmp(&latest(), &raw, sizeof(raw)) == 0);
+
+    // When no native slot exists at release there is nothing to quarantine.
+    live.active_mask = 3;
+    CHECK(publisher.Step(nullptr, 0, &live, now + 8, Tick(now + 8)));
+    CHECK(publisher.Step(nullptr, 0, nullptr, now + 21, Tick(now + 21)));
+    CHECK(publisher.Step(&raw, 5, nullptr, now + 22, Tick(now + 22)));
+    CHECK(std::memcmp(&latest(), &raw, sizeof(raw)) == 0);
+    std::puts("ring: exact native bytes across clock domains, per-hand frozen-slot handoff");
 }
 
 int64_t BootMs() {
@@ -266,8 +332,10 @@ void CheckLibrary(bool stock, const char* callback_reloc, const char* get_reloc)
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc == 1) CheckPublisher();
-    else if (argc == 4 && (std::strcmp(argv[1], "stock") == 0 || std::strcmp(argv[1], "fixture") == 0))
+    if (argc == 1) {
+        CheckPublisher();
+        CheckNativeHandoff();
+    } else if (argc == 4 && (std::strcmp(argv[1], "stock") == 0 || std::strcmp(argv[1], "fixture") == 0))
         CheckLibrary(std::strcmp(argv[1], "stock") == 0, argv[2], argv[3]);
     else return 2;
     std::printf("%d/%d checks passed\n", checks - failed, checks);

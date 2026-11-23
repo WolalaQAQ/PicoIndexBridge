@@ -118,7 +118,8 @@ void* PublishLoop(void* arg) {
     pib::LivePoseReader mailbox;
     pib::ControllerPair native{};
     uint64_t stamp = 0;
-    bool have_native = false, have_mailbox = false;
+    int32_t native_index = -1;
+    bool have_mailbox = false;
     int64_t next_open_ms = 0;
     int64_t start = ClockNs(CLOCK_MONOTONIC);
     for (int64_t tick = 0; !state.stop.load(std::memory_order_relaxed); ++tick) {
@@ -133,13 +134,18 @@ void* PublishLoop(void* arg) {
             next_open_ms = now_ms + 1000;
         }
         pib::ControllerPair current{};
-        if (g_native_edges.Sample(*state.native, current, stamp)) {
-            native = current;
-            have_native = true;
+        int32_t index;
+        // An OEM callback can finish without committing a slot. Its generation
+        // guards the snapshot but must not release a hand waiting on native data.
+        if (g_native_edges.Sample(*state.native, current, index) &&
+            (index != native_index || std::memcmp(&native, &current, sizeof(native)) != 0)) {
+            std::memcpy(&native, &current, sizeof(native));
+            native_index = index;
+            ++stamp;
         }
         pib::PibLivePoseShm pose{};
         const uint32_t before_mask = publisher.virtual_mask();
-        publisher.Step(have_native ? &native : nullptr, stamp,
+        publisher.Step(native_index >= 0 ? &native : nullptr, stamp,
                        mailbox.Read(now_ms, &pose) ? &pose : nullptr, now_ms, QTimerNs());
         if (publisher.virtual_mask() != before_mask) {
             __android_log_print(ANDROID_LOG_INFO, kLogTag, "public ring virtual mask: %x -> %x",
