@@ -49,8 +49,13 @@ public partial class MainWindow : Window
 
     internal void ShowPanel()
     {
-        Show();
         if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        Show();
+        if (WindowState == WindowState.Minimized)
+        {
+            WindowState = WindowState.Normal;
+            if (!IsVisible) Show();
+        }
         Activate();
     }
 

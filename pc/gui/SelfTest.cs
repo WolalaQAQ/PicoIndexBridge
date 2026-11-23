@@ -88,8 +88,18 @@ internal static class SelfTest
                 VisualStatus.From(null, true, false).Mode == LinkMode.ApiUnavailable &&
                 VisualStatus.From(null, false, false).Mode == LinkMode.Offline, "status modes");
             using (var icon = TrayIcon.Draw(health.Color))
-                Require(icon.Size.Width >= 16, "tray icon");
-            results.Add("PASS: tray icon, status colors / modes and tooltip.");
+                Require(!icon.IsInvalid && !icon.IsClosed, "owned native tray icon");
+            Require(Marshal.SizeOf<TrayIcon.NotificationData>() == (IntPtr.Size == 8 ? 976 : 956),
+                "NOTIFYICONDATAW layout");
+            bool hide = false;
+            using (var tray = new TrayIcon(() => { }, () => hide = true, () => []))
+            {
+                IntPtr owner = tray.Handle;
+                Require(owner != IntPtr.Zero && !IsWindowVisible(owner), "hidden native tray message window");
+                SendMessage(owner, 0x0010, 0, 0);
+                Require(hide && IsWindow(owner), "tray WM_CLOSE hides instead of destroying the owner");
+            }
+            results.Add("PASS: native tray window, owned icon, Win32 layout, status colors and tooltip.");
 
             ExerciseHttpAsync().GetAwaiter().GetResult();
             results.Add("PASS: mocked GET /api/status and all three POST routes; HTTP and JSON failure handling.");
@@ -211,4 +221,9 @@ internal static class SelfTest
 
     [DllImport("user32.dll")]
     private static extern bool AreDpiAwarenessContextsEqual(IntPtr first, IntPtr second);
+
+    [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+    private static extern IntPtr SendMessage(IntPtr hwnd, int message, IntPtr wparam, IntPtr lparam);
 }

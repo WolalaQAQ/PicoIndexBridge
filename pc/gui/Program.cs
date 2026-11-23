@@ -20,9 +20,11 @@ internal static class Program
     private static int Main(string[] args)
     {
         Forms.Application.SetHighDpiMode(Forms.HighDpiMode.PerMonitorV2);
-        var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         if (args.FirstOrDefault() == "--self-test")
+        {
+            _ = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
             return SelfTest.Run(args.ElementAtOrDefault(1));
+        }
 
         using var identity = WindowsIdentity.GetCurrent();
         var name = @"Local\PicoIndexBridge.Gui." + identity.User?.Value;
@@ -36,12 +38,17 @@ internal static class Program
 
         try
         {
+            var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+            bool show = args.Contains("--show");
+            app.DispatcherUnhandledException += (_, e) =>
+                TrayLog.Write($"WPF unhandled: {e.Exception.GetType().Name}: {e.Exception.Message}");
+            TrayLog.Write($"starting show_requested={show}");
             using var gui = new TrayHost(app);
             var wait = ThreadPool.RegisterWaitForSingleObject(activate, (_, _) =>
                 app.Dispatcher.InvokeAsync(gui.ShowPanel), null, Timeout.Infinite, false);
             try
             {
-                app.Startup += (_, _) => gui.Start(args.Contains("--show"));
+                gui.Start(show);
                 return app.Run();
             }
             finally { wait.Unregister(null); }
@@ -61,20 +68,13 @@ internal sealed class TrayHost : IDisposable
     private readonly DaemonApi api;
     private readonly CancellationTokenSource lifetime = new();
     private readonly DispatcherTimer poll;
-    private readonly Forms.NotifyIcon tray = new();
-    private readonly Forms.ContextMenuStrip menu = new();
-    private readonly Forms.ToolStripMenuItem toggle;
-    private readonly Forms.ToolStripMenuItem wake;
-    private readonly Forms.ToolStripMenuItem sleep;
-    private readonly Forms.ToolStripMenuItem restart;
-    private readonly Forms.ToolStripMenuItem stopAndExit;
-    private System.Drawing.Icon? icon;
-    private uint iconColor;
+    private readonly TrayIcon tray;
     private BridgeStatus? snapshot;
+    private int? loggedDaemonPid;
+    private bool loggedPanelData;
     private bool running, refreshing, busy, exiting;
     private bool autoStart = true;
     private long launchingSince;
-    private long lastMouseToggle;
 
     public TrayHost(Application app)
     {
@@ -90,18 +90,9 @@ internal sealed class TrayHost : IDisposable
         };
         poll.Tick += (_, _) => _ = RefreshAsync();
 
-        toggle = Item("打开状态面板", TogglePanel);
-        menu.Items.Add(new Forms.ToolStripSeparator());
-        wake = Item("唤醒基站", () => RunBle(DaemonCommand.Wake));
-        sleep = Item("休眠基站", () => RunBle(DaemonCommand.Sleep));
-        restart = Item("重启守护进程", () => _ = DoAsync("重启守护进程", RestartAsync));
-        menu.Items.Add(new Forms.ToolStripSeparator());
-        Item("仅退出托盘界面", Exit);
-        stopAndExit = Item("退出并停止守护进程", () =>
-            _ = DoAsync("停止守护进程", async () => { await StopDaemonAsync(); Exit(); return ""; }));
+        tray = new TrayIcon(TogglePanel, window.Hide, MenuItems);
         window.IsVisibleChanged += (_, _) =>
         {
-            toggle.Text = window.IsVisible ? "隐藏状态面板" : "打开状态面板";
             poll.Interval = TimeSpan.FromMilliseconds(window.IsVisible ? VisiblePollMs : HiddenPollMs);
             if (window.IsVisible)
             {
@@ -113,18 +104,19 @@ internal sealed class TrayHost : IDisposable
         {
             if (window.WindowState == WindowState.Minimized) window.Hide();
         };
-        tray.ContextMenuStrip = menu;
-        tray.MouseClick += (_, e) => TrayClick(e);
-        tray.MouseDoubleClick += (_, e) => TrayClick(e);
         Publish();
     }
 
     public void Start(bool show)
     {
-        tray.Visible = true;
-        if (show) ShowPanel();
-        poll.Start();
-        _ = RefreshAsync();
+        // Register explicitly on the STA instead of depending on WPF Startup/idle.
+        tray.Start();
+        app.Dispatcher.InvokeAsync(() =>
+        {
+            if (show) ShowPanel();
+            poll.Start();
+            _ = RefreshAsync();
+        });
     }
 
     public void ShowPanel()
@@ -138,22 +130,22 @@ internal sealed class TrayHost : IDisposable
         else ShowPanel();
     }
 
-    private void TrayClick(Forms.MouseEventArgs e)
+    private TrayMenuItem[] MenuItems()
     {
-        if (e.Button != Forms.MouseButtons.Left) return;
-        // Windows reports both click and double-click for a physical double-click.
-        long now = Environment.TickCount64;
-        if (lastMouseToggle != 0 && now - lastMouseToggle <= Forms.SystemInformation.DoubleClickTime) return;
-        lastMouseToggle = now;
-        TogglePanel();
-    }
-
-    private Forms.ToolStripMenuItem Item(string text, Action use)
-    {
-        var item = new Forms.ToolStripMenuItem(text);
-        item.Click += (_, _) => use();
-        menu.Items.Add(item);
-        return item;
+        bool online = snapshot is not null && !busy;
+        bool canStop = online && snapshot?.Pid is not null;
+        return
+        [
+            new(window.IsVisible ? "隐藏状态面板" : "打开状态面板", TogglePanel),
+            new("", null),
+            new("唤醒基站", () => RunBle(DaemonCommand.Wake), online),
+            new("休眠基站", () => RunBle(DaemonCommand.Sleep), online),
+            new("重启守护进程", () => _ = DoAsync("重启守护进程", RestartAsync), canStop && daemon.IsInstalled),
+            new("", null),
+            new("仅退出托盘界面", Exit),
+            new("退出并停止守护进程", () =>
+                _ = DoAsync("停止守护进程", async () => { await StopDaemonAsync(); Exit(); return ""; }), canStop)
+        ];
     }
 
     private async Task RefreshAsync()
@@ -187,24 +179,17 @@ internal sealed class TrayHost : IDisposable
     {
         bool launching = launchingSince != 0 && Environment.TickCount64 - launchingSince < 8000;
         var health = VisualStatus.From(snapshot, running, snapshot is null && (autoStart || launching));
-        if (icon is null || iconColor != health.Color)
-        {
-            var old = icon;
-            icon = TrayIcon.Draw(health.Color);
-            tray.Icon = icon;
-            iconColor = health.Color;
-            old?.Dispose();
-        }
-
-        var tooltip = health.Tooltip(snapshot);
-        if (tooltip.Length > 63) tooltip = tooltip[..63];
-        if (tray.Text != tooltip) tray.Text = tooltip;
+        tray.Appearance(health.Color, health.Tooltip(snapshot));
         if (window.IsVisible || autoStart)
             window.RenderStatus(snapshot, health);
-        bool ready = snapshot is not null && !busy;
-        wake.Enabled = sleep.Enabled = ready;
-        stopAndExit.Enabled = ready && snapshot?.Pid is not null;
-        restart.Enabled = stopAndExit.Enabled && daemon.IsInstalled;
+        if (snapshot?.Pid is int pid && (loggedDaemonPid != pid || window.IsVisible && !loggedPanelData))
+        {
+            TrayLog.Write($"status applied http=200 daemon_pid={pid} panel_visible={window.IsVisible}");
+            loggedDaemonPid = pid;
+            loggedPanelData = window.IsVisible;
+        }
+        else if (snapshot is null)
+            loggedDaemonPid = null;
         window.SetControls(snapshot is not null, health.Mode == LinkMode.Offline, daemon.IsInstalled, busy);
     }
 
@@ -295,7 +280,7 @@ internal sealed class TrayHost : IDisposable
     {
         window.SetFeedback(message);
         if (notifyWhenHidden && !window.IsVisible)
-            tray.ShowBalloonTip(2500, "PicoIndexBridge", message, Forms.ToolTipIcon.Info);
+            tray.Notify(message);
     }
 
     private void Exit()
@@ -304,7 +289,7 @@ internal sealed class TrayHost : IDisposable
         exiting = true;
         poll.Stop();
         lifetime.Cancel();
-        tray.Visible = false;
+        tray.Dispose();
         window.AllowClose = true;
         app.Shutdown();
     }
@@ -313,10 +298,7 @@ internal sealed class TrayHost : IDisposable
     {
         poll.Stop();
         lifetime.Cancel();
-        tray.Visible = false;
         tray.Dispose();
-        icon?.Dispose();
-        menu.Dispose();
         api.Dispose();
         lifetime.Dispose();
     }
