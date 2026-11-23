@@ -165,10 +165,10 @@
                     </Grid.ColumnDefinitions>
                     <StackPanel Margin="0,0,8,0">
                         <StackPanel Orientation="Horizontal">
-                            <Ellipse Width="8" Height="8" Fill="{Binding Dot}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                            <Ellipse x:Name="RowDot" Width="11" Height="11" Fill="{Binding Dot}" VerticalAlignment="Center" Margin="0,0,8,0"/>
                             <TextBlock Text="{Binding Title}" FontWeight="SemiBold"/>
                         </StackPanel>
-                        <TextBlock Text="{Binding Detail}" Style="{StaticResource Subtle}" Margin="16,2,0,0"
+                        <TextBlock Text="{Binding Detail}" Style="{StaticResource Subtle}" Margin="19,2,0,0"
                                    FontSize="11"/>
                     </StackPanel>
                     <StackPanel Grid.Column="1" VerticalAlignment="Center">
@@ -184,7 +184,7 @@
         <DataTemplate x:Key="StationRow">
             <Border BorderBrush="#314157" BorderThickness="0,1,0,0" Padding="0,7">
                 <DockPanel>
-                    <Ellipse DockPanel.Dock="Left" Fill="{Binding Dot}" Width="8" Height="8"
+                    <Ellipse x:Name="RowDot" DockPanel.Dock="Left" Fill="{Binding Dot}" Width="11" Height="11"
                              Margin="0,4,8,0" VerticalAlignment="Top"/>
                     <StackPanel>
                         <TextBlock Text="{Binding Title}" Style="{StaticResource Value}"/>
@@ -227,9 +227,9 @@
                 </StackPanel>
             </DockPanel>
             <Border Grid.Column="1" BorderBrush="#46617B" BorderThickness="1" CornerRadius="16"
-                    Background="#1F364C" Padding="11,6" VerticalAlignment="Center" Margin="10,0,0,0">
+                    Background="#121822" Padding="11,6" VerticalAlignment="Center" Margin="10,0,0,0">
                 <StackPanel Orientation="Horizontal">
-                    <Ellipse x:Name="HealthDot" Width="8" Height="8" Margin="0,0,7,0" Fill="#61CEDD"/>
+                    <Ellipse x:Name="HealthDot" Width="14" Height="14" Margin="0,0,8,0" VerticalAlignment="Center"/>
                     <TextBlock x:Name="HealthText" Text="正在连接" FontWeight="SemiBold"/>
                 </StackPanel>
             </Border>

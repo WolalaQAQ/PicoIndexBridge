@@ -13,6 +13,8 @@ using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using Drawing = System.Drawing;
+using Ellipse = System.Windows.Shapes.Ellipse;
 
 namespace PicoIndexBridgeGui;
 
@@ -38,7 +40,7 @@ internal static class SelfTest
             {"name":"HTC BS 演示 02","id_hex":"55667788","managed":true,"awake":false,"last_ok":false}
           ],
           "devices": [
-            {"role":"head_tracker","serial":"LHR-00000001","connected":true,"tracking":true,"battery_pct":95,"charging":false},
+            {"role":"head_tracker","serial":"LHR-00000001","connected":false,"tracking":false,"battery_pct":95,"charging":false},
             {"role":"left_controller","serial":"LHR-00000002","connected":true,"tracking":true,"battery_pct":88,"charging":true},
             {"role":"right_controller","serial":"LHR-00000003","connected":true,"tracking":true,"battery_pct":72,"charging":false},
             {"role":"body_tracker","serial":"LHR-00000004","connected":true,"tracking":false,"battery_pct":18,"charging":false}
@@ -80,13 +82,36 @@ internal static class SelfTest
                 DaemonApi.ParsePort("invalid") == 29756, "port defaults");
             results.Add("PASS: full/missing/invalid JSON fields, port defaults, 80-log truncation.");
 
-            var health = VisualStatus.From(full, true, false);
-            Require(health.Mode == LinkMode.Active && health.Tooltip(full).Contains("左 88% 右 72%") &&
-                VisualStatus.From(full with { VirtualActive = false, SteamVr = true }, true, false).Mode == LinkMode.Handoff &&
-                VisualStatus.From(full with { VirtualActive = false }, true, false).Mode == LinkMode.Idle &&
-                VisualStatus.From(full with { VirtualActive = false, HmdReachable = false }, true, false).Mode == LinkMode.HeadsetOffline &&
-                VisualStatus.From(null, true, false).Mode == LinkMode.ApiUnavailable &&
-                VisualStatus.From(null, false, false).Mode == LinkMode.Offline, "status modes");
+            var idle = full with { VirtualActive = false };
+            var handoff = idle with { SteamVr = true };
+            var headsetOffline = idle with { HmdReachable = false };
+            (BridgeStatus? State, VisualStatus Health, LinkMode Mode, uint Color, string PreviewLabel)[] samples =
+            [
+                (full, VisualStatus.From(full, true, false), LinkMode.Active, 0x22E568, "Active"),
+                (handoff, VisualStatus.From(handoff, true, false), LinkMode.Handoff, 0x3B82F6, "SteamVR"),
+                (idle, VisualStatus.From(idle, true, false), LinkMode.Idle, 0x94A3B8, "Idle"),
+                (null, VisualStatus.From(null, false, true), LinkMode.Loading, 0xA78BFA, "Loading"),
+                (headsetOffline, VisualStatus.From(headsetOffline, true, false), LinkMode.HeadsetOffline, 0xF59E0B, "Warning"),
+                (null, VisualStatus.From(null, false, false), LinkMode.Offline, 0xEF4444, "Offline"),
+                (null, VisualStatus.From(null, true, false), LinkMode.ApiUnavailable, 0xF59E0B, "")
+            ];
+            var health = samples[0].Health;
+            Require(health.Tooltip(full).Contains("左 88% 右 72%"), "status tooltip");
+            foreach (var sample in samples)
+            {
+                Require(sample.Health.Mode == sample.Mode && sample.Health.Color == sample.Color, $"palette for {sample.Mode}");
+                using var bitmap = TrayIcon.Render(sample.Health.Color, 32);
+                int argb = unchecked((int)(0xFF000000 | sample.Color));
+                int lamp = bitmap.GetPixel(22, 22).ToArgb();
+                // Match the stroke across nearby pixels rather than pinning the antialiased edge to one sample.
+                Require(lamp == argb && Enumerable.Range(0, 4).Any(y => bitmap.GetPixel(15, y).ToArgb() == argb),
+                    $"tray lamp and rim for {sample.Mode}: lamp #{lamp:X8}, rim " +
+                    string.Join(", ", Enumerable.Range(0, 4).Select(y => $"#{bitmap.GetPixel(15, y).ToArgb():X8}")));
+            }
+            if (report is not null)
+                SaveTrayPreview(Path.ChangeExtension(report, ".tray.png"),
+                    samples.Where(s => s.PreviewLabel != "").Select(s => (s.Health.Color, s.PreviewLabel)).ToArray());
+            results.Add("PASS: all status colors, tray lamp and rim; 16 / 24 / 32 px preview on dark and light.");
             using (var icon = TrayIcon.Draw(health.Color))
                 Require(!icon.IsInvalid && !icon.IsClosed, "owned native tray icon");
             Require(Marshal.SizeOf<TrayIcon.NotificationData>() == (IntPtr.Size == 8 ? 976 : 956),
@@ -99,7 +124,7 @@ internal static class SelfTest
                 SendMessage(owner, 0x0010, 0, 0);
                 Require(hide && IsWindow(owner), "tray WM_CLOSE hides instead of destroying the owner");
             }
-            results.Add("PASS: native tray window, owned icon, Win32 layout, status colors and tooltip.");
+            results.Add("PASS: native tray window, owned icon, Win32 layout and tooltip.");
 
             ExerciseHttpAsync().GetAwaiter().GetResult();
             results.Add("PASS: mocked GET /api/status and all three POST routes; HTTP and JSON failure handling.");
@@ -111,6 +136,11 @@ internal static class SelfTest
                 Require(handle != IntPtr.Zero && !window.IsVisible, "hidden native window");
                 Require(AreDpiAwarenessContextsEqual(GetWindowDpiAwarenessContext(handle), new IntPtr(-4)),
                     "PerMonitorV2 window DPI context");
+                foreach (var sample in samples)
+                {
+                    window.RenderStatus(sample.State, sample.Health);
+                    CheckDot((Ellipse)window.FindName("HealthDot"), 14, Palette.Brush(sample.Color).Color);
+                }
                 window.RenderStatus(full, health);
                 window.SetControls(true, false, true, false);
                 Require(Label(window, "HealthText") == "原生接管中" && Label(window, "LoopRate") == "120.0 Hz" &&
@@ -120,6 +150,9 @@ internal static class SelfTest
                     ((ItemsControl)window.FindName("Stations")).Items.Count == 2, "rendered device lists");
                 var root = (FrameworkElement)window.Content;
                 CheckLayout(root, window, 1000, true);
+                CheckCardDots(window, "Devices", Palette.Neutral, Palette.Good, Palette.Good, Palette.Warn);
+                CheckCardDots(window, "Stations", Palette.Good, Palette.Warn);
+                results.Add("PASS: 14 DIP badge and 11 DIP device / station lamps use the shared palette.");
                 var expander = (Expander)window.FindName("LogPanel");
                 expander.IsExpanded = true;
                 Require(((TextBox)window.FindName("LogText")).Text.Contains("22:00:02") &&
@@ -150,6 +183,51 @@ internal static class SelfTest
             if (report is not null) File.WriteAllLines(report, results);
             return 1;
         }
+    }
+
+    private static void CheckDot(Ellipse dot, double size, Color color) =>
+        Require(dot.Width == size && dot.Height == size && dot.Fill is SolidColorBrush fill && fill.Color == color,
+            $"{size} DIP lamp with color {color}");
+
+    private static void CheckCardDots(Window window, string name, params SolidColorBrush[] brushes)
+    {
+        var items = (ItemsControl)window.FindName(name);
+        for (int i = 0; i < brushes.Length; ++i)
+        {
+            var row = (ContentPresenter)items.ItemContainerGenerator.ContainerFromIndex(i);
+            CheckDot((Ellipse)items.ItemTemplate.FindName("RowDot", row), 11, brushes[i].Color);
+        }
+    }
+
+    private static void SaveTrayPreview(string path, (uint Color, string Label)[] samples)
+    {
+        const int column = 74, header = 24, row = 40, left = 44;
+        int[] sizes = [16, 24, 32];
+        using var preview = new Drawing.Bitmap(left + column * samples.Length, header + 2 * row * sizes.Length);
+        using var canvas = Drawing.Graphics.FromImage(preview);
+        using var font = new Drawing.Font("Segoe UI", 10, Drawing.GraphicsUnit.Pixel);
+        canvas.Clear(Drawing.Color.FromArgb(0x20, 0x24, 0x2C));
+        canvas.InterpolationMode = Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+        int darkHeight = row * sizes.Length;
+        canvas.FillRectangle(Drawing.Brushes.WhiteSmoke, 0, header + darkHeight, preview.Width, darkHeight);
+        for (int i = 0; i < samples.Length; ++i)
+        {
+            int x = left + i * column;
+            canvas.DrawString(samples[i].Label, font, Drawing.Brushes.White, x, 6);
+            using var icon = TrayIcon.Render(samples[i].Color, 32);
+            for (int j = 0; j < sizes.Length; ++j)
+            {
+                int size = sizes[j], y = header + j * row;
+                int iconX = x + (column - size) / 2;
+                int iconY = y + (row - size) / 2;
+                canvas.DrawImage(icon, iconX, iconY, size, size);
+                canvas.DrawImage(icon, iconX, iconY + darkHeight, size, size);
+                if (i != 0) continue;
+                canvas.DrawString($"{size} px", font, Drawing.Brushes.White, 8, y + 12);
+                canvas.DrawString($"{size} px", font, Drawing.Brushes.Black, 8, y + 12 + darkHeight);
+            }
+        }
+        preview.Save(path, Drawing.Imaging.ImageFormat.Png);
     }
 
     private static async Task ExerciseHttpAsync()

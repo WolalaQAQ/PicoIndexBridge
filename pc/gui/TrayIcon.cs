@@ -232,24 +232,28 @@ internal sealed class TrayIcon : IDisposable
 
     internal static OwnedIcon Draw(uint color)
     {
-        int size = Math.Max(16, GetSystemMetrics(49)); // SM_CXSMICON
-        using var bitmap = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+        using var bitmap = Render(color, Math.Max(32, GetSystemMetrics(49))); // SM_CXSMICON
+        return new OwnedIcon(bitmap.GetHicon());
+    }
+
+    internal static Bitmap Render(uint color, int size)
+    {
+        var bitmap = new Bitmap(size, size, PixelFormat.Format32bppArgb);
         using var canvas = Graphics.FromImage(bitmap);
         canvas.SmoothingMode = SmoothingMode.AntiAlias;
         canvas.ScaleTransform(size / 32f, size / 32f);
-        using var disk = new SolidBrush(Color.FromArgb(28, 58, 85));
-        using var edge = new Pen(Color.FromArgb(102, 153, 191), 1.6f);
-        using var trace = new Pen(Color.FromArgb(179, 234, 251), 2.8f)
+        using var disk = new SolidBrush(Color.FromArgb(0x12, 0x18, 0x22));
+        using var lamp = new SolidBrush(Color.FromArgb(unchecked((int)(0xFF000000 | color))));
+        using var edge = new Pen(lamp.Color, 2.2f);
+        using var trace = new Pen(Color.FromArgb(0xDF, 0xEA, 0xF5), 2.4f)
             { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
-        using var outline = new SolidBrush(Color.FromArgb(10, 23, 38));
-        using var lamp = new SolidBrush(Color.FromArgb((byte)(color >> 16), (byte)(color >> 8), (byte)color));
-        canvas.FillEllipse(disk, 1.4f, 1.4f, 27, 27);
-        canvas.DrawEllipse(edge, 1.4f, 1.4f, 27, 27);
-        canvas.DrawLines(trace, [new Point(5, 15), new Point(10, 15), new Point(13, 9),
-            new Point(17, 21), new Point(20, 15), new Point(24, 15)]);
-        canvas.FillEllipse(outline, 19, 19, 13, 13);
-        canvas.FillEllipse(lamp, 21, 21, 9, 9);
-        return new OwnedIcon(bitmap.GetHicon());
+        canvas.FillEllipse(disk, 1.5f, 1.5f, 28, 28);
+        canvas.DrawEllipse(edge, 1.5f, 1.5f, 28, 28);
+        canvas.DrawLines(trace, [new PointF(5.5f, 15), new PointF(8.5f, 15), new PointF(11.5f, 8.5f),
+            new PointF(14.5f, 16.5f), new PointF(17.5f, 11.5f), new PointF(23, 11.5f)]);
+        canvas.FillEllipse(disk, 12.5f, 12.5f, 19, 19); // 2.5 logical pixels around the 14-pixel lamp
+        canvas.FillEllipse(lamp, 15, 15, 14, 14);
+        return bitmap;
     }
 
     internal sealed class OwnedIcon : SafeHandleZeroOrMinusOneIsInvalid

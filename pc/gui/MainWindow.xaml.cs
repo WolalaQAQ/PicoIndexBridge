@@ -74,7 +74,7 @@ public partial class MainWindow : Window
         if (lastMode != health.Mode)
         {
             lastMode = health.Mode;
-            HealthDot.Fill = HealthText.Foreground = health.Brush();
+            HealthDot.Fill = health.Brush();
             HealthText.Text = health.Label;
             HealthDetail.Text = health.Description;
         }
@@ -133,7 +133,7 @@ public partial class MainWindow : Window
         var connected = TextFormat.Flag(d.Connected, "已连接", "未连接");
         var tracking = TextFormat.Flag(d.Tracking, "光学追踪", "未追踪");
         var dot = d.Connected == false ? Palette.Neutral :
-            d.Tracking == true ? Palette.Good : d.Connected == true ? Palette.Waiting : Palette.Neutral;
+            d.Tracking == true ? Palette.Good : d.Connected == true ? Palette.Warn : Palette.Neutral;
         return new(TextFormat.Role(d.Role), $"{d.Serial ?? TextFormat.Unknown} · {connected} · {tracking}",
             d.Charging == true ? $"⚡ {TextFormat.Percent(d.Battery)} 充电中" : TextFormat.Percent(d.Battery),
             d.Battery ?? 0, dot, d.Battery is <= 20 ? Palette.Warn : Palette.Good);

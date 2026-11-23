@@ -14,20 +14,20 @@ internal sealed record VisualStatus(LinkMode Mode, string Label, string ShortLab
     public static VisualStatus From(BridgeStatus? state, bool processRunning, bool starting)
     {
         if (starting)
-            return new(LinkMode.Loading, "正在连接", "连接中", "正在等待本机守护进程的状态接口。", 0x61CEDD);
+            return new(LinkMode.Loading, "正在连接", "连接中", "正在等待本机守护进程的状态接口。", Palette.Loading);
         if (state is null)
             return processRunning
                 ? new(LinkMode.ApiUnavailable, "状态暂不可用", "接口未就绪",
-                    "守护进程正在运行，但状态接口暂未响应。", 0xFFC076)
+                    "守护进程正在运行，但状态接口暂未响应。", Palette.Warning)
                 : new(LinkMode.Offline, "守护进程未运行", "守护进程离线",
-                    "启动守护进程后，这里会显示设备与追踪状态。", 0xFF858C);
+                    "启动守护进程后，这里会显示设备与追踪状态。", Palette.Offline);
         if (state.VirtualActive == true)
-            return new(LinkMode.Active, "原生接管中", "活跃", "指虎输入正在通过 Bridge 发送至 PICO。", 0x5EE5AB);
+            return new(LinkMode.Active, "原生接管中", "活跃", "指虎输入正在通过 Bridge 发送至 PICO。", Palette.Active);
         if (state.SteamVr == true)
-            return new(LinkMode.Handoff, "SteamVR 交接中", "SteamVR", "控制器已交给 SteamVR，Bridge 保持待命。", 0x78AFFF);
+            return new(LinkMode.Handoff, "SteamVR 交接中", "SteamVR", "控制器已交给 SteamVR，Bridge 保持待命。", Palette.Handoff);
         if (state.HmdReachable == false)
-            return new(LinkMode.HeadsetOffline, "头显失联", "头显失联", "守护进程在线，正在等待 PICO 重新连接。", 0xFFC076);
-        return new(LinkMode.Idle, "待机在线", "待机", "守护进程在线，正在等待可用追踪。", 0x61CEDD);
+            return new(LinkMode.HeadsetOffline, "头显失联", "头显失联", "守护进程在线，正在等待 PICO 重新连接。", Palette.Warning);
+        return new(LinkMode.Idle, "待机在线", "待机", "守护进程在线，正在等待可用追踪。", Palette.Idle);
     }
 
     public SolidColorBrush Brush() => Palette.Brush(Color);
@@ -44,6 +44,9 @@ internal sealed record VisualStatus(LinkMode Mode, string Label, string ShortLab
 
 internal static class Palette
 {
+    public const uint Active = 0x22E568, Handoff = 0x3B82F6, Idle = 0x94A3B8,
+        Loading = 0xA78BFA, Warning = 0xF59E0B, Offline = 0xEF4444;
+
     public static SolidColorBrush Brush(uint rgb)
     {
         var brush = new SolidColorBrush(Color.FromRgb((byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb));
@@ -51,10 +54,9 @@ internal static class Palette
         return brush;
     }
 
-    public static readonly SolidColorBrush Good = Brush(0x5EE5AB);
-    public static readonly SolidColorBrush Waiting = Brush(0x61CEDD);
-    public static readonly SolidColorBrush Warn = Brush(0xFFC076);
-    public static readonly SolidColorBrush Neutral = Brush(0x8190A8);
+    public static readonly SolidColorBrush Good = Brush(Active);
+    public static readonly SolidColorBrush Warn = Brush(Warning);
+    public static readonly SolidColorBrush Neutral = Brush(Idle);
 }
 
 internal static class TextFormat
