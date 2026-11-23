@@ -13,6 +13,7 @@
 //        head-tracker and base-station timers. Sleep also powers off the remaining
 //        head tracker and controllers; controller idle timers run independently.
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -23,6 +24,49 @@
 #include "pib/config.hpp"
 
 namespace pib {
+
+enum class ControllerSource { None, Knuckles, Pico, SteamVR };
+const char* ControllerSourceName(ControllerSource source);
+
+struct ArbitrationHand {
+    std::string_view serial;
+    bool available = false;  // Connected and not charging
+    bool tracking_valid = false;
+    uint16_t intent_mask = 0; // Individual input thresholds and debounced motion
+};
+
+struct ArbitrationInputs {
+    uint64_t now_ms = 0;
+    bool steamvr_active = false;
+    bool headset_reachable = false;
+    bool alignment_locked = false;
+    unsigned phys_pico_mask = 0;
+    bool phys_user_active = false;
+    std::array<ArbitrationHand, 2> hands{};
+};
+
+struct ArbitrationDecision {
+    ControllerSource source = ControllerSource::None;
+    const char* reason = "none";
+    bool prewake_knuckles = false;
+    uint32_t ControllerFrameFlags() const;
+};
+
+class ControllerArbiter {
+public:
+    ArbitrationDecision Evaluate(const ArbitrationInputs& in);
+
+private:
+    struct HandHistory {
+        std::string serial;
+        uint16_t intent_mask = 0;
+        std::optional<uint64_t> pending_since_ms;
+    };
+    std::array<HandHistory, 2> hands_{};
+    ControllerSource source_ = ControllerSource::None;
+    uint64_t pico_since_ms_ = 0;
+    std::optional<uint64_t> tracking_loss_since_ms_;
+};
 
 struct PowerDeviceSnapshot {
     std::string serial;
@@ -41,8 +85,9 @@ struct PowerInputs {
     bool steamvr_launching = false;  // vrstartup.exe / vrmonitor.exe active (early HID/bridge pause, no body-off on abort)
     bool headset_reachable = false;
     bool hmd_pose_valid = false;
-    bool phys_pico_controllers_active = false;
+    bool phys_pico_controllers_active = false; // PICO owns input, not just physically connected
     std::vector<PowerDeviceSnapshot> devices;
+    bool knuckles_prewake_requested = false;
 };
 
 struct PowerOffRequest {

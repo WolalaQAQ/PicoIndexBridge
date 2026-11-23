@@ -163,6 +163,7 @@ std::string StatusApi::StatusJson() {
         {"vrmonitor_running", s.steamvr.vrmonitor}, {"lh_active", s.lh_active},
         {"hmd_reachable", s.hmd_reachable}, {"hmd_6dof", s.hmd_6dof}, {"headset_ip", s.headset_ip},
         {"virtual_active", s.virtual_active}, {"active_mask", s.active_mask}, {"phys_pico_mask", s.phys_pico_mask},
+        {"active_source", ControllerSourceName(s.active_source)},
         {"align", {{"locked", s.align_locked}, {"pos_err_mm", s.pos_err_mm}, {"rot_err_deg", s.rot_err_deg},
                    {"hmd_scale", s.hmd_scale}, {"mount_valid", s.mount_valid}, {"pair_mode", s.pair_mode},
                    {"pair_dt_ms", s.pair_dt_ms}, {"reject_count", s.reject_count}, {"relocal_count", s.relocal_count}}},

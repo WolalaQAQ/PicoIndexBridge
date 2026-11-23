@@ -29,6 +29,7 @@ struct StatusSnapshot {
     bool lh_active = false, hmd_reachable = false, hmd_6dof = false, virtual_active = false;
     std::string headset_ip;
     unsigned active_mask = 0, phys_pico_mask = 0;
+    ControllerSource active_source = ControllerSource::None;
     bool align_locked = false, mount_valid = false;
     double pos_err_mm = 0, rot_err_deg = 0, hmd_scale = 1, pair_dt_ms = 0;
     std::string_view pair_mode = "none";

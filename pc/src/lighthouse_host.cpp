@@ -78,16 +78,20 @@ void UpdateSystemClick(IndexHandInputState& state, bool down, uint64_t now_ms) {
 
 } // namespace
 
-bool ControllerPowerActivity::Update(const LighthouseControllerSample& sample, double pose_sec,
-                                     bool optical_tracking) {
+uint16_t ControllerPowerActivity::Update(const LighthouseControllerSample& sample, double pose_sec,
+                                         bool optical_tracking) {
     if (!sample.connected || sample.charging) {
         motion_since_sec_.reset();
-        return false;
+        return 0;
     }
-    const bool input = sample.system_click || sample.a_click || sample.b_click || sample.trigger_click ||
-                       sample.thumbstick_click || sample.trigger > 0.15f || sample.grip_force > 0.15f ||
-                       sample.trackpad_force >= kPadPress ||
-                       std::fabs(sample.stick_x) > 0.20f || std::fabs(sample.stick_y) > 0.20f;
+    // Keep independent edges: pressing A while already squeezing Grip is new intent.
+    uint16_t input = 0;
+    const bool controls[] = {
+        sample.system_click, sample.a_click, sample.b_click, sample.trigger_click, sample.thumbstick_click,
+        sample.trigger > 0.15f, sample.grip_force > 0.15f, sample.trackpad_force >= kPadPress,
+        sample.stick_x > 0.20f, sample.stick_x < -0.20f, sample.stick_y > 0.20f, sample.stick_y < -0.20f,
+    };
+    for (unsigned i = 0; i < 12; ++i) if (controls[i]) input |= 1u << i;
     const bool moving = sample.tracking_valid && optical_tracking &&
                         (sample.lin_vel.norm() > 0.08 || sample.ang_vel.norm() > 0.25);
     if (!moving) {
@@ -99,7 +103,8 @@ bool ControllerPowerActivity::Update(const LighthouseControllerSample& sample, d
         motion_since_sec_ = pose_sec;
     }
     last_pose_sec_ = pose_sec;
-    return input || pose_sec - *motion_since_sec_ >= 0.150;
+    if (pose_sec - *motion_since_sec_ >= 0.150) input |= 1u << 12;
+    return input;
 }
 
 PibControllerHand MapIndexToPicoHand(const LighthouseControllerSample& src,
@@ -316,9 +321,11 @@ LighthouseFrame LighthouseHost::Poll() {
             if (d.input) CopyIndexInput(*d.input, cs);
             if (live_connected && !cs.charging) {
                 // OpenHouse can retain a valid pose while coasting after loss of light.
-                const bool optical = d.pose.state == lh::TrackingState::Tracking &&
-                                     snap.hostTime - d.pose.hostTime <= 0.100;
-                pd.any_button_or_motion = controller_power_activity_[cs.serial].Update(cs, d.pose.hostTime, optical);
+                cs.optical_tracking_valid = cs.tracking_valid && d.pose.state == lh::TrackingState::Tracking &&
+                                            snap.hostTime - d.pose.hostTime <= 0.100;
+                cs.user_intent_mask = controller_power_activity_[cs.serial].Update(
+                    cs, d.pose.hostTime, cs.optical_tracking_valid);
+                pd.any_button_or_motion = cs.user_intent_mask != 0;
             }
 
             bool is_right = (d.info.controllerRole == "right_hand");

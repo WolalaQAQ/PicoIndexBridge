@@ -1,8 +1,85 @@
 #include "pib/power_manager.hpp"
 
 #include <algorithm>
+#include "pib_protocol.h"
 
 namespace pib {
+
+const char* ControllerSourceName(ControllerSource source) {
+    switch (source) {
+        case ControllerSource::Knuckles: return "knuckles";
+        case ControllerSource::Pico: return "pico";
+        case ControllerSource::SteamVR: return "steamvr";
+        default: return "none";
+    }
+}
+
+uint32_t ArbitrationDecision::ControllerFrameFlags() const {
+    return source == ControllerSource::Knuckles ? PIB_FLAG_ACTIVE | PIB_FLAG_PREFER_VIRTUAL : 0u;
+}
+
+ArbitrationDecision ControllerArbiter::Evaluate(const ArbitrationInputs& in) {
+    constexpr uint64_t kTrackingLossGraceMs = 300;
+    constexpr uint64_t kPendingIntentMs = 10'000; // Bounded wait for optics/alignment after a prewake.
+    const auto choose = [&](ControllerSource next, const char* reason, bool prewake = false) {
+        if (next != source_) {
+            if (next == ControllerSource::Pico) pico_since_ms_ = in.now_ms;
+            for (auto& h : hands_) h.pending_since_ms.reset();
+            tracking_loss_since_ms_.reset();
+            source_ = next;
+        }
+        return ArbitrationDecision{source_, reason, prewake};
+    };
+
+    if (in.steamvr_active || !in.headset_reachable) {
+        hands_ = {};
+        return in.steamvr_active ? choose(ControllerSource::SteamVR, "steamvr_handoff")
+                                 : choose(ControllerSource::None, "headset_offline");
+    }
+
+    const bool pico_online = in.phys_pico_mask != 0;
+    const bool pico_busy = pico_online && in.phys_user_active;
+    bool available = false, tracked = false, ready_intent = false, prewake = false;
+    for (size_t i = 0; i < hands_.size(); ++i) {
+        const auto& sample = in.hands[i];
+        auto& history = hands_[i];
+        if (!sample.available) {
+            history = {};
+            continue;
+        }
+        if (history.serial != sample.serial) history = {std::string(sample.serial)};
+        const bool intent_edge = (sample.intent_mask & ~history.intent_mask) != 0;
+        history.intent_mask = sample.intent_mask;
+        available = true;
+        tracked |= sample.tracking_valid;
+        if (pico_busy) history.pending_since_ms.reset();
+        if (pico_online && !pico_busy && source_ == ControllerSource::Pico &&
+            in.now_ms > pico_since_ms_ && intent_edge) {
+            history.pending_since_ms = in.now_ms;
+            prewake = true;
+        }
+        if (history.pending_since_ms && in.now_ms - *history.pending_since_ms >= kPendingIntentMs)
+            history.pending_since_ms.reset();
+        ready_intent |= sample.tracking_valid && history.pending_since_ms.has_value();
+    }
+
+    if (pico_busy) return choose(ControllerSource::Pico, "phys_user_active");
+    const auto fallback = pico_online ? ControllerSource::Pico : ControllerSource::None;
+    if (!available) return choose(fallback, "knuckles_offline");
+    if (!in.alignment_locked) return choose(fallback, "alignment_unavailable", prewake);
+    if (tracked) {
+        tracking_loss_since_ms_.reset();
+        if (source_ == ControllerSource::Knuckles) return choose(source_, "knuckles_tracking");
+        if (!pico_online) return choose(ControllerSource::Knuckles, "no_physical_controller");
+        if (ready_intent) return choose(ControllerSource::Knuckles, "knuckles_intent");
+    } else if (source_ == ControllerSource::Knuckles) {
+        if (!tracking_loss_since_ms_) tracking_loss_since_ms_ = in.now_ms;
+        if (in.now_ms - *tracking_loss_since_ms_ < kTrackingLossGraceMs)
+            return choose(source_, "tracking_grace");
+        return choose(fallback, "knuckles_tracking_lost");
+    }
+    return choose(fallback, pico_online ? "await_knuckles_intent" : "await_knuckles_tracking", prewake);
+}
 
 PowerManager::PowerManager(const BridgeConfig& cfg) {
     UpdateConfig(cfg);
@@ -191,8 +268,9 @@ PowerActions PowerManager::Evaluate(const PowerInputs& in) {
     // Before wearing the headset, an online/activity edge starts a bounded
     // grace period. A held button or a device left online cannot renew it.
     const bool prewear_grace = bs_state_ == BaseStationState::GraceCountdown && grace_reason_ == "prewear_input";
-    if (wake_intent && !hmd_session_has_pose_ && !in.phys_pico_controllers_active &&
-        (bs_state_ == BaseStationState::UnknownAsleep || prewear_grace)) {
+    const bool prewear_wake = wake_intent && !hmd_session_has_pose_ && !in.phys_pico_controllers_active &&
+                             (bs_state_ == BaseStationState::UnknownAsleep || prewear_grace);
+    if (prewear_wake || (in.knuckles_prewake_requested && bs_state_ != BaseStationState::Awake)) {
         if (bs_state_ == BaseStationState::UnknownAsleep && cfg_.enable_ble_power) {
             act.wake_base_stations = true;
             last_wake_send_sec_ = in.now_sec;

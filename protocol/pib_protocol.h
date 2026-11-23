@@ -30,6 +30,7 @@ extern "C" {
 #define PIB_FLAG_SUPPRESS_HAND     (1u << 1) /* Ask root companion to pause PICO hand tracking */
 #define PIB_FLAG_USE_EXPLICIT_GRIP (1u << 2) /* Return grip_q/grip_p directly in GetPhyControllerTrackingDataGripPose */
 #define PIB_FLAG_MAIN_HAND_RIGHT   (1u << 3) /* Main laser pointer hand: 1=right, 0=left */
+#define PIB_FLAG_PREFER_VIRTUAL    (1u << 4) /* Virtual Knuckles own input even while physical PICO controllers are online */
 
 /* Exact PICO OS 5.13.7 pxrControllerInputData_ button bits (per hand; right shifted << 16) */
 #define PIB_BTN_AX         (1u << 0) /* Left: X, Right: A */
@@ -59,6 +60,7 @@ extern "C" {
 #define PIB_STATUS_ACTIVE_CB_FOUND    (1u << 4)
 #define PIB_STATUS_COMPANION_SUPPRESS (1u << 5)
 #define PIB_STATUS_CTRL_SHM_OK        (1u << 6)
+#define PIB_STATUS_PHYS_USER_ACTIVE  (1u << 7) /* Raw physical PICO button, trigger, grip or stick is active */
 
 #pragma pack(push, 1)
 

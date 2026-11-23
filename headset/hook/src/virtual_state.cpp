@@ -13,6 +13,14 @@ uint32_t ClampLease(uint32_t ms) {
 
 } // namespace
 
+bool DetectPhysicalUserInput(const pxrControllerInputData_& raw, unsigned phys_mask) {
+    const auto stick_active = [](uint8_t axis) { return axis < 88 || axis > 168; };
+    return ((phys_mask & 1u) && ((raw.buttons & 0xFFFFu) || raw.left_trigger > 40 ||
+                raw.left_grip > 40 || stick_active(raw.left_stick_x) || stick_active(raw.left_stick_y))) ||
+           ((phys_mask & 2u) && ((raw.buttons >> 16) || raw.right_trigger > 40 ||
+                raw.right_grip > 40 || stick_active(raw.right_stick_x) || stick_active(raw.right_stick_y)));
+}
+
 VirtualControllerState::VirtualControllerState() {
     for (int i = 0; i < 2; ++i) {
         std::memset(&hands_[i], 0, sizeof(hands_[i]));
@@ -37,10 +45,18 @@ bool VirtualControllerState::IsLeaseValidLocked(uint64_t now_ms) const {
 
 bool VirtualControllerState::IsVirtualHandActiveLocked(int hand, uint64_t now_ms) const {
     if (hand < 0 || hand > 1) return false;
-    // Physical PICO controller ALWAYS takes priority over virtual controller on that hand.
-    if (phys_connected_[hand]) return false;
     if (!IsLeaseValidLocked(now_ms)) return false;
+    if (phys_connected_[hand] && !PrefersVirtual(now_ms)) return false;
     return hands_[hand].connected != 0;
+}
+
+bool VirtualControllerState::PrefersVirtual(uint64_t now_ms) const {
+    return (frame_flags_ & PIB_FLAG_PREFER_VIRTUAL) && IsLeaseValidLocked(now_ms) &&
+           (hands_[0].connected || hands_[1].connected);
+}
+
+bool VirtualControllerState::IsPhysicalHandVisible(int hand, uint64_t now_ms) const {
+    return hand >= 0 && hand < 2 && phys_connected_[hand] && !PrefersVirtual(now_ms);
 }
 
 bool VirtualControllerState::IsVirtualHandActive(int hand, uint64_t now_ms) const {
@@ -70,9 +86,12 @@ StateTransitions VirtualControllerState::ApplyFrame(const PibControllerFramePack
                                                      bool diff_home_key) {
     // Reject out-of-order packets within an active stream; allow a fresh sequence when no lease
     // is active (e.g. PC daemon restarted, where Discover uses seq=1 and first frame has seq>=2).
-    if (IsLeaseValidLocked(now_ms) && pkt.hdr.seq <= last_seq_) {
+    if ((IsLeaseValidLocked(now_ms) || now_ms < off_order_guard_until_ms_) && pkt.hdr.seq <= last_seq_) {
         return {};
     }
+    // Do not let an in-flight virtual frame undo a just-accepted pure-PICO OFF.
+    // Keep the fence short so a restarted daemon can begin a fresh sequence.
+    if (!(pkt.flags & PIB_FLAG_ACTIVE) && PrefersVirtual(now_ms)) off_order_guard_until_ms_ = now_ms + 100;
     last_seq_ = pkt.hdr.seq;
     last_frame_rx_boottime_ms_ = now_ms;
     frame_flags_ = pkt.flags;
@@ -102,22 +121,33 @@ StateTransitions VirtualControllerState::ReconcileEdges(uint64_t now_ms, bool di
     StateTransitions tr{};
     bool any_virtual = false;
     bool home[2] = {};
+    const bool prefer_virtual = PrefersVirtual(now_ms);
 
     for (int h = 0; h < 2; ++h) {
         bool want_virtual = IsVirtualHandActiveLocked(h, now_ms);
         if (want_virtual) any_virtual = true;
 
-        if (want_virtual != announced_virtual_[h]) {
-            announced_virtual_[h] = want_virtual;
+        if (prefer_virtual || announced_prefer_virtual_) {
+            // Match the exposed connection, not the input owner. A physical
+            // hand replacing a virtual hand in the same slot is not a disconnect.
+            const bool was_visible = announced_virtual_[h] || (!announced_prefer_virtual_ && phys_connected_[h]);
+            const bool visible = want_virtual || IsPhysicalHandVisible(h, now_ms);
+            if (was_visible != visible) {
+                tr.connect_changed[h] = true;
+                tr.connect_state[h] = visible ? 1 : 0;
+            }
+        } else if (want_virtual != announced_virtual_[h]) {
             // Only emit disconnect if physical controller isn't currently connected on this hand.
             if (want_virtual || !phys_connected_[h]) {
                 tr.connect_changed[h] = true;
                 tr.connect_state[h] = want_virtual ? 1 : 0;
             }
         }
+        announced_virtual_[h] = want_virtual;
 
         home[h] = want_virtual && hands_[h].system_button;
     }
+    announced_prefer_virtual_ = prefer_virtual;
 
     // A shared Home key stays down until both hands have released it.
     const bool down[] = {!diff_home_key && (home[0] || home[1]),
@@ -143,6 +173,11 @@ StateTransitions VirtualControllerState::ReconcileEdges(uint64_t now_ms, bool di
 
 void VirtualControllerState::MergeInputData(pxrControllerInputData_* out, uint64_t now_ms) const {
     if (!out) return;
+    if (PrefersVirtual(now_ms)) {
+        *out = {};
+        out->left_stick_x = out->left_stick_y = out->left_pad_x = out->left_pad_y = 128;
+        out->right_stick_x = out->right_stick_y = out->right_pad_x = out->right_pad_y = 128;
+    }
 
     if (IsVirtualHandActiveLocked(0, now_ms)) {
         const PibControllerHand& h = hands_[0];
@@ -252,7 +287,9 @@ PibLiveState VirtualControllerState::SnapshotLiveState(uint64_t now_ms) const {
     constexpr uint16_t kButtons = PIB_BTN_AX | PIB_BTN_BY | PIB_BTN_TRIGGER | PIB_BTN_GRIP |
                                   PIB_BTN_THUMBSTICK | PIB_BTN_LEFT_MENU_REQUEST;
     for (int h = 0; h < 2; ++h) {
-        out.phys_connected[h] = phys_connected_[h];
+        // The live mmap describes exposed hands. Raw physical links still go in
+        // HMD_POSE via phys_left/right and can trigger a subsequent takeover.
+        out.phys_connected[h] = IsPhysicalHandVisible(h, now_ms);
         out.input[h] = {0, 0, 0, 128, 128};
         if (!active[h]) continue;
         out.active_mask |= 1u << h;

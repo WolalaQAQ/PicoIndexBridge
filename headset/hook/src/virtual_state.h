@@ -10,6 +10,10 @@
 
 namespace pib {
 
+// Pass the raw original getter result, before MergeInputData, and the raw
+// connected-hand mask (bit 0 left, bit 1 right) to ignore offline slots.
+bool DetectPhysicalUserInput(const pxrControllerInputData_& raw, unsigned phys_mask = 3);
+
 struct VirtualKeyEvent {
     int keycode;
     int is_down;
@@ -41,13 +45,16 @@ public:
     StateTransitions Tick(uint64_t now_ms, bool diff_home_key);
 
     // Query whether virtual controller should override hand (0=left, 1=right) at `now_ms`.
-    // Automatically returns false if lease expired, PC paused (SteamVR active), or physical PICO controller connected.
+    // In legacy frames a connected physical controller still owns its hand.
     bool IsVirtualHandActive(int hand, uint64_t now_ms) const;
+    // These visibility queries are for hook consumers; phys_left/right stay raw.
+    bool PrefersVirtual(uint64_t now_ms) const;
+    bool IsPhysicalHandVisible(int hand, uint64_t now_ms) const;
     bool IsAnyVirtualActive(uint64_t now_ms) const;
     bool ShouldSuppressHandTracking(uint64_t now_ms) const;
     int  PreferredMainHand(uint64_t now_ms) const;
 
-    // Fill PICO structs for active virtual hands (leaving physical/inactive hands untouched).
+    // In pure virtual mode drop raw physical input for both hands before merging.
     void MergeInputData(pxrControllerInputData_* out, uint64_t now_ms) const;
     bool FillTrackingData(int hand, pxrTracking_* out, uint64_t now_ms) const;
     bool FillExplicitGripPose(int hand, pxrPosef_* out_grip, uint64_t now_ms) const;
@@ -67,11 +74,13 @@ private:
     uint64_t last_frame_rx_boottime_ms_ = 0;
     int64_t last_pose_rx_monotonic_ns_ = 0;
     uint64_t lease_deadline_ms_ = 0;
+    uint64_t off_order_guard_until_ms_ = 0;
     uint32_t frame_flags_ = 0;
     PibControllerHand hands_[2]{};
 
     bool phys_connected_[2] = {false, false};
     bool announced_virtual_[2] = {false, false};
+    bool announced_prefer_virtual_ = false;
     bool announced_active_controller_ = false;
     bool prev_home_keys_[3] = {}; // shared Home, left Home, right Home
 };

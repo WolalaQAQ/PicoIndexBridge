@@ -23,6 +23,8 @@ struct LighthouseControllerSample {
     bool  connected = false;
     bool  charging = false;
     bool  tracking_valid = false;
+    bool  optical_tracking_valid = false;
+    uint16_t user_intent_mask = 0;
     int   battery_percent = 100;
     Pose3 world_from_head;
     Vec3  imu_to_head_world;
@@ -67,7 +69,7 @@ struct IndexHandInputState {
 // Power activity uses optical pose samples, not the PC's faster polling cadence.
 class ControllerPowerActivity {
 public:
-    bool Update(const LighthouseControllerSample& sample, double pose_sec, bool optical_tracking);
+    uint16_t Update(const LighthouseControllerSample& sample, double pose_sec, bool optical_tracking);
 
 private:
     std::optional<double> motion_since_sec_;

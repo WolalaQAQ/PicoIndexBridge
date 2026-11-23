@@ -359,6 +359,7 @@ int main(int argc, char** argv) {
 
     pib::FollowSlamAligner aligner(cfg.mount);
     pib::PowerManager power(cfg);
+    pib::ControllerArbiter arbiter;
     pib::LighthouseHost lh_host(cfg);
     pib::StatusApi status_api(cfg.base_stations);
     AsyncBleWorker ble_worker(cfg.enable_ble_power ? pib::CreateWinRtBleController() : nullptr,
@@ -386,6 +387,7 @@ int main(int argc, char** argv) {
 
     bool prev_steamvr = false;
     bool prev_bridge_active = false;
+    pib::ControllerSource prev_source = pib::ControllerSource::None;
     bool prev_headset_reachable = false;
     bool main_hand_right = cfg.default_main_hand_right;
     uint64_t steamvr_exit_ms = 0;
@@ -446,6 +448,7 @@ int main(int argc, char** argv) {
                 udp.SendControllerFrame(off_pkt);
                 udp.SendControllerFrame(off_pkt);
             }
+            prev_bridge_active = false;
         } else if (!steamvr_any && prev_steamvr) {
             log("[HANDOFF]", "SteamVR exited -> waiting " + std::to_string(cfg.steamvr_handoff_delay_ms) +
                 " ms before reclaiming USB HID. reason=steamvr_handoff");
@@ -488,15 +491,39 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Forward haptics to Index Knuckles
-        for (const auto& h : haptics) {
-            if (lh_host.IsRunning()) {
-                lh_host.SendHaptic(h.hand != 0, h.amplitude, h.frequency_hz, h.duration_ms);
-            }
-        }
-
         // 3. Poll Lighthouse tracking & controller input
         pib::LighthouseFrame lh_frame = lh_host.IsRunning() ? lh_host.Poll() : pib::LighthouseFrame{};
+
+        // Pair samples even in pure PICO mode. Reacquiring alignment must not
+        // require the Knuckles lease we are about to decide whether to grant.
+        if (lh_host.IsRunning() && tracker_origin_epoch != lh_frame.origin_epoch) {
+            aligner.Reset();
+            tracker_origin_epoch = lh_frame.origin_epoch;
+        }
+        const auto head = std::find_if(lh_frame.trackers.begin(), lh_frame.trackers.end(), [&](const auto& t) {
+            return t.serial == cfg.head_tracker_serial;
+        });
+        if (head != lh_frame.trackers.end() && head->tracking_valid) {
+            aligner.PushTrackerPose({head->pose_host_sec, head->world_from_head, head->ang_vel.norm()});
+        } else {
+            aligner.ClearTrackerHistory();
+        }
+        if (lh_host.IsRunning() && new_hmd && (hmd_state.hmd_pose_valid || prev_bridge_active)) {
+            const pib::Pose3 hmd_slam{pib::Quat::FromWireXYZW(hmd_state.hmd_q),
+                                    {hmd_state.hmd_p[0], hmd_state.hmd_p[1], hmd_state.hmd_p[2]}};
+            aligner.UpdateFromHmd(hmd_slam, hmd_state.hmd_pose_valid, hmd_state.rx_time_ms / 1000.0);
+        }
+
+        const unsigned phys_pico_mask = headset_reachable ?
+            (hmd_state.phys_left_connected ? 1u : 0u) | (hmd_state.phys_right_connected ? 2u : 0u) : 0u;
+        const auto arbitration_hand = [](const auto& hand) -> pib::ArbitrationHand {
+            return hand ? pib::ArbitrationHand{hand->serial, hand->connected && !hand->charging,
+                                                hand->optical_tracking_valid, hand->user_intent_mask}
+                        : pib::ArbitrationHand{};
+        };
+        const auto choice = arbiter.Evaluate({now_ms, steamvr_any, headset_reachable, aligner.IsLocked(),
+            phys_pico_mask, (hmd_state.status_flags & PIB_STATUS_PHYS_USER_ACTIVE) != 0,
+            {arbitration_hand(lh_frame.left), arbitration_hand(lh_frame.right)}});
 
         // 4. Evaluate decoupled base-station & selective tracker power state machine
         pib::PowerInputs pin{};
@@ -505,8 +532,8 @@ int main(int argc, char** argv) {
         pin.steamvr_launching = svr.launcher;
         pin.headset_reachable = headset_reachable;
         pin.hmd_pose_valid = hmd_state.hmd_pose_valid;
-        pin.phys_pico_controllers_active = headset_reachable &&
-            (hmd_state.phys_left_connected || hmd_state.phys_right_connected);
+        pin.phys_pico_controllers_active = choice.source == pib::ControllerSource::Pico;
+        pin.knuckles_prewake_requested = choice.prewake_knuckles;
         pin.devices = lh_frame.power_devices;
 
         const auto old_bs = power.bs_state();
@@ -533,36 +560,35 @@ int main(int argc, char** argv) {
         }
         if (pact.sleep_base_stations) ble_worker.Enqueue(pib::BaseStationPowerCommand::Sleep, pact.bs_reason);
 
-        // 5. Keep timestamped head-tracker samples and pair each new HMD pose once.
-        if (lh_host.IsRunning() && tracker_origin_epoch != lh_frame.origin_epoch) {
-            // Never interpolate across an OpenHouse room-origin change.
-            aligner.Reset();
-            tracker_origin_epoch = lh_frame.origin_epoch;
+        // 5. Grant the virtual lease only to the selected source. Old haptics
+        // from the other source do not cross the handoff.
+        const bool can_stream = pact.want_pico_bridge_active && choice.ControllerFrameFlags() && udp.HasPeer();
+        const auto active_source = can_stream ? pib::ControllerSource::Knuckles :
+            (choice.source == pib::ControllerSource::SteamVR ? choice.source :
+             (phys_pico_mask ? pib::ControllerSource::Pico : pib::ControllerSource::None));
+        if (active_source != prev_source) {
+            const char* label = active_source == pib::ControllerSource::Knuckles ? "PURE_KNUCKLES" :
+                active_source == pib::ControllerSource::Pico ? "PURE_PICO" :
+                active_source == pib::ControllerSource::SteamVR ? "STEAMVR" : "NONE";
+            const char* reason = active_source == choice.source ? choice.reason : "bridge_unavailable";
+            log("[ARB]", std::string("Hot-switch -> ") + label + " (" + reason + ")");
+            prev_source = active_source;
         }
-        const auto head = std::find_if(lh_frame.trackers.begin(), lh_frame.trackers.end(), [&](const auto& t) {
-            return t.serial == cfg.head_tracker_serial;
-        });
-        if (head != lh_frame.trackers.end() && head->tracking_valid) {
-            aligner.PushTrackerPose({head->pose_host_sec, head->world_from_head, head->ang_vel.norm()});
-        } else {
-            aligner.ClearTrackerHistory();
+        if (can_stream && prev_bridge_active) {
+            for (const auto& h : haptics)
+                lh_host.SendHaptic(h.hand != 0, h.amplitude, h.frequency_hz, h.duration_ms);
         }
-        if (pact.want_pico_bridge_active && new_hmd) {
-            const pib::Pose3 hmd_slam{pib::Quat::FromWireXYZW(hmd_state.hmd_q),
-                                    {hmd_state.hmd_p[0], hmd_state.hmd_p[1], hmd_state.hmd_p[2]}};
-            aligner.UpdateFromHmd(hmd_slam, hmd_state.hmd_pose_valid, hmd_state.rx_time_ms / 1000.0);
-        }
-
-        // 6. Stream controller frame to PICO headset (only once alignment is locked!)
-        const bool send_active = pact.want_pico_bridge_active && aligner.IsLocked();
-        const bool can_stream = send_active && udp.HasPeer();
         unsigned active_mask = 0;
-        if (!can_stream || !lh_frame.left || !lh_frame.left->connected) left_input_state.Reset();
-        if (!can_stream || !lh_frame.right || !lh_frame.right->connected) right_input_state.Reset();
+        const bool left_available = choice.source == pib::ControllerSource::Knuckles &&
+                                     lh_frame.left && lh_frame.left->connected && !lh_frame.left->charging;
+        const bool right_available = choice.source == pib::ControllerSource::Knuckles &&
+                                      lh_frame.right && lh_frame.right->connected && !lh_frame.right->charging;
+        if (!can_stream || !left_available) left_input_state.Reset();
+        if (!can_stream || !right_available) right_input_state.Reset();
         if (can_stream) {
             PibControllerFramePacket fp{};
             fp.lease_ms = static_cast<uint32_t>(cfg.lease_ms);
-            fp.flags = PIB_FLAG_ACTIVE;
+            fp.flags = choice.ControllerFrameFlags();
             if (cfg.suppress_hand_tracking) fp.flags |= PIB_FLAG_SUPPRESS_HAND;
             if (cfg.use_explicit_grip) fp.flags |= PIB_FLAG_USE_EXPLICIT_GRIP;
 
@@ -576,27 +602,28 @@ int main(int argc, char** argv) {
 
             const double send_sec = SteadyNowSec();
             fp.host_time_ns = static_cast<uint64_t>(send_sec * 1e9);
-            if (lh_frame.left && lh_frame.left->connected) {
+            if (left_available) {
                 fp.hands[0] = pib::MapIndexToPicoHand(*lh_frame.left, false, aligner,
                                                        cfg.left_aim_offset, cfg.left_grip_offset, left_input_state, now_ms);
             }
-            if (lh_frame.right && lh_frame.right->connected) {
+            if (right_available) {
                 fp.hands[1] = pib::MapIndexToPicoHand(*lh_frame.right, true, aligner,
                                                         cfg.right_aim_offset, cfg.right_grip_offset, right_input_state, now_ms);
             }
             active_mask = (fp.hands[0].connected ? 1u : 0u) | (fp.hands[1].connected ? 2u : 0u);
             if (udp.SendControllerFrame(fp)) ++tx_count;
-        } else if (prev_bridge_active && !send_active && udp.HasPeer()) {
+        } else if (prev_bridge_active && udp.HasPeer()) {
             PibControllerFramePacket off_pkt{};
             off_pkt.host_time_ns = now_ms * 1000000ull;
             off_pkt.lease_ms = 0;
             off_pkt.flags = 0;
             udp.SendControllerFrame(off_pkt);
+            udp.SendControllerFrame(off_pkt);
         }
-        prev_bridge_active = send_active;
+        prev_bridge_active = can_stream;
 
         // Keep headset HMD_POSE stream alive (headset peer_recent timeout is 5s) when not streaming controller frames.
-        if ((!headset_reachable || !send_active) && (now_ms - last_discover_ms >= 1000ull)) {
+        if ((!headset_reachable || !can_stream) && (now_ms - last_discover_ms >= 1000ull)) {
             udp.SendDiscover();
             last_discover_ms = now_ms;
         }
@@ -640,7 +667,7 @@ int main(int argc, char** argv) {
                         (unsigned long long)st.outliers_rejected,
                         (unsigned long long)st.coast_frames,
                         (unsigned long long)st.relocalizations,
-                        send_active ? 1 : 0,
+                        can_stream ? 1 : 0,
                         static_cast<int>(power.bs_state()),
                         loop_hz, tx_hz);
             log("[STAT]", message, false);
@@ -661,10 +688,8 @@ int main(int argc, char** argv) {
             s.headset_ip = udp.HasPeer() ? udp.PeerIp() : cfg.headset_ip;
             s.active_mask = active_mask;
             s.virtual_active = active_mask != 0;
-            if (headset_reachable) {
-                s.phys_pico_mask = (hmd_state.phys_left_connected ? 1u : 0u) |
-                                  (hmd_state.phys_right_connected ? 2u : 0u);
-            }
+            s.phys_pico_mask = phys_pico_mask;
+            s.active_source = active_source;
             const auto& st = aligner.Stats();
             s.align_locked = st.locked;
             s.pos_err_mm = st.last_pos_residual_mm;

@@ -716,6 +716,201 @@ void TestPrewearWakeAndSleep() {
     EXPECT_TRUE(!step(761).wake_base_stations);
 }
 
+void TestBidirectionalControllerArbitration() {
+    using Source = pib::ControllerSource;
+    pib::ControllerArbiter arbiter;
+    pib::ArbitrationInputs in{};
+    in.headset_reachable = in.alignment_locked = true;
+    in.phys_pico_mask = 3;
+    in.hands[0] = {"left", true, true, 0};
+    const auto step = [&](uint64_t time) {
+        in.now_ms = time;
+        return arbiter.Evaluate(in);
+    };
+    EXPECT_TRUE(step(1000).source == Source::Pico);
+    in.hands[0].intent_mask = 1;
+    EXPECT_TRUE(step(1000).source == Source::Pico); // same-tick input belongs to the baseline
+    in.hands[0].intent_mask = 0;
+    EXPECT_TRUE(step(1010).ControllerFrameFlags() == 0);
+    in.hands[0].intent_mask = 1;
+    const auto takeover = step(1020);
+    EXPECT_TRUE(takeover.source == Source::Knuckles && std::string_view(takeover.reason) == "knuckles_intent");
+    EXPECT_TRUE(takeover.ControllerFrameFlags() == (PIB_FLAG_ACTIVE | PIB_FLAG_PREFER_VIRTUAL));
+    EXPECT_TRUE(step(1030).source == Source::Knuckles); // idle native links alone cannot take over
+
+    in.phys_user_active = true;
+    in.hands[0].intent_mask = 3;
+    const auto off = step(1040);
+    EXPECT_TRUE(off.source == Source::Pico && std::string_view(off.reason) == "phys_user_active");
+    EXPECT_TRUE(off.ControllerFrameFlags() == 0 && !off.prewake_knuckles);
+    in.hands[0].intent_mask = 7;
+    EXPECT_TRUE(step(1050).source == Source::Pico); // a new input during native activity cannot win
+    in.phys_user_active = false;
+    EXPECT_TRUE(step(1060).source == Source::Pico); // held virtual controls do not become fresh on release
+    EXPECT_TRUE(step(1400).source == Source::Pico);
+    in.hands[0].intent_mask = 0;
+    EXPECT_TRUE(step(1410).source == Source::Pico);
+
+    pib::ControllerPowerActivity activity;
+    pib::LighthouseControllerSample moving{};
+    moving.connected = moving.tracking_valid = true;
+    moving.lin_vel = {0.2, 0, 0};
+    in.hands[0].intent_mask = activity.Update(moving, 1.500, true);
+    EXPECT_TRUE(step(1500).source == Source::Pico);
+    in.hands[0].intent_mask = activity.Update(moving, 1.575, true);
+    EXPECT_TRUE(step(1575).source == Source::Pico);
+    in.hands[0].intent_mask = activity.Update(moving, 1.651, true);
+    EXPECT_TRUE(step(1651).source == Source::Knuckles);
+    in.hands[0].tracking_valid = false;
+    EXPECT_TRUE(step(1700).source == Source::Knuckles);
+    EXPECT_TRUE(step(1999).source == Source::Knuckles);
+    const auto lost = step(2000);
+    EXPECT_TRUE(lost.source == Source::Pico && std::string_view(lost.reason) == "knuckles_tracking_lost");
+    in.hands[0].tracking_valid = true;
+    EXPECT_TRUE(step(2010).source == Source::Pico); // recovery is not a fresh gesture
+    in.hands[0].intent_mask |= 2;
+    EXPECT_TRUE(step(2020).source == Source::Knuckles); // a different key is fresh even while already moving
+    in.hands[0].available = false;
+    EXPECT_TRUE(step(2030).source == Source::Pico); // no wait when all disconnect
+    in.hands[0] = {"left", true, true, 0};
+    in.phys_pico_mask = 0;
+    EXPECT_TRUE(step(2040).source == Source::Knuckles);
+    in.steamvr_active = true;
+    EXPECT_TRUE(step(2050).source == Source::SteamVR && step(2051).ControllerFrameFlags() == 0);
+    in.steamvr_active = false;
+    in.phys_pico_mask = 3;
+    in.hands[0].intent_mask = 4;
+    EXPECT_TRUE(step(2060).source == Source::Pico);
+    EXPECT_TRUE(step(2070).source == Source::Pico);
+    in.headset_reachable = false;
+    EXPECT_TRUE(step(2080).source == Source::None);
+}
+
+void TestArbitrationPrewakeAndAlignment() {
+    using Source = pib::ControllerSource;
+    pib::ControllerArbiter arbiter;
+    pib::PowerManager power({});
+    pib::ArbitrationInputs in{};
+    in.headset_reachable = true;
+    in.phys_pico_mask = 3;
+    in.hands[0] = {"left", true, false, 0};
+    in.hands[1] = {"right", true, true, 0};
+    const auto step = [&](uint64_t time) {
+        in.now_ms = time;
+        return arbiter.Evaluate(in);
+    };
+    pib::PowerInputs pin{};
+    pin.headset_reachable = pin.hmd_pose_valid = true;
+    pin.devices = {{"left", true, false, true, false, false, false}};
+    const auto pwr = [&](uint64_t time, const pib::ArbitrationDecision& decision) {
+        pin.now_sec = time / 1000.0;
+        pin.phys_pico_controllers_active = decision.source == Source::Pico;
+        pin.knuckles_prewake_requested = decision.prewake_knuckles;
+        return power.Evaluate(pin);
+    };
+    EXPECT_TRUE(!pwr(1000, step(1000)).wake_base_stations);
+    in.hands[0].intent_mask = 1;
+    const auto preparing = step(1020);
+    EXPECT_TRUE(preparing.source == Source::Pico && preparing.prewake_knuckles && preparing.ControllerFrameFlags() == 0);
+    const auto wake = pwr(1020, preparing);
+    EXPECT_TRUE(wake.wake_base_stations && !wake.want_pico_bridge_active && wake.bs_reason == "prewear_input");
+    EXPECT_TRUE(!step(1030).prewake_knuckles); // one edge, not a held-level renewal
+    in.alignment_locked = true;
+    EXPECT_TRUE(step(1040).source == Source::Pico); // other hand's tracked pose does not qualify this intent
+    in.hands[0].tracking_valid = true;
+    const auto ready = step(1060);
+    EXPECT_TRUE(ready.source == Source::Knuckles && pwr(1060, ready).want_pico_bridge_active);
+    EXPECT_TRUE(power.bs_state() == pib::BaseStationState::Awake);
+    in.phys_user_active = true;
+    const auto yielded = pwr(1070, step(1070));
+    EXPECT_TRUE(!yielded.want_pico_bridge_active && power.bs_state() == pib::BaseStationState::GraceCountdown);
+    EXPECT_TRUE(yielded.bs_reason == "physical_pico");
+
+    in.phys_user_active = false;
+    in.alignment_locked = false;
+    in.hands[0].intent_mask = 2;
+    EXPECT_TRUE(step(1100).prewake_knuckles);
+    in.alignment_locked = true;
+    EXPECT_TRUE(step(11100).source == Source::Pico); // stale prewake may not grant a lease
+}
+
+void TestVirtualPhysicalHandoff() {
+    static_assert(sizeof(PibControllerFramePacket) == 232 && offsetof(PibControllerFramePacket, flags) == 36);
+    static_assert(sizeof(PibHmdPosePacket) == 68 && offsetof(PibHmdPosePacket, status_flags) == 64);
+    static_assert(PIB_VERSION == 1 && PIB_FLAG_PREFER_VIRTUAL == 0x10 && PIB_STATUS_PHYS_USER_ACTIVE == 0x80);
+    pxrControllerInputData_ raw{};
+    raw.left_stick_x = raw.right_stick_y = 88;
+    raw.right_stick_x = raw.left_stick_y = 168;
+    raw.left_trigger = raw.right_grip = 40;
+    raw.touches = ~0u;
+    EXPECT_TRUE(!pib::DetectPhysicalUserInput(raw));
+    raw.right_stick_y = 87;
+    EXPECT_TRUE(pib::DetectPhysicalUserInput(raw) && !pib::DetectPhysicalUserInput(raw, 1));
+    raw.right_stick_y = 88;
+    raw.left_stick_x = 169;
+    EXPECT_TRUE(pib::DetectPhysicalUserInput(raw, 1));
+    raw.left_stick_x = 128;
+    raw.left_trigger = 41;
+    EXPECT_TRUE(pib::DetectPhysicalUserInput(raw));
+    raw.left_trigger = 40;
+    raw.right_grip = 41;
+    EXPECT_TRUE(pib::DetectPhysicalUserInput(raw));
+    raw.right_grip = 40;
+    raw.buttons = PIB_BTN_AX | (PIB_BTN_BY << 16);
+    EXPECT_TRUE(pib::DetectPhysicalUserInput(raw) && !pib::DetectPhysicalUserInput(raw, 0));
+
+    pib::VirtualControllerState headset;
+    headset.UpdatePhysicalState(true, true);
+    PibControllerFramePacket frame{};
+    frame.hdr.seq = 10;
+    frame.flags = PIB_FLAG_ACTIVE;
+    frame.lease_ms = 2000;
+    frame.hands[0].connected = frame.hands[1].connected = 1;
+    frame.hands[0].buttons = PIB_BTN_GRIP;
+    frame.hands[1].buttons = PIB_BTN_TRIGGER;
+    frame.hands[0].system_button = 1;
+    auto tr = headset.ApplyFrame(frame, 100, 100 * kNsPerMs, false);
+    EXPECT_TRUE(tr.frame_applied && tr.key_event_count == 0 && !headset.IsAnyVirtualActive(100));
+    auto merged = raw;
+    headset.MergeInputData(&merged, 100);
+    EXPECT_TRUE(std::memcmp(&raw, &merged, sizeof(raw)) == 0);
+
+    ++frame.hdr.seq;
+    frame.flags |= PIB_FLAG_PREFER_VIRTUAL;
+    tr = headset.ApplyFrame(frame, 110, 110 * kNsPerMs, false);
+    EXPECT_TRUE(headset.PrefersVirtual(110) && headset.IsVirtualHandActive(0, 110) && headset.IsVirtualHandActive(1, 110));
+    EXPECT_TRUE(!headset.IsPhysicalHandVisible(0, 110) && headset.phys_left() && headset.phys_right());
+    EXPECT_TRUE(!tr.connect_changed[0] && !tr.connect_changed[1]); // same visible hand slots
+    EXPECT_TRUE(tr.key_event_count == 1 && tr.key_events[0].is_down == 1);
+    headset.MergeInputData(&merged, 110);
+    EXPECT_TRUE(merged.buttons == (PIB_BTN_GRIP | (PIB_BTN_TRIGGER << 16)) && merged.touches == 0);
+    const auto live = headset.SnapshotLiveState(110);
+    PibLiveHandInput hand_input{};
+    EXPECT_TRUE(live.active_mask == 3 && live.input_valid_mask == 3 &&
+                pib::ReadLiveHandInput(live, 110, 1, hand_input) && hand_input.buttons == PIB_BTN_TRIGGER);
+
+    ++frame.hdr.seq;
+    frame.hands[1].connected = 0;
+    tr = headset.ApplyFrame(frame, 120, 120 * kNsPerMs, false);
+    EXPECT_TRUE(!tr.connect_changed[0] && tr.connect_changed[1] && tr.connect_state[1] == 0);
+    EXPECT_TRUE(headset.SnapshotLiveState(120).active_mask == 1);
+    merged = raw;
+    headset.MergeInputData(&merged, 120);
+    EXPECT_TRUE(merged.buttons == PIB_BTN_GRIP && merged.right_grip == 0 && merged.right_stick_x == 128);
+
+    PibControllerFramePacket off{};
+    off.hdr.seq = frame.hdr.seq + 1;
+    tr = headset.ApplyFrame(off, 130, 130 * kNsPerMs, false);
+    EXPECT_TRUE(tr.frame_applied && !headset.PrefersVirtual(130) && headset.IsPhysicalHandVisible(1, 130));
+    EXPECT_TRUE(!tr.connect_changed[0] && tr.connect_changed[1] && tr.connect_state[1] == 1);
+    EXPECT_TRUE(tr.key_event_count == 1 && tr.key_events[0].keycode == PXR_VKEY_HOME && tr.key_events[0].is_down == 0);
+    EXPECT_TRUE(!headset.ApplyFrame(frame, 131, 131 * kNsPerMs, false).frame_applied); // reordered ON cannot restore old Home
+    EXPECT_TRUE(headset.SnapshotLiveState(131).active_mask == 0);
+    merged = raw;
+    headset.MergeInputData(&merged, 131);
+    EXPECT_TRUE(std::memcmp(&raw, &merged, sizeof(raw)) == 0);
+}
+
 void TestHeadsetVirtualStateAndAbi() {
     pib::VirtualControllerState st;
 
@@ -1769,6 +1964,7 @@ void TestStatusHttpLoopback() {
     snapshot.pid = 42;
     snapshot.loop_hz = 120.0;
     snapshot.steamvr = {false, true, true};
+    snapshot.active_source = pib::ControllerSource::SteamVR;
     snapshot.headset_ip = "192.0.2.2";
     snapshot.bs_state = pib::BaseStationState::GraceCountdown;
     snapshot.last_reason = "prewear_input";
@@ -1781,7 +1977,7 @@ void TestStatusHttpLoopback() {
     const auto j = body(response);
     check_keys(j, {"pid", "uptime_sec", "loop_hz", "tx_hz", "steamvr_running", "vrserver_running",
                    "vrmonitor_running", "lh_active", "hmd_reachable", "hmd_6dof", "headset_ip",
-                   "virtual_active", "active_mask", "phys_pico_mask", "align", "power", "base_stations", "devices", "logs"});
+                   "virtual_active", "active_mask", "phys_pico_mask", "active_source", "align", "power", "base_stations", "devices", "logs"});
     if (j.is_object() && j.contains("align") && j.contains("power") && j.contains("devices") &&
         j.contains("base_stations") && j.contains("logs")) {
         check_keys(j.at("align"), {"locked", "pos_err_mm", "rot_err_deg", "hmd_scale", "mount_valid",
@@ -1789,6 +1985,7 @@ void TestStatusHttpLoopback() {
         check_keys(j.at("power"), {"bs_state", "bs_state_code", "no_pose_sec", "no_pose_grace_sec",
                                     "bs_grace_remaining_sec", "bs_sleep_grace_sec", "last_reason"});
         EXPECT_TRUE(j.value("pid", 0) == 42 && j.value("loop_hz", 0.0) == 120.0);
+        EXPECT_TRUE(j.value("active_source", "") == "steamvr");
         EXPECT_TRUE(j.value("steamvr_running", false) && !j.value("vrserver_running", true) &&
                     j.value("vrmonitor_running", false));
         EXPECT_TRUE(j["power"]["bs_state"] == "grace" && j["power"]["bs_state_code"] == 2);
@@ -1834,6 +2031,9 @@ int main(int argc, char** argv) {
     TestBaseStationSleepSyncTargets();
     TestControllerPowerActivityAndIdle();
     TestPrewearWakeAndSleep();
+    TestBidirectionalControllerArbitration();
+    TestArbitrationPrewakeAndAlignment();
+    TestVirtualPhysicalHandoff();
     TestHeadsetVirtualStateAndAbi();
     TestDirectPosePassthrough();
     TestLiveInputExtension();
