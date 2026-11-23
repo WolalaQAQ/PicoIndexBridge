@@ -88,9 +88,9 @@ internal static class SelfTest
             (BridgeStatus? State, VisualStatus Health, LinkMode Mode, uint Color, string PreviewLabel)[] samples =
             [
                 (full, VisualStatus.From(full, true, false), LinkMode.Active, 0x22E568, "Active"),
-                (handoff, VisualStatus.From(handoff, true, false), LinkMode.Handoff, 0x3B82F6, "SteamVR"),
-                (idle, VisualStatus.From(idle, true, false), LinkMode.Idle, 0x94A3B8, "Idle"),
-                (null, VisualStatus.From(null, false, true), LinkMode.Loading, 0xA78BFA, "Loading"),
+                (handoff, VisualStatus.From(handoff, true, false), LinkMode.Handoff, 0xA855F7, "SteamVR"),
+                (idle, VisualStatus.From(idle, true, false), LinkMode.Idle, 0x00D8FF, "Idle"),
+                (null, VisualStatus.From(null, false, true), LinkMode.Loading, 0xE2E8F0, "Loading"),
                 (headsetOffline, VisualStatus.From(headsetOffline, true, false), LinkMode.HeadsetOffline, 0xF59E0B, "Warning"),
                 (null, VisualStatus.From(null, false, false), LinkMode.Offline, 0xEF4444, "Offline"),
                 (null, VisualStatus.From(null, true, false), LinkMode.ApiUnavailable, 0xF59E0B, "")
@@ -150,7 +150,7 @@ internal static class SelfTest
                     ((ItemsControl)window.FindName("Stations")).Items.Count == 2, "rendered device lists");
                 var root = (FrameworkElement)window.Content;
                 CheckLayout(root, window, 1000, true);
-                CheckCardDots(window, "Devices", Palette.Neutral, Palette.Good, Palette.Good, Palette.Warn);
+                CheckCardDots(window, "Devices", Palette.Brush(0x94A3B8), Palette.Good, Palette.Good, Palette.Warn);
                 CheckCardDots(window, "Stations", Palette.Good, Palette.Warn);
                 results.Add("PASS: 14 DIP badge and 11 DIP device / station lamps use the shared palette.");
                 var expander = (Expander)window.FindName("LogPanel");

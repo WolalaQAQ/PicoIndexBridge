@@ -44,8 +44,8 @@ internal sealed record VisualStatus(LinkMode Mode, string Label, string ShortLab
 
 internal static class Palette
 {
-    public const uint Active = 0x22E568, Handoff = 0x3B82F6, Idle = 0x94A3B8,
-        Loading = 0xA78BFA, Warning = 0xF59E0B, Offline = 0xEF4444;
+    public const uint Active = 0x22E568, Handoff = 0xA855F7, Idle = 0x00D8FF,
+        Loading = 0xE2E8F0, Warning = 0xF59E0B, Offline = 0xEF4444;
 
     public static SolidColorBrush Brush(uint rgb)
     {
@@ -56,7 +56,7 @@ internal static class Palette
 
     public static readonly SolidColorBrush Good = Brush(Active);
     public static readonly SolidColorBrush Warn = Brush(Warning);
-    public static readonly SolidColorBrush Neutral = Brush(Idle);
+    public static readonly SolidColorBrush Neutral = Brush(0x94A3B8);
 }
 
 internal static class TextFormat
