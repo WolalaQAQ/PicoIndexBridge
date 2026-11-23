@@ -1,0 +1,4 @@
+{
+    global: pib_vrshell_init;
+    local: *;
+};
