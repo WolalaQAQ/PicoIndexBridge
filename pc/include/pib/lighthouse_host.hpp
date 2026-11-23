@@ -1,0 +1,108 @@
+#pragma once
+// OpenHouse liblh session wrapper + Valve Index Knuckles -> PICO 4 Pro input mapping.
+
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+#include "pib/aligner.hpp"
+#include "pib/config.hpp"
+#include "pib/power_manager.hpp"
+#include "pib_protocol.h"
+
+namespace lh {
+class Session;
+struct ControllerInput;
+} // namespace lh
+
+namespace pib {
+
+struct LighthouseControllerSample {
+    std::string serial;
+    bool  connected = false;
+    bool  charging = false;
+    bool  tracking_valid = false;
+    int   battery_percent = 100;
+    Pose3 world_from_head;
+    Vec3  imu_to_head_world;
+    Vec3  lin_vel; // IMU origin, Lighthouse world m/s
+    Vec3  ang_vel; // Lighthouse world rad/s
+    // Decoded Index buttons/axes
+    bool  system_click = false;
+    bool  a_click = false;
+    bool  b_click = false;
+    bool  trigger_click = false;
+    bool  thumbstick_click = false;
+    bool  trackpad_touch = false;
+    bool  a_touch = false;
+    bool  b_touch = false;
+    bool  trigger_touch = false;
+    bool  thumbstick_touch = false;
+    float trigger = 0.0f;
+    float grip_force = 0.0f;
+    float trackpad_force = 0.0f;
+    float stick_x = 0.0f;
+    float stick_y = 0.0f;
+    float pad_x = 0.0f;
+    float pad_y = 0.0f;
+};
+
+struct IndexHandInputState {
+    std::string serial;
+    bool home_down = false;
+    bool grip_down = false;
+};
+
+#ifdef PIB_WITH_LIBLH
+void CopyIndexInput(const lh::ControllerInput& in, LighthouseControllerSample& out);
+#endif
+
+struct LighthouseTrackerSample {
+    std::string serial;
+    bool  connected = false;
+    bool  charging = false;
+    bool  tracking_valid = false;
+    double pose_host_sec = 0.0; // OpenHouse device sample time on the PC steady clock
+    Pose3 world_from_head;
+    Vec3  ang_vel;
+};
+
+struct LighthouseFrame {
+    double host_time_sec = 0.0;
+    uint64_t origin_epoch = 0;
+    std::optional<LighthouseControllerSample> left;
+    std::optional<LighthouseControllerSample> right;
+    std::vector<LighthouseTrackerSample> trackers;
+    std::vector<PowerDeviceSnapshot> power_devices;
+};
+
+// Keep one pressure latch per streamed hand; clear it when not streaming that hand.
+PibControllerHand MapIndexToPicoHand(const LighthouseControllerSample& src,
+                                     bool is_right,
+                                     const FollowSlamAligner& aligner,
+                                     const HandOffsetConfig& aim_off,
+                                     const HandOffsetConfig& grip_off,
+                                      IndexHandInputState& input_state);
+
+// Live liblh session host (compiled with PIB_WITH_LIBLH=1 when openhouse liblh is linked)
+class LighthouseHost {
+public:
+    explicit LighthouseHost(const BridgeConfig& cfg);
+    ~LighthouseHost();
+
+    bool Start(std::string* err = nullptr);
+    void Stop();
+    bool IsRunning() const;
+
+    LighthouseFrame Poll();
+    bool SendHaptic(bool is_right, float amplitude, float frequency_hz, uint32_t duration_ms);
+    bool PowerOff(const std::string& serial);
+
+private:
+    BridgeConfig cfg_;
+    std::unique_ptr<lh::Session> session_;
+    std::string left_serial_;
+    std::string right_serial_;
+};
+
+} // namespace pib

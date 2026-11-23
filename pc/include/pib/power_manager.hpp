@@ -1,0 +1,92 @@
+#pragma once
+// Decoupled Base Station & Lighthouse Device Power State Machine.
+//
+// Core responsibilities:
+//   1. Ref-counted base station power: BS stays awake while (SteamVR active) OR (PICO native active).
+//   2. Wake on demand: when user turns on Knuckles (!charging) while headset is reachable
+//      (or SteamVR starts), wake HTC BS 1.0 / LH 2.0 over BLE.
+//   3. SteamVR exit selective power-off:
+//      - Immediately queue PowerOff() for body trackers (all connected trackers not in keep_on_serials).
+//      - Keep head tracker + Knuckles ON so user seamlessly returns to PICO OS control.
+//   4. Grace-period auto-sleep:
+//      - Once PICO native stops needing Lighthouse and SteamVR is not running, start the
+//        head-tracker and base-station timers. Controller idle timers run independently.
+
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <vector>
+#include "pib/config.hpp"
+
+namespace pib {
+
+struct PowerDeviceSnapshot {
+    std::string serial;
+    bool is_controller = false;
+    bool is_tracker = false;
+    bool connected = false;
+    bool charging = false;
+    bool tracking_valid = false;
+    bool any_button_or_motion = false;
+};
+
+struct PowerInputs {
+    double now_sec = 0.0;
+    bool steamvr_running = false;    // vrserver.exe active (arms post-exit body-tracker power-off)
+    bool steamvr_launching = false;  // vrstartup.exe / vrmonitor.exe active (early HID/bridge pause, no body-off on abort)
+    bool headset_reachable = false;
+    bool hmd_pose_valid = false;
+    bool phys_pico_controllers_active = false;
+    std::vector<PowerDeviceSnapshot> devices;
+};
+
+struct PowerOffRequest {
+    std::string serial;
+    std::string_view reason;
+};
+
+struct PowerActions {
+    bool wake_base_stations = false;
+    bool sleep_base_stations = false;
+    std::string_view bs_reason;
+    std::vector<PowerOffRequest> power_off_devices;
+    bool want_pico_bridge_active = false;
+};
+
+enum class BaseStationState { UnknownAsleep, Awake, GraceCountdown };
+
+class PowerManager {
+public:
+    explicit PowerManager(const BridgeConfig& cfg);
+
+    void UpdateConfig(const BridgeConfig& cfg);
+    PowerActions Evaluate(const PowerInputs& in);
+
+    BaseStationState bs_state() const { return bs_state_; }
+    bool steamvr_was_running() const { return prev_steamvr_running_; }
+
+private:
+    bool IsKeepOnSerial(const std::string& serial) const;
+    bool IsExplicitBodyTracker(const std::string& serial) const;
+
+    BridgeConfig cfg_;
+    std::set<std::string> keep_on_set_;
+    std::set<std::string> body_tracker_set_;
+
+    BaseStationState bs_state_ = BaseStationState::UnknownAsleep;
+    bool   prev_steamvr_running_ = false;
+    bool   seen_real_steamvr_session_ = false;
+    bool   pending_post_steamvr_body_off_ = false;
+    double post_steamvr_body_off_deadline_ = 0.0;
+    std::optional<double> no_pose_since_sec_;
+    std::optional<double> grace_start_sec_;
+    std::string_view grace_reason_;
+    std::map<std::string, double> controller_activity_sec_;
+    double last_wake_send_sec_ = -1e9;
+    bool   head_tracker_powered_off_for_sleep_ = false;
+};
+
+} // namespace pib

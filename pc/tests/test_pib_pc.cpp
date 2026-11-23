@@ -1,0 +1,1389 @@
+// Comprehensive offline unit + loopback integration tests for PicoIndexBridge.
+// Covers:
+//   1. SHA-256 & HMAC-SHA256 RFC 4231 vectors + wire packet signing/tamper detection
+//   2. OVRLighthouseManager LocalSettings.json (BOM + nested JSON string) & live read-only discovery
+//   3. SpaceSync Config JSON & live Registry read-only discovery
+//   4. Independent Follow-SLAM spatial aligner (exact 0mm accuracy, hmdScale, outlier guard, recenter snap, coasting)
+//   5. HTC Base Station 1.0 (0xCB00/0xCB01) & LH 2.0 (0x1525) BLE payload verification
+//   6. PowerManager ref-count, wake-on-Knuckles, SteamVR handoff, selective body-tracker PowerOff, grace sleep
+//   7. Index -> PICO button/touch/analog/pose mapping
+//   8. Headset VirtualControllerState (32-byte pxrControllerInputData_, 336-byte pxrTracking_, 2s lease fail-safe,
+//      physical PICO priority, Home key edges and Menu routing)
+//   9. Live WinSock2 UDP loopback end-to-end test (PC UdpBridge <-> simulated Headset Hook + VirtualControllerState)
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <initializer_list>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
+#include "pib_protocol.h"
+#include "pib_live_state.h"
+#include "pib/aligner.hpp"
+#include "pib/ble_basestation.hpp"
+#include "pib/config.hpp"
+#include "pib/lighthouse_host.hpp"
+#include "pib/power_manager.hpp"
+#include "pib/process_monitor.hpp"
+#include "pib/udp_bridge.hpp"
+#include "controller_shm.h"
+#include "virtual_state.h"
+#include "../../headset/common/live_state_reader.h"
+
+#ifdef PIB_WITH_LIBLH
+#include "lh/session.hpp"
+#endif
+
+namespace {
+
+constexpr int64_t kNsPerMs = 1'000'000;
+
+int g_pass = 0;
+int g_fail = 0;
+
+#define EXPECT_TRUE(cond) do { \
+    if (!(cond)) { \
+        std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << " EXPECT_TRUE(" #cond ")\n"; \
+        ++g_fail; \
+    } else { ++g_pass; } \
+} while (0)
+
+#define EXPECT_NEAR(a, b, eps) do { \
+    double _va = (double)(a), _vb = (double)(b); \
+    if (std::fabs(_va - _vb) > (eps)) { \
+        std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << " EXPECT_NEAR(" #a "=" << _va << ", " #b "=" << _vb << ", eps=" << (eps) << ")\n"; \
+        ++g_fail; \
+    } else { ++g_pass; } \
+} while (0)
+
+void TestCryptoAndProtocol() {
+    // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+    const char* key = "Jefe";
+    const char* msg = "what do ya want for nothing?";
+    uint8_t mac[32]{};
+    pib_hmac_sha256(reinterpret_cast<const uint8_t*>(key), 4, msg, std::strlen(msg), mac);
+    const uint8_t expected[32] = {
+        0x5b,0xdc,0xc1,0x46,0xbf,0x60,0x75,0x4e,0x6a,0x04,0x24,0x26,0x08,0x95,0x75,0xc7,
+        0x5a,0x00,0x3f,0x08,0x9d,0x27,0x39,0x83,0x9d,0xec,0x58,0xb9,0x64,0xec,0x38,0x43
+    };
+    EXPECT_TRUE(std::memcmp(mac, expected, 32) == 0);
+
+    uint8_t psk[32]{};
+    const char* hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    EXPECT_TRUE(pib_parse_hex_key(hex, psk) == 1);
+
+    PibControllerFramePacket pkt{};
+    pkt.hdr.magic = PIB_MAGIC;
+    pkt.hdr.version = PIB_VERSION;
+    pkt.hdr.type = PIB_MSG_CONTROLLER_FRAME;
+    pkt.hdr.payload_len = static_cast<uint16_t>(sizeof(pkt) - sizeof(PibHeader));
+    pkt.hdr.seq = 42;
+    pkt.flags = PIB_FLAG_ACTIVE;
+    pkt.lease_ms = 2000;
+    pib_sign_packet(&pkt, sizeof(pkt), psk);
+    EXPECT_TRUE(pib_verify_packet(&pkt, sizeof(pkt), psk) == 1);
+
+    // Tamper 1 bit -> must reject
+    pkt.lease_ms ^= 1u;
+    EXPECT_TRUE(pib_verify_packet(&pkt, sizeof(pkt), psk) == 0);
+
+    // Axis & unit encoders
+    EXPECT_TRUE(pib_encode_axis(0.0f) == 128);
+    EXPECT_TRUE(pib_encode_axis(-1.0f) == 0);
+    EXPECT_TRUE(pib_encode_axis(1.0f) == 255);
+    EXPECT_TRUE(pib_encode_unit(0.0f) == 0);
+    EXPECT_TRUE(pib_encode_unit(1.0f) == 255);
+}
+
+void TestConfigParsersAndLiveDiscovery() {
+    // 1. OVRLighthouseManager LocalSettings.json (with UTF-8 BOM & nested JSON string)
+    const std::string ovr_json =
+        "\xEF\xBB\xBF"
+        R"({"PowerManagement":"true","PowerDownMode":"\"Sleep\"","Devices":"[{\"Name\":\"HTC BS 345678\",\"BluetoothAddress\":\"02:00:00:00:00:01\",\"Id\":\"12345678\",\"IsManaged\":true},{\"Name\":\"HTC BS ABCDEF\",\"BluetoothAddress\":\"02:00:00:00:00:02\",\"Id\":\"90ABCDEF\",\"IsManaged\":true}]"})";
+    std::vector<pib::BaseStationConfig> stations;
+    EXPECT_TRUE(pib::ParseOvrLighthouseSettingsJson(ovr_json, stations));
+    EXPECT_TRUE(stations.size() == 2);
+    EXPECT_TRUE(stations[0].id == 0x12345678u);
+    EXPECT_TRUE(stations[0].mac == "02:00:00:00:00:01");
+    EXPECT_TRUE(stations[0].version == pib::BaseStationVersion::V1_HTC);
+    EXPECT_TRUE(stations[1].id == 0x90ABCDEFu);
+
+    uint64_t mac_val = 0;
+    EXPECT_TRUE(pib::ParseBluetoothMac("02:00:00:00:00:01", mac_val));
+    EXPECT_TRUE(mac_val == 0x020000000001ULL);
+
+    // 2. SpaceSync Config JSON array
+    const std::string ss_json = R"([
+      {
+        "hmdScale": 1.0125,
+        "hmd_serial": "TEST-HMD",
+        "rel_qw": 0.5,
+        "rel_qx": -0.5,
+        "rel_qy": 0.5,
+        "rel_qz": -0.5,
+        "rel_tx": -0.004,
+        "rel_ty": 0.009,
+        "rel_tz": 0.06125,
+        "tracker_serial": "LHR-00000001",
+        "validProfile": true
+      }
+    ])";
+    pib::MountCalibration cal{};
+    EXPECT_TRUE(pib::ParseSpaceSyncConfigJson(ss_json, cal));
+    EXPECT_TRUE(cal.valid);
+    EXPECT_TRUE(cal.head_tracker_serial == "LHR-00000001");
+    EXPECT_NEAR(cal.hmd_scale, 1.0125, 1e-6);
+    EXPECT_NEAR(cal.rel_t.z, 0.06125, 1e-6);
+
+    // 3. Check auto-discovery invariants without assuming particular hardware.
+    const auto live = pib::BuildAutoDiscoveredConfig();
+    EXPECT_TRUE(live.head_tracker_serial == live.mount.head_tracker_serial);
+    EXPECT_TRUE(!live.mount.valid || !live.head_tracker_serial.empty());
+    EXPECT_TRUE(live.head_tracker_serial.empty() ||
+                std::find(live.keep_on_serials.begin(), live.keep_on_serials.end(),
+                          live.head_tracker_serial) != live.keep_on_serials.end());
+    EXPECT_TRUE(std::find(live.body_tracker_serials.begin(), live.body_tracker_serials.end(),
+                          live.head_tracker_serial) == live.body_tracker_serials.end());
+}
+
+void TestFollowSlamAligner() {
+    pib::MountCalibration cal;
+    cal.valid = true;
+    cal.head_tracker_serial = "LHR-00000001";
+    cal.hmd_scale = 1.0125;
+    cal.rel_q = pib::Quat{0.5, -0.5, 0.5, -0.5}.normalized();
+    cal.rel_t = {-0.004, 0.009, 0.06125};
+
+    // Ground truth Lighthouse -> scaled-SLAM transform (44.5 deg yaw + 0.5 deg pitch + translation)
+    const pib::Quat true_q_sl = pib::Quat::FromEulerDegYXZ(44.5, 0.5, -0.3);
+    const pib::Vec3 true_t_sl = {-0.445, -0.012, 0.279};
+
+    auto lh_to_slam = [&](const pib::Pose3& p_lh) -> pib::Pose3 {
+        return {
+            (true_q_sl * p_lh.q).normalized(),
+            (true_q_sl.rotate(p_lh.p) + true_t_sl) / cal.hmd_scale
+        };
+    };
+
+    pib::FollowSlamAligner aligner(cal);
+    EXPECT_TRUE(!aligner.IsLocked());
+
+    // Synthetic head tracker in Lighthouse space
+    pib::Pose3 tracker_lh{pib::Quat::FromEulerDegYXZ(-120.0, 12.0, -4.0), {0.32, 1.58, -0.61}};
+    pib::Pose3 hmd_lh = tracker_lh * pib::Pose3{cal.rel_q, cal.rel_t};
+    pib::Pose3 hmd_slam = lh_to_slam(hmd_lh);
+
+    EXPECT_TRUE(aligner.Update(tracker_lh, true, 0.1, hmd_slam, true, 0.011));
+    EXPECT_TRUE(aligner.IsLocked());
+
+    // Transform an arbitrary right Index controller pose -> must match ground truth to < 0.01 mm!
+    pib::Pose3 ctrl_lh{pib::Quat::FromEulerDegYXZ(30.0, -25.0, 15.0), {0.55, 1.12, -0.95}};
+    pib::Pose3 ctrl_expected = lh_to_slam(ctrl_lh);
+    pib::Pose3 ctrl_got = aligner.TransformPose(ctrl_lh);
+    EXPECT_NEAR((ctrl_got.p - ctrl_expected.p).norm(), 0.0, 1e-6);
+    EXPECT_NEAR(pib::Quat::AngleRad(ctrl_got.q, ctrl_expected.q), 0.0, 1e-6);
+
+    // 180 mm exceeds the new 150 mm gate, even below the old 250 mm threshold.
+    pib::Pose3 glitch_hmd = hmd_slam;
+    glitch_hmd.p.x += 0.18;
+    aligner.Update(tracker_lh, true, 0.1, glitch_hmd, true, 0.011);
+    EXPECT_TRUE(aligner.Stats().outliers_rejected == 1);
+    pib::Pose3 ctrl_after_glitch = aligner.TransformPose(ctrl_lh);
+    EXPECT_NEAR((ctrl_after_glitch.p - ctrl_expected.p).norm(), 0.0, 1e-6);
+
+    // A rotation-only discontinuity must also leave the locked transform unchanged.
+    pib::Pose3 rotation_glitch = hmd_slam;
+    rotation_glitch.q = pib::Quat::FromEulerDegYXZ(57.22, 0.0, 0.0) * hmd_slam.q;
+    aligner.Update(tracker_lh, true, 0.1, rotation_glitch, true, 0.011);
+    EXPECT_TRUE(aligner.Stats().outliers_rejected == 2);
+    EXPECT_NEAR(pib::Quat::AngleRad(aligner.CurrentTransform().q, true_q_sl), 0.0, 1e-6);
+
+    // High angular velocity (> 1.8 rad/s) MUST coast cleanly without shifting alignment!
+    pib::Pose3 phase_lag_hmd = hmd_slam;
+    phase_lag_hmd.p.z += 0.08;
+    aligner.Update(tracker_lh, true, 3.0, phase_lag_hmd, true, 0.011);
+    EXPECT_TRUE(aligner.Stats().coast_frames >= 1);
+    EXPECT_NEAR((aligner.TransformPose(ctrl_lh).p - ctrl_expected.p).norm(), 0.0, 1e-6);
+
+    // 5 consecutive shifted frames (simulating PICO Guardian recenter!) MUST snap to new space!
+    pib::Pose3 recentered_hmd = hmd_slam;
+    recentered_hmd.p.x += 0.60;
+    for (int i = 0; i < 4; ++i) {
+        aligner.Update(tracker_lh, true, 0.05, recentered_hmd, true, 0.011);
+    }
+    EXPECT_TRUE(aligner.Stats().relocalizations == 0);
+    EXPECT_NEAR((aligner.TransformPose(ctrl_lh).p - ctrl_expected.p).norm(), 0.0, 1e-6);
+    aligner.Update(tracker_lh, true, 0.05, recentered_hmd, true, 0.011);
+    pib::Pose3 ctrl_recentered = aligner.TransformPose(ctrl_lh);
+    EXPECT_TRUE(aligner.Stats().relocalizations == 1);
+    EXPECT_NEAR(ctrl_recentered.p.x, ctrl_expected.p.x + 0.60, 1e-5);
+}
+
+void TestTrackerHistoryAndTimedAlignment() {
+    pib::TrackerPoseHistory history;
+    EXPECT_TRUE(history.PairAt(10.0).mode == pib::TrackerPairMode::Missing);
+    history.Push({10.0, {{}, {1.0, 0.0, 0.0}}, 0.0});
+    history.Push({10.020, {pib::Quat::FromEulerDegYXZ(90, 0, 0), {3.0, 0.0, 0.0}}, 0.0});
+    history.Push({10.020, {{}, {-999.0, 0.0, 0.0}}, 0.0}); // repeated device time
+    const auto midpoint = history.PairAt(10.010);
+    EXPECT_TRUE(midpoint.mode == pib::TrackerPairMode::Interpolated && midpoint.skew_sec == 0.0);
+    EXPECT_NEAR(midpoint.sample.pose.p.x, 2.0, 1e-9);
+    EXPECT_NEAR(pib::Quat::AngleRad(midpoint.sample.pose.q, pib::Quat::FromEulerDegYXZ(45, 0, 0)), 0.0, 1e-6);
+    EXPECT_TRUE(midpoint.sample.angular_speed > 1.8); // derive fast rotation even if gyro velocity was missing
+    EXPECT_TRUE(history.PairAt(10.020).mode == pib::TrackerPairMode::Exact);
+    const auto nearest = history.PairAt(10.030);
+    EXPECT_TRUE(nearest.mode == pib::TrackerPairMode::Nearest && nearest.sample.pose.p.x == 3.0);
+    EXPECT_NEAR(nearest.skew_sec, -0.010, 1e-9);
+    EXPECT_TRUE(history.PairAt(9.9).mode == pib::TrackerPairMode::Missing);
+    EXPECT_TRUE(history.PairAt(10.100).mode == pib::TrackerPairMode::Missing);
+    history.Push({10.220, {{}, {9.0, 0.0, 0.0}}, 0.0});
+    EXPECT_TRUE(history.PairAt(10.120).mode == pib::TrackerPairMode::Missing); // no interpolation through a tracking gap
+    for (int i = 0; i < 90; ++i) history.Push({20.0 + i * 0.002, {{}, {double(i), 0.0, 0.0}}, 0.0});
+    const auto wrapped = history.PairAt(20.101);
+    EXPECT_TRUE(wrapped.mode == pib::TrackerPairMode::Interpolated);
+    EXPECT_NEAR(wrapped.sample.pose.p.x, 50.5, 1e-9);
+    EXPECT_TRUE(history.PairAt(20.0).mode == pib::TrackerPairMode::Missing);
+
+    pib::FollowSlamAligner aligner;
+    aligner.PushTrackerPose({30.000, {{}, {0.0, 0.0, 0.0}}, 0.0});
+    aligner.PushTrackerPose({30.020, {{}, {0.02, 0.0, 0.0}}, 0.0});
+    EXPECT_TRUE(aligner.UpdateFromHmd({{}, {0.01, 0.0, 0.0}}, true, 30.020));
+    EXPECT_TRUE(aligner.Stats().pair_mode == pib::TrackerPairMode::Interpolated);
+    EXPECT_NEAR(aligner.CurrentTransform().p.norm(), 0.0, 1e-9); // newest LH sample would cause a 10 mm offset
+    aligner.ClearTrackerHistory();
+    EXPECT_TRUE(aligner.UpdateFromHmd({{}, {0.8, 0.0, 0.0}}, true, 30.030));
+    EXPECT_TRUE(aligner.Stats().pair_mode == pib::TrackerPairMode::Missing && aligner.Stats().coast_frames == 1);
+
+    // A missing HMD pose and a long packet gap both break streaks of large offsets.
+    auto step = [&](double target, bool valid) {
+        aligner.PushTrackerPose({target, {}, 0.0});
+        return aligner.UpdateFromHmd({{}, {0.8, 0.0, 0.0}}, valid, target + 0.010);
+    };
+    for (int i = 0; i < 4; ++i) step(30.050 + i * 0.010, true);
+    step(30.090, false);
+    for (int i = 0; i < 4; ++i) step(30.100 + i * 0.010, true);
+    EXPECT_TRUE(aligner.Stats().relocalizations == 0);
+    for (int i = 0; i < 4; ++i) step(30.200 + i * 0.010, true);
+    EXPECT_TRUE(aligner.Stats().relocalizations == 0);
+    step(30.240, true);
+    EXPECT_TRUE(aligner.Stats().relocalizations == 1);
+    EXPECT_NEAR(aligner.CurrentTransform().p.x, 0.8, 1e-9);
+}
+
+void TestBlePackets() {
+    // HTC BS 1.0 ID 12345678 -> little-endian bytes 78 56 34 12
+    auto wake = pib::BuildHtcV1PowerPacket(pib::BaseStationPowerCommand::Wake, 0x12345678u);
+    EXPECT_TRUE(wake[0] == 0x12 && wake[1] == 0x00 && wake[2] == 0x00 && wake[3] == 0x00);
+    EXPECT_TRUE(wake[4] == 0x78 && wake[5] == 0x56 && wake[6] == 0x34 && wake[7] == 0x12);
+    for (size_t i = 8; i < 20; ++i) EXPECT_TRUE(wake[i] == 0x00);
+
+    auto sleep = pib::BuildHtcV1PowerPacket(pib::BaseStationPowerCommand::Sleep, 0x90ABCDEFu);
+    EXPECT_TRUE(sleep[0] == 0x12 && sleep[1] == 0x02 && sleep[2] == 0x00 && sleep[3] == 0x01);
+    EXPECT_TRUE(sleep[4] == 0xEF && sleep[5] == 0xCD && sleep[6] == 0xAB && sleep[7] == 0x90);
+
+    // LH 2.0 bytes
+    EXPECT_TRUE(pib::BuildValveV2PowerByte(pib::BaseStationPowerCommand::Wake) == 0x01);
+    EXPECT_TRUE(pib::BuildValveV2PowerByte(pib::BaseStationPowerCommand::Sleep) == 0x00);
+    EXPECT_TRUE(pib::BuildValveV2PowerByte(pib::BaseStationPowerCommand::Standby) == 0x02);
+}
+
+void TestBleDiscoveryAfterCacheMiss() {
+    auto check = [](bool cached, bool advertised, bool can_open, std::vector<int> expected) {
+        std::vector<int> calls;
+        const bool result = pib::detail::OpenBleDevice(
+            [&](std::optional<int> type) {
+                calls.push_back(type.value_or(-1));
+                return type ? can_open : cached;
+            },
+            [&]() -> std::optional<int> {
+                calls.push_back(-2);
+                if (advertised) return 0; // Public is address type 0, not "missing".
+                return std::nullopt;
+            });
+        EXPECT_TRUE(result == (cached || (advertised && can_open)));
+        EXPECT_TRUE(calls == expected);
+    };
+    check(true, false, false, {-1});
+    check(false, true, true, {-1, -2, 0});
+    check(false, false, false, {-1, -2});
+    check(false, true, false, {-1, -2, 0});
+
+    auto check_discovery = [](int succeeds_on, int expected_attempts) {
+        int attempts = 0, waits = 0;
+        const bool found = pib::detail::DiscoverBleService(
+            [&] { return ++attempts == succeeds_on; }, [&] { ++waits; });
+        EXPECT_TRUE(found == (succeeds_on <= 3));
+        EXPECT_TRUE(attempts == expected_attempts && waits == expected_attempts - 1);
+    };
+    check_discovery(1, 1);
+    check_discovery(2, 2);
+    check_discovery(3, 3);
+    check_discovery(4, 3);
+}
+
+void TestPowerManagerLifecycle() {
+    pib::BridgeConfig cfg;
+    cfg.head_tracker_serial = "LHR-00000001";
+    cfg.keep_on_serials = {"LHR-00000001", "LHR-00000002", "LHR-00000003"};
+    cfg.body_tracker_serials = {"LHR-00000004", "LHR-00000005", "LHR-00000006"};
+    cfg.bs_sleep_grace_sec = 120;
+    cfg.head_tracker_idle_off_sec = 100;
+    cfg.controller_idle_off_sec = 300;
+    cfg.enable_ble_power = true;
+
+    pib::PowerManager pm(cfg);
+
+    // 1. Normal PICO use (no Knuckles on): BS MUST stay asleep!
+    pib::PowerInputs in{};
+    in.now_sec = 10.0;
+    in.headset_reachable = true;
+    in.hmd_pose_valid = true;
+    auto a1 = pm.Evaluate(in);
+    EXPECT_TRUE(!a1.wake_base_stations && !a1.sleep_base_stations && !a1.want_pico_bridge_active);
+    EXPECT_TRUE(pm.bs_state() == pib::BaseStationState::UnknownAsleep);
+
+    // 2. Knuckles plugged in charging -> still does NOT wake BS!
+    in.now_sec = 15.0;
+    in.devices = {{"LHR-00000002", true, false, true, /*charging=*/true, false, false}};
+    auto a2 = pm.Evaluate(in);
+    EXPECT_TRUE(!a2.wake_base_stations && !a2.want_pico_bridge_active);
+
+    // 3. User turns on Knuckles (not charging) while PICO is reachable -> wakes BS immediately!
+    in.now_sec = 20.0;
+    in.devices = {
+        {"LHR-00000002", true, false, true, false, false, true},
+        {"LHR-00000003", true, false, true, false, false, true},
+        {"LHR-00000001", false, true, true, false, false, true}
+    };
+    auto a3 = pm.Evaluate(in);
+    EXPECT_TRUE(a3.wake_base_stations);
+    EXPECT_TRUE(a3.want_pico_bridge_active);
+    EXPECT_TRUE(pm.bs_state() == pib::BaseStationState::Awake);
+
+    // 4. User launches SteamVR -> PICO virtual bridge pauses, BS stays awake!
+    in.now_sec = 50.0;
+    in.steamvr_running = true;
+    auto a4 = pm.Evaluate(in);
+    EXPECT_TRUE(!a4.want_pico_bridge_active);
+    EXPECT_TRUE(!a4.sleep_base_stations);
+    EXPECT_TRUE(pm.bs_state() == pib::BaseStationState::Awake);
+
+    // 5. User exits SteamVR -> simulate 1.5s USB HID reconnect gap (empty device list) before devices reappear!
+    in.now_sec = 100.0;
+    in.steamvr_running = false;
+    in.devices.clear();
+    auto a5_gap = pm.Evaluate(in);
+    EXPECT_TRUE(!a5_gap.sleep_base_stations);
+    EXPECT_TRUE(pm.bs_state() == pib::BaseStationState::GraceCountdown);
+
+    // 1.5s later liblh reconnects all 6 devices -> GraceCountdown cancels back to Awake,
+    // body trackers powered off selectively, head tracker + Knuckles stay ON!
+    in.now_sec = 101.5;
+    in.devices = {
+        {"LHR-00000002", true, false, true, false, true, true},
+        {"LHR-00000003", true, false, true, false, true, true},
+        {"LHR-00000001", false, true, true, false, true, true},
+        {"LHR-00000004", false, true, true, false, true, false},
+        {"LHR-00000005", false, true, true, false, true, false},
+        {"LHR-00000006", false, true, true, false, true, false}
+    };
+    auto a5 = pm.Evaluate(in);
+    EXPECT_TRUE(a5.want_pico_bridge_active);
+    EXPECT_TRUE(!a5.sleep_base_stations);
+    EXPECT_TRUE(pm.bs_state() == pib::BaseStationState::Awake);
+    EXPECT_TRUE(a5.power_off_devices.size() == 3);
+    for (const auto& d : a5.power_off_devices) {
+        EXPECT_TRUE(d.serial != "LHR-00000001" && d.serial != "LHR-00000002" && d.serial != "LHR-00000003");
+        EXPECT_TRUE(d.reason == "steamvr_handoff");
+    }
+
+    // 5b. Physical PICO controllers connect -> bridge yields gracefully!
+    in.now_sec = 110.0;
+    in.phys_pico_controllers_active = true;
+    auto a5b = pm.Evaluate(in);
+    EXPECT_TRUE(!a5b.want_pico_bridge_active);
+    in.phys_pico_controllers_active = false;
+    in.now_sec = 120.0;
+    auto a5c = pm.Evaluate(in);
+    EXPECT_TRUE(a5c.want_pico_bridge_active);
+    EXPECT_TRUE(pm.bs_state() == pib::BaseStationState::Awake);
+
+    // 6. User turns off Knuckles (only head tracker remains) -> GraceCountdown -> head tracker off at +100s -> BS sleep at +120s!
+    in.now_sec = 200.0;
+    in.devices = {{"LHR-00000001", false, true, true, false, true, false}};
+    auto a6 = pm.Evaluate(in);
+    EXPECT_TRUE(!a6.want_pico_bridge_active);
+    EXPECT_TRUE(pm.bs_state() == pib::BaseStationState::GraceCountdown);
+    EXPECT_TRUE(!a6.sleep_base_stations && a6.power_off_devices.empty());
+
+    in.now_sec = 301.0; // +101s -> head tracker powered off
+    auto a7 = pm.Evaluate(in);
+    EXPECT_TRUE(a7.power_off_devices.size() == 1 && a7.power_off_devices[0].serial == "LHR-00000001");
+    EXPECT_TRUE(!a7.sleep_base_stations);
+
+    in.now_sec = 321.0; // +121s -> base stations sleep!
+    auto a8 = pm.Evaluate(in);
+    EXPECT_TRUE(a8.sleep_base_stations);
+    EXPECT_TRUE(pm.bs_state() == pib::BaseStationState::UnknownAsleep);
+
+    // 7. Long time later (> controller_idle_off_sec), user turns Knuckles back on without immediate motion ->
+    //    must start a fresh idle timer and wake base stations rather than immediately timing out!
+    in.now_sec = 2000.0;
+    in.devices = {{"LHR-00000002", true, false, true, false, false, /*any_button_or_motion=*/false}};
+    auto a9 = pm.Evaluate(in);
+    EXPECT_TRUE(a9.wake_base_stations);
+    EXPECT_TRUE(a9.want_pico_bridge_active);
+    EXPECT_TRUE(pm.bs_state() == pib::BaseStationState::Awake);
+}
+
+void TestNoPoseSleepAndIndependentControllerIdle() {
+    pib::BridgeConfig cfg;
+    cfg.head_tracker_serial = "head";
+    EXPECT_TRUE(cfg.hmd_no_pose_grace_sec == 15 && cfg.bs_sleep_grace_sec == 120 &&
+                cfg.head_tracker_idle_off_sec == 120 && cfg.controller_idle_off_sec == 300);
+    pib::PowerManager pm(cfg);
+    pib::PowerInputs in{};
+    in.headset_reachable = in.hmd_pose_valid = true;
+    in.devices = {
+        {"left", true, false, true, false, true, false},
+        {"right", true, false, true, false, true, false},
+        {"head", false, true, true, false, true, false},
+    };
+    auto step = [&](double time) {
+        in.now_sec = time;
+        return pm.Evaluate(in);
+    };
+    EXPECT_TRUE(step(1).wake_base_stations);
+    in.hmd_pose_valid = false;
+    EXPECT_TRUE(step(5).want_pico_bridge_active);
+    EXPECT_TRUE(step(19).want_pico_bridge_active);
+    in.hmd_pose_valid = true;
+    EXPECT_TRUE(step(19.5).want_pico_bridge_active); // short pose gap does not count towards the next one
+    in.hmd_pose_valid = false;
+    EXPECT_TRUE(step(20).want_pico_bridge_active);
+    EXPECT_TRUE(step(34.99).want_pico_bridge_active);
+    auto grace = step(35);
+    EXPECT_TRUE(pm.bs_state() == pib::BaseStationState::GraceCountdown);
+    EXPECT_TRUE(!grace.want_pico_bridge_active && !grace.sleep_base_stations && grace.bs_reason == "sustained_no_pose");
+
+    in.devices[1].any_button_or_motion = true;
+    auto before_sleep = step(154.99);
+    EXPECT_TRUE(!before_sleep.sleep_base_stations && before_sleep.power_off_devices.empty());
+    in.devices[1].any_button_or_motion = false;
+    auto sleep = step(155);
+    EXPECT_TRUE(sleep.sleep_base_stations && sleep.bs_reason == "sustained_no_pose");
+    EXPECT_TRUE(pm.bs_state() == pib::BaseStationState::UnknownAsleep);
+    EXPECT_TRUE(sleep.power_off_devices.size() == 1 && sleep.power_off_devices[0].serial == "head" &&
+                sleep.power_off_devices[0].reason == "head_tracker_idle");
+
+    EXPECT_TRUE(step(300.99).power_off_devices.empty());
+    auto left_idle = step(301);
+    EXPECT_TRUE(!left_idle.sleep_base_stations && left_idle.power_off_devices.size() == 1 &&
+                left_idle.power_off_devices[0].serial == "left" && left_idle.power_off_devices[0].reason == "controller_idle");
+    in.devices[0].connected = false;
+    EXPECT_TRUE(step(302).power_off_devices.empty());
+    auto right_idle = step(455);
+    EXPECT_TRUE(right_idle.power_off_devices.size() == 1 && right_idle.power_off_devices[0].serial == "right");
+
+    in.devices[0].connected = true;
+    in.hmd_pose_valid = true;
+    auto resumed = step(456);
+    EXPECT_TRUE(resumed.want_pico_bridge_active && resumed.wake_base_stations);
+}
+
+void TestHeadsetVirtualStateAndAbi() {
+    pib::VirtualControllerState st;
+
+    // Build an active controller frame
+    PibControllerFramePacket fp{};
+    fp.hdr.seq = 1;
+    fp.flags = PIB_FLAG_ACTIVE | PIB_FLAG_SUPPRESS_HAND | PIB_FLAG_MAIN_HAND_RIGHT | PIB_FLAG_USE_EXPLICIT_GRIP;
+    fp.lease_ms = 2000;
+    fp.hands[0].connected = 1;
+    fp.hands[0].tracking_valid = 1;
+    fp.hands[0].buttons = PIB_BTN_AX | PIB_BTN_TRIGGER;
+    fp.hands[0].touches = PIB_TOUCH_AX | PIB_TOUCH_THUMBSTICK;
+    fp.hands[0].trigger = 200;
+    fp.hands[0].grip = 120;
+    fp.hands[0].stick_x = 192;
+    fp.hands[0].stick_y = 64;
+    fp.hands[0].battery_level = 4;
+    fp.hands[0].pose_q[3] = 1.0f;
+    fp.hands[0].pose_p[0] = -0.25f;
+    fp.hands[0].pose_p[1] = 1.10f;
+    fp.hands[0].pose_p[2] = -0.40f;
+
+    fp.hands[1].connected = 1;
+    fp.hands[1].tracking_valid = 1;
+    fp.hands[1].buttons = PIB_BTN_BY | PIB_BTN_GRIP;
+    fp.hands[1].touches = PIB_TOUCH_TRIGGER;
+    fp.hands[1].trigger = 255;
+    fp.hands[1].grip = 240;
+    fp.hands[1].stick_x = 128;
+    fp.hands[1].stick_y = 255;
+    fp.hands[1].battery_level = 5;
+    fp.hands[1].system_button = 1; // Home pressed!
+    fp.hands[1].pose_q[3] = 1.0f;
+    fp.hands[1].pose_p[0] = 0.25f;
+    fp.hands[1].grip_q[3] = 1.0f;
+    fp.hands[1].grip_p[0] = 0.27f;
+
+    auto tr = st.ApplyFrame(fp, 1000, 300 * kNsPerMs, /*diff_home_key=*/false);
+    EXPECT_TRUE(tr.connect_changed[0] && tr.connect_state[0] == 1);
+    EXPECT_TRUE(tr.connect_changed[1] && tr.connect_state[1] == 1);
+    EXPECT_TRUE(tr.active_input_changed && tr.active_input_type == PXR_ACTIVE_INPUT_CONTROLLER);
+    EXPECT_TRUE(tr.key_event_count == 1 && tr.key_events[0].keycode == PXR_VKEY_HOME && tr.key_events[0].is_down == 1);
+    EXPECT_TRUE(st.ShouldSuppressHandTracking(1000));
+    EXPECT_TRUE(st.PreferredMainHand(1000) == 1);
+
+    // Verify 32-byte pxrControllerInputData_ binary packing!
+    pxrControllerInputData_ input{};
+    st.MergeInputData(&input, 1500);
+    EXPECT_TRUE((input.buttons & 0xFFFFu) == (PIB_BTN_AX | PIB_BTN_TRIGGER));
+    EXPECT_TRUE((input.buttons >> 16) == (PIB_BTN_BY | PIB_BTN_GRIP));
+    EXPECT_TRUE((input.touches & 0xFFFFu) == (PIB_TOUCH_AX | PIB_TOUCH_THUMBSTICK));
+    EXPECT_TRUE((input.touches >> 16) == PIB_TOUCH_TRIGGER);
+    EXPECT_TRUE(input.left_trigger == 200 && input.left_stick_x == 192 && input.left_battery == 4);
+    EXPECT_TRUE(input.right_trigger == 255 && input.right_stick_y == 255 && input.right_battery == 5);
+
+    // Verify 336-byte pxrTracking_ filling!
+    pxrTracking_ trk{};
+    EXPECT_TRUE(st.FillTrackingData(0, &trk, 1005));
+    EXPECT_TRUE(trk.status == 1);
+    EXPECT_NEAR(trk.local.px, -0.25, 1e-6);
+    EXPECT_NEAR(trk.global.px, -0.25, 1e-6);
+    EXPECT_TRUE(trk.local.timestamp_ns == 300 * kNsPerMs && trk.global.timestamp_ns == 300 * kNsPerMs);
+
+    pxrPosef_ grip{};
+    EXPECT_TRUE(st.FillExplicitGripPose(1, &grip, 1500));
+    EXPECT_NEAR(grip.px, 0.27, 1e-6);
+
+    // Physical PICO left controller connects -> takes priority over virtual left, right stays virtual!
+    st.UpdatePhysicalState(true, false);
+    EXPECT_TRUE(!st.IsVirtualHandActive(0, 1600));
+    EXPECT_TRUE(st.IsVirtualHandActive(1, 1600));
+
+    // 2s lease expires (1000 + 2000 = 3000 -> at 3001 ms) -> MUST auto-disconnect virtual right & release Home key!
+    st.UpdatePhysicalState(false, false);
+    auto tr_exp = st.Tick(3001, false);
+    EXPECT_TRUE(!st.IsAnyVirtualActive(3001));
+    EXPECT_TRUE(tr_exp.connect_changed[1] && tr_exp.connect_state[1] == 0);
+    EXPECT_TRUE(tr_exp.key_event_count == 1 && tr_exp.key_events[0].keycode == PXR_VKEY_HOME && tr_exp.key_events[0].is_down == 0);
+
+    // Session-restart sequence handling:
+    // 1) Start an active session at seq=50; out-of-order seq=49 within lease must be ignored.
+    fp.hdr.seq = 50;
+    fp.hands[0].trigger = 123;
+    st.ApplyFrame(fp, 4000, 3300 * kNsPerMs, false);
+    EXPECT_TRUE(st.IsVirtualHandActive(0, 4000));
+    fp.hdr.seq = 49;
+    fp.hands[0].trigger = 222;
+    EXPECT_TRUE(!st.ApplyFrame(fp, 4100, 3400 * kNsPerMs, false).frame_applied);
+    pxrControllerInputData_ ooo_in{};
+    st.MergeInputData(&ooo_in, 4100);
+    EXPECT_TRUE(ooo_in.left_trigger == 123);
+
+    // 2) After lease expires (4000 + 2000 < 7000), restarted PC daemon sends seq=2 (DISCOVER was seq=1) -> must accept!
+    fp.hdr.seq = 2;
+    fp.hands[0].trigger = 77;
+    st.ApplyFrame(fp, 7000, 6300 * kNsPerMs, false);
+    EXPECT_TRUE(st.IsVirtualHandActive(0, 7000));
+    pxrControllerInputData_ restart_in{};
+    st.MergeInputData(&restart_in, 7000);
+    EXPECT_TRUE(restart_in.left_trigger == 77);
+}
+
+void TestSharedHomeAndMenuRouting() {
+    pib::VirtualControllerState state;
+    PibControllerFramePacket fp{};
+    fp.flags = PIB_FLAG_ACTIVE;
+    fp.lease_ms = 2000;
+    fp.hands[1].connected = 1;
+    fp.hands[1].buttons = PIB_BTN_AX | PIB_BTN_LEFT_MENU_REQUEST | PIB_BTN_APP; // mask out legacy Capture
+    fp.hands[1].app_virtual_key = 1; // obsolete wire field must never emit 0x388
+    uint64_t now = 1000;
+    auto apply = [&](bool diff_home_key = false) {
+        ++fp.hdr.seq;
+        ++now;
+        return state.ApplyFrame(fp, now, now * kNsPerMs, diff_home_key);
+    };
+    auto input = [&] {
+        pxrControllerInputData_ data{};
+        data.left_stick_x = 42;
+        state.MergeInputData(&data, now);
+        return data;
+    };
+    auto right_menu = apply();
+    EXPECT_TRUE(!right_menu.connect_changed[0] && right_menu.connect_changed[1] && right_menu.key_event_count == 0);
+    EXPECT_TRUE(!state.IsVirtualHandActive(0, now) && state.IsVirtualHandActive(1, now));
+    EXPECT_TRUE(input().buttons == (0x00000008u | (PIB_BTN_AX << 16)) && input().left_stick_x == 42);
+
+    fp.hands[0].connected = 1;
+    fp.hands[0].buttons = PIB_BTN_APP;
+    fp.hands[1].buttons = PIB_BTN_LEFT_MENU_REQUEST;
+    fp.hands[0].system_button = fp.hands[1].system_button = 1;
+    auto both_down = apply();
+    EXPECT_TRUE(input().buttons == 0x00000008u);
+    EXPECT_TRUE(both_down.key_event_count == 1 && both_down.key_events[0].keycode == PXR_VKEY_HOME &&
+                both_down.key_events[0].is_down);
+
+    fp.hands[0].buttons = 0;
+    fp.hands[0].system_button = 0;
+    auto left_released = apply();
+    EXPECT_TRUE(left_released.key_event_count == 0 && input().buttons == 0x00000008u);
+    fp.hands[1].buttons = 0;
+    fp.hands[1].system_button = 0;
+    auto right_released = apply();
+    EXPECT_TRUE(right_released.key_event_count == 1 && right_released.key_events[0].keycode == PXR_VKEY_HOME &&
+                !right_released.key_events[0].is_down && input().buttons == 0);
+
+    fp.hands[0].buttons = PIB_BTN_APP;
+    fp.hands[0].system_button = fp.hands[1].system_button = 1;
+    auto split = apply(true);
+    EXPECT_TRUE(input().buttons == 0x00000008u);
+    EXPECT_TRUE(split.key_event_count == 2 && split.key_events[0].keycode == PXR_VKEY_LEFT_HOME &&
+                split.key_events[1].keycode == PXR_VKEY_RIGHT_HOME);
+    auto expired = state.Tick(now + 2001, true);
+    EXPECT_TRUE(expired.key_event_count == 2 && !expired.key_events[0].is_down && !expired.key_events[1].is_down);
+}
+
+void TestUdpLoopbackEndToEnd() {
+    const std::string token = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    uint8_t key[32]{};
+    EXPECT_TRUE(pib_parse_hex_key(token.c_str(), key) == 1);
+
+    // Mock headset UDP socket on 127.0.0.1 ephemeral port
+    WSADATA wsa{};
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    SOCKET hmd_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    EXPECT_TRUE(hmd_sock != INVALID_SOCKET);
+    u_long nb = 1;
+    ioctlsocket(hmd_sock, FIONBIO, &nb);
+    sockaddr_in hmd_addr{};
+    hmd_addr.sin_family = AF_INET;
+    hmd_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    hmd_addr.sin_port = 0;
+    EXPECT_TRUE(bind(hmd_sock, reinterpret_cast<sockaddr*>(&hmd_addr), sizeof(hmd_addr)) == 0);
+    int hlen = sizeof(hmd_addr);
+    getsockname(hmd_sock, reinterpret_cast<sockaddr*>(&hmd_addr), &hlen);
+    uint16_t hmd_port = ntohs(hmd_addr.sin_port);
+
+    // PC UdpBridge targeting mock headset
+    pib::UdpBridge pc;
+    std::string err;
+    EXPECT_TRUE(pc.Open(token, "127.0.0.1", hmd_port, 0, &err));
+    EXPECT_TRUE(pc.SendDiscover());
+
+    // Headset receives DISCOVER, replies with HMD_POSE + HAPTIC
+    uint8_t buf[1024]{};
+    sockaddr_in pc_peer{};
+    int plen = sizeof(pc_peer);
+    Sleep(10);
+    int n = recvfrom(hmd_sock, reinterpret_cast<char*>(buf), sizeof(buf), 0,
+                     reinterpret_cast<sockaddr*>(&pc_peer), &plen);
+    EXPECT_TRUE(n == static_cast<int>(sizeof(PibDiscoverPacket)));
+    EXPECT_TRUE(pib_verify_packet(buf, static_cast<size_t>(n), key) == 1);
+
+    PibHmdPosePacket hp{};
+    hp.hdr.magic = PIB_MAGIC;
+    hp.hdr.version = PIB_VERSION;
+    hp.hdr.type = PIB_MSG_HMD_POSE;
+    hp.hdr.payload_len = static_cast<uint16_t>(sizeof(hp) - sizeof(PibHeader));
+    hp.hdr.seq = 1;
+    hp.hmd_valid = 1;
+    hp.hmd_q[3] = 1.0f;
+    hp.hmd_p[1] = 1.65f;
+    hp.status_flags = PIB_STATUS_HOOK_READY | PIB_STATUS_TRACKING_OK;
+    pib_sign_packet(&hp, sizeof(hp), key);
+    sendto(hmd_sock, reinterpret_cast<const char*>(&hp), sizeof(hp), 0,
+           reinterpret_cast<sockaddr*>(&pc_peer), plen);
+
+    PibHapticPacket hap{};
+    hap.hdr.magic = PIB_MAGIC;
+    hap.hdr.version = PIB_VERSION;
+    hap.hdr.type = PIB_MSG_HAPTIC;
+    hap.hdr.payload_len = static_cast<uint16_t>(sizeof(hap) - sizeof(PibHeader));
+    hap.hdr.seq = 2;
+    hap.hand = 1;
+    hap.amplitude = 0.75f;
+    hap.frequency = 160.0f;
+    hap.duration_ms = 25;
+    pib_sign_packet(&hap, sizeof(hap), key);
+    sendto(hmd_sock, reinterpret_cast<const char*>(&hap), sizeof(hap), 0,
+           reinterpret_cast<sockaddr*>(&pc_peer), plen);
+
+    Sleep(10);
+    pib::ReceivedHmdState rx_hmd{};
+    std::vector<pib::ReceivedHapticEvent> rx_hap;
+    pc.PollIncoming(5000, rx_hmd, rx_hap);
+    EXPECT_TRUE(rx_hmd.valid && rx_hmd.hmd_pose_valid);
+    EXPECT_NEAR(rx_hmd.hmd_p[1], 1.65f, 1e-5);
+    EXPECT_TRUE(rx_hap.size() == 1 && rx_hap[0].hand == 1 && rx_hap[0].duration_ms == 25);
+
+    // PC sends controller frame -> headset VirtualControllerState applies it
+    PibControllerFramePacket cf{};
+    cf.flags = PIB_FLAG_ACTIVE;
+    cf.lease_ms = 2000;
+    cf.hands[0].connected = 1;
+    cf.hands[0].tracking_valid = 1;
+    cf.hands[0].trigger = 255;
+    cf.hands[0].pose_q[3] = 1.0f;
+    EXPECT_TRUE(pc.SendControllerFrame(cf));
+
+    Sleep(10);
+    n = recvfrom(hmd_sock, reinterpret_cast<char*>(buf), sizeof(buf), 0, nullptr, nullptr);
+    EXPECT_TRUE(n == static_cast<int>(sizeof(PibControllerFramePacket)));
+    EXPECT_TRUE(pib_verify_packet(buf, static_cast<size_t>(n), key) == 1);
+
+    PibControllerFramePacket rx_cf{};
+    std::memcpy(&rx_cf, buf, sizeof(rx_cf));
+    pib::VirtualControllerState vst;
+    vst.ApplyFrame(rx_cf, 5000, 5000 * kNsPerMs, false);
+    EXPECT_TRUE(vst.IsVirtualHandActive(0, 5000));
+    pxrControllerInputData_ out_in{};
+    vst.MergeInputData(&out_in, 5000);
+    EXPECT_TRUE(out_in.left_trigger == 255);
+
+    // Headset reboot / sequence reset test:
+    // Send seq=50 -> accepted; out-of-order seq=49 within 2.5s -> ignored; seq=2 after >=2.5s silence -> accepted!
+    hp.hdr.seq = 50;
+    hp.hmd_p[1] = 1.70f;
+    pib_sign_packet(&hp, sizeof(hp), key);
+    sendto(hmd_sock, reinterpret_cast<const char*>(&hp), sizeof(hp), 0,
+           reinterpret_cast<sockaddr*>(&pc_peer), plen);
+    Sleep(10);
+    pc.PollIncoming(5100, rx_hmd, rx_hap);
+    EXPECT_NEAR(rx_hmd.hmd_p[1], 1.70f, 1e-5);
+
+    hp.hdr.seq = 49;
+    hp.hmd_p[1] = 1.20f;
+    pib_sign_packet(&hp, sizeof(hp), key);
+    sendto(hmd_sock, reinterpret_cast<const char*>(&hp), sizeof(hp), 0,
+           reinterpret_cast<sockaddr*>(&pc_peer), plen);
+    Sleep(10);
+    pc.PollIncoming(5200, rx_hmd, rx_hap);
+    EXPECT_NEAR(rx_hmd.hmd_p[1], 1.70f, 1e-5);
+
+    hp.hdr.seq = 2;
+    hp.hmd_p[1] = 1.82f;
+    pib_sign_packet(&hp, sizeof(hp), key);
+    sendto(hmd_sock, reinterpret_cast<const char*>(&hp), sizeof(hp), 0,
+           reinterpret_cast<sockaddr*>(&pc_peer), plen);
+    Sleep(10);
+    pc.PollIncoming(8000, rx_hmd, rx_hap);
+    EXPECT_NEAR(rx_hmd.hmd_p[1], 1.82f, 1e-5);
+
+    closesocket(hmd_sock);
+    pc.Close();
+}
+
+void TestIndexToPicoMappingAndConfigRoundTrip() {
+    pib::MountCalibration cal{};
+    cal.valid = true;
+    cal.hmd_scale = 1.0;
+    pib::FollowSlamAligner aligner(cal);
+    aligner.Update({}, true, 0.0, {}, true, 0.011);
+    EXPECT_TRUE(aligner.IsLocked());
+
+    pib::LighthouseControllerSample src{};
+    src.connected = true;
+    src.tracking_valid = true;
+    src.battery_percent = 72;
+    src.a_click = true;
+    src.b_touch = true;
+    src.system_click = true;
+    src.trackpad_touch = true;
+    src.trackpad_force = 0.25f;
+    src.thumbstick_click = true;
+    src.trigger = 0.90f;
+    src.grip_force = 0.75f;
+    src.stick_x = -0.5f;
+    src.stick_y = 1.0f;
+    src.world_from_head = {pib::Quat::Identity(), {0.2, 1.0, -0.5}};
+
+    pib::HandOffsetConfig aim_off{{0.0, 0.0, 0.0}, 0.0, -35.0, 0.0};
+    pib::HandOffsetConfig grip_off{};
+    pib::IndexHandInputState input_state;
+    PibControllerHand right = pib::MapIndexToPicoHand(src, true, aligner, aim_off, grip_off, input_state);
+    EXPECT_TRUE(right.connected == 1 && right.tracking_valid == 1);
+    EXPECT_TRUE(right.battery_level == 4);
+    EXPECT_TRUE(right.system_button == 1);
+    EXPECT_TRUE((right.buttons & (PIB_BTN_HOME | PIB_BTN_TOUCHPAD | PIB_BTN_APP)) == 0);
+    EXPECT_TRUE((right.buttons & PIB_BTN_AX) != 0);
+    EXPECT_TRUE((right.buttons & PIB_BTN_LEFT_MENU_REQUEST) != 0);
+    EXPECT_TRUE(right.app_virtual_key == 0);
+    EXPECT_TRUE((right.buttons & PIB_BTN_GRIP) != 0);
+    EXPECT_TRUE((right.buttons & PIB_BTN_THUMBSTICK) != 0);
+    EXPECT_TRUE((right.buttons & PIB_BTN_TRIGGER) != 0);
+    EXPECT_TRUE((right.touches & PIB_TOUCH_BY) != 0);
+    EXPECT_TRUE((right.touches & PIB_TOUCH_THUMBREST) != 0);
+    EXPECT_TRUE(right.trigger == pib_encode_unit(0.90f));
+    EXPECT_TRUE(right.stick_y == 255);
+    EXPECT_NEAR(right.grip_p[0], 0.2, 1e-5);
+    EXPECT_NEAR(right.grip_p[1], 1.0, 1e-5);
+    EXPECT_NEAR(right.grip_p[2], -0.5, 1e-5);
+
+    // Config save/load round-trip in current working directory (avoids TEMP write restrictions)
+    auto cfg = pib::BuildAutoDiscoveredConfig();
+    cfg.headset_ip = "192.0.2.88";
+    cfg.token_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    cfg.bs_sleep_grace_sec = 90;
+    cfg.hmd_no_pose_grace_sec = 18;
+    EXPECT_TRUE(cfg.send_hz == 120);
+    cfg.send_hz = 144;
+    std::string tmp_path = "pib_test_cfg.tmp.json";
+    std::string err;
+    EXPECT_TRUE(pib::SaveBridgeConfig(tmp_path, cfg, &err));
+    pib::BridgeConfig loaded;
+    EXPECT_TRUE(pib::LoadBridgeConfig(tmp_path, loaded, &err));
+    EXPECT_TRUE(loaded.headset_ip == "192.0.2.88");
+    EXPECT_TRUE(loaded.token_hex == cfg.token_hex);
+    EXPECT_TRUE(loaded.bs_sleep_grace_sec == 90);
+    EXPECT_TRUE(loaded.hmd_no_pose_grace_sec == 18);
+    EXPECT_TRUE(loaded.send_hz == 144);
+    EXPECT_TRUE(loaded.base_stations.size() == cfg.base_stations.size());
+    std::remove(tmp_path.c_str());
+}
+
+void TestOpenHousePosePassthrough() {
+    pib::MountCalibration cal{};
+    cal.hmd_scale = 2.0;
+    pib::FollowSlamAligner aligner(cal);
+    aligner.Update({}, true, 0.0, {}, true, 0.011);
+
+    pib::LighthouseControllerSample src{};
+    src.connected = src.tracking_valid = true;
+    const auto q = pib::Quat::FromEulerDegYXZ(0, 0, 90);
+    src.world_from_head = {q, {1, 2, 3}};
+    src.imu_to_head_world = {0.1, 0, 0};
+    src.lin_vel = {0.4, 0, 0};
+    src.ang_vel = {0, 0, 2};
+    pib::IndexHandInputState input;
+    const auto fresh = pib::MapIndexToPicoHand(src, false, aligner, {{0.1, 0, 0}}, {{0, 0.2, 0}}, input);
+    EXPECT_NEAR(fresh.lin_vel[0], 0.0, 1e-6);
+    EXPECT_NEAR(fresh.lin_vel[1], 0.1, 1e-6);
+    EXPECT_NEAR(fresh.ang_vel[2], 2.0, 1e-6);
+    EXPECT_NEAR((pib::Vec3{fresh.pose_p[0], fresh.pose_p[1], fresh.pose_p[2]} - pib::Vec3{0.5, 1.1, 1.5}).norm(), 0.0, 1e-6);
+    EXPECT_NEAR((pib::Vec3{fresh.grip_p[0], fresh.grip_p[1], fresh.grip_p[2]} - pib::Vec3{0.3, 1.0, 1.5}).norm(), 0.0, 1e-6);
+    EXPECT_NEAR(pib::Quat::AngleRad(pib::Quat::FromWireXYZW(fresh.pose_q), q), 0.0, 1e-6);
+    EXPECT_NEAR(pib::Quat::AngleRad(pib::Quat::FromWireXYZW(fresh.grip_q), q), 0.0, 1e-6);
+
+    src.lin_vel = src.ang_vel = {};
+    const auto stopped = pib::MapIndexToPicoHand(src, false, aligner, {{0.1, 0, 0}}, {{0, 0.2, 0}}, input);
+    EXPECT_TRUE(std::memcmp(stopped.pose_p, fresh.pose_p, sizeof(fresh.pose_p)) == 0);
+    EXPECT_TRUE(std::memcmp(stopped.grip_p, fresh.grip_p, sizeof(fresh.grip_p)) == 0);
+    EXPECT_TRUE(std::memcmp(stopped.pose_q, fresh.pose_q, sizeof(fresh.pose_q)) == 0);
+}
+
+void TestDirectPosePassthrough() {
+    pib::VirtualControllerState st;
+    PibControllerFramePacket fp{};
+    fp.flags = PIB_FLAG_ACTIVE | PIB_FLAG_USE_EXPLICIT_GRIP;
+    fp.lease_ms = 2000;
+    auto& h = fp.hands[0];
+    h.connected = h.tracking_valid = 1;
+    h.pose_p[0] = 0.1f;
+    h.grip_p[0] = 0.3f;
+    const auto q = pib::Quat::FromEulerDegYXZ(0, 90, 0);
+    const auto wire_q = q.toWireXYZW();
+    std::memcpy(h.pose_q, wire_q.data(), sizeof(h.pose_q));
+    std::memcpy(h.grip_q, wire_q.data(), sizeof(h.grip_q));
+    h.lin_vel[0] = 1;
+    h.ang_vel[2] = 2;
+    // Deliberately distant epochs, as after suspend. Lease uses only BOOTTIME.
+    const uint64_t recv_boot_ms = 40'000;
+    const int64_t recv_mono_ns = 4'000 * kNsPerMs + 123'456;
+    fp.hdr.seq = 2;
+    EXPECT_TRUE(st.ApplyFrame(fp, recv_boot_ms, recv_mono_ns, false).frame_applied);
+
+    pxrTracking_ aim{};
+    pxrPosef_ grip{};
+    for (const uint64_t age_ms : {6, 60, 1000}) {
+        const auto now = recv_boot_ms + age_ms;
+        EXPECT_TRUE(st.FillTrackingData(0, &aim, now));
+        EXPECT_TRUE(st.FillExplicitGripPose(0, &grip, now));
+        EXPECT_TRUE(aim.local.px == h.pose_p[0] && aim.global.px == h.pose_p[0]);
+        EXPECT_TRUE(grip.px == h.grip_p[0] && grip.py == 0);
+        EXPECT_TRUE(aim.local.qx == h.pose_q[0] && aim.local.qz == h.pose_q[2] && grip.qx == h.grip_q[0]);
+        EXPECT_TRUE(aim.local.lin_vel_x == 1.0 && aim.global.ang_vel_z == 2.0);
+        EXPECT_TRUE(aim.local.timestamp_ns == recv_mono_ns && aim.global.timestamp_ns == recv_mono_ns);
+    }
+    EXPECT_TRUE(!st.ApplyFrame(fp, recv_boot_ms + 25, recv_mono_ns + 25 * kNsPerMs, false).frame_applied);
+    EXPECT_TRUE(st.FillTrackingData(0, &aim, recv_boot_ms + 30) && aim.local.timestamp_ns == recv_mono_ns);
+    EXPECT_TRUE(!st.FillTrackingData(0, &aim, recv_boot_ms + 2001));
+}
+
+void TestLiveInputExtension() {
+    pib::VirtualControllerState st;
+    PibControllerFramePacket fp{};
+    fp.hdr.seq = 0x1'0000'0042ull;
+    fp.flags = PIB_FLAG_ACTIVE;
+    fp.lease_ms = 2000;
+    fp.hands[0].connected = fp.hands[1].connected = 1;
+    fp.hands[0].buttons = PIB_BTN_AX;
+    fp.hands[0].stick_x = fp.hands[0].stick_y = 128;
+    fp.hands[1].buttons = PIB_BTN_LEFT_MENU_REQUEST | PIB_BTN_BY | PIB_BTN_TRIGGER |
+                           PIB_BTN_GRIP | PIB_BTN_THUMBSTICK;
+    fp.hands[1].trigger = 255;
+    fp.hands[1].grip = 85;
+    fp.hands[1].stick_x = 67;
+    fp.hands[1].stick_y = 201;
+    EXPECT_TRUE(st.ApplyFrame(fp, 1000, 30 * kNsPerMs, false).frame_applied);
+
+    const auto snap = st.SnapshotLiveState(1001);
+    EXPECT_TRUE(sizeof(snap) == 64 && snap.version == 1 && snap.input_ext_version == 1);
+    EXPECT_TRUE(snap.input_reserved == 0 && snap.input_valid_mask == 3 && snap.active_mask == 3);
+    EXPECT_TRUE(snap.input_frame_seq == 0x42 && snap.input_rx_boottime_ms == 1000);
+    PibLiveHandInput input{};
+    EXPECT_TRUE(pib::ReadLiveHandInput(snap, 1002, 0, input) && input.buttons == PIB_BTN_AX);
+    EXPECT_TRUE(pib::ReadLiveHandInput(snap, 1002, 1, input) && input.buttons == fp.hands[1].buttons);
+    EXPECT_TRUE(input.trigger == 255 && input.grip == 85 && input.stick_x == 67 && input.stick_y == 201);
+
+    // System UI still sees combined Menu routing; the shared input never does.
+    pxrControllerInputData_ merged{};
+    st.MergeInputData(&merged, 1002);
+    EXPECT_TRUE((merged.buttons & PIB_BTN_APP) != 0 && (snap.input[0].buttons & PIB_BTN_APP) == 0);
+    EXPECT_TRUE(pib::ReadLiveHandInput(snap, 1100, 1, input));
+    const auto expect_neutral = [&](const PibLiveState& state, uint64_t now, unsigned hand) {
+        input = {0xffff, 255, 255, 0, 255};
+        EXPECT_TRUE(!pib::ReadLiveHandInput(state, now, hand, input));
+        EXPECT_TRUE(input.buttons == 0 && input.trigger == 0 && input.grip == 0 &&
+                    input.stick_x == 128 && input.stick_y == 128);
+    };
+    expect_neutral(snap, 1101, 1);
+    expect_neutral(snap, 999, 1);
+    expect_neutral(snap, 1002, 2);
+    PibLiveState legacy = snap;
+    legacy.input_ext_version = 0;
+    expect_neutral(legacy, 1002, 1);
+
+    st.UpdatePhysicalState(false, true);
+    const auto physical = st.SnapshotLiveState(1010);
+    EXPECT_TRUE(physical.input_valid_mask == 1 && physical.phys_connected[1] == 1);
+    expect_neutral(physical, 1010, 1);
+    EXPECT_TRUE(pib::ReadLiveHandInput(physical, 1010, 0, input) && input.buttons == PIB_BTN_AX);
+    st.UpdatePhysicalState(false, false);
+
+    EXPECT_TRUE(!st.ApplyFrame(fp, 1099, 129 * kNsPerMs, false).frame_applied);
+    const auto heartbeat = st.SnapshotLiveState(1101);
+    EXPECT_TRUE(heartbeat.active_mask == 3 && heartbeat.input_valid_mask == 0);
+    EXPECT_TRUE(heartbeat.updated_boottime_ms == 1101 && heartbeat.input_rx_boottime_ms == 1000 &&
+                heartbeat.input_frame_seq == 0x42);
+    expect_neutral(heartbeat, 1101, 1);
+    expect_neutral(st.SnapshotLiveState(3001), 3001, 0);
+
+    ++fp.hdr.seq;
+    fp.flags = 0;
+    EXPECT_TRUE(st.ApplyFrame(fp, 1110, 140 * kNsPerMs, false).frame_applied);
+    const auto off = st.SnapshotLiveState(1110);
+    EXPECT_TRUE(off.active_mask == 0 && off.input_valid_mask == 0 && off.input_frame_seq == 0x43);
+    expect_neutral(off, 1110, 1);
+}
+
+void TestIndexPressureHysteresis() {
+    pib::FollowSlamAligner aligner({});
+    pib::IndexHandInputState left, right;
+    pib::LighthouseControllerSample src{};
+    src.connected = true;
+    src.serial = "first";
+    auto map = [&](pib::IndexHandInputState& state, bool is_right = false) {
+        return pib::MapIndexToPicoHand(src, is_right, aligner, {}, {}, state);
+    };
+
+#ifdef PIB_WITH_LIBLH
+    lh::ControllerInput raw{};
+    raw.trackpadTouch = true;
+    raw.fingerIndex = raw.fingerMiddle = raw.fingerRing = raw.fingerPinky = 1.0;
+    raw.gripClick = raw.trackpadClick = true; // Wand-only fields must not affect Index
+    pib::CopyIndexInput(raw, src);
+    auto curled = map(left);
+    EXPECT_TRUE(curled.grip == 0 && (curled.buttons & PIB_BTN_GRIP) == 0);
+    EXPECT_TRUE(curled.system_button == 0 && curled.touches == PIB_TOUCH_THUMBREST);
+    raw.trackpadForce = 0.25;
+    raw.gripForce = 0.15;
+    pib::CopyIndexInput(raw, src);
+    EXPECT_TRUE(src.trackpad_force == 0.25f && src.grip_force == 0.15f);
+#endif
+    src.trackpad_touch = true;
+    src.trackpad_force = 0.24f;
+    src.grip_force = 0.14f;
+    auto light = map(left);
+    EXPECT_TRUE(light.system_button == 0 && light.touches == PIB_TOUCH_THUMBREST);
+    EXPECT_TRUE((light.buttons & PIB_BTN_GRIP) == 0 && light.grip == pib_encode_unit(0.14f));
+
+    src.trackpad_force = 0.25f;
+    src.grip_force = 0.15f;
+    auto down = map(left);
+    EXPECT_TRUE(down.system_button == 1 && (down.buttons & PIB_BTN_GRIP) != 0);
+    EXPECT_TRUE((down.buttons & (PIB_BTN_APP | PIB_BTN_TOUCHPAD | PIB_BTN_HOME)) == 0);
+    src.trackpad_force = 0.22f;
+    src.grip_force = 0.10f;
+    auto held = map(left);
+    auto other = map(right, true);
+    EXPECT_TRUE(held.system_button == 1 && (held.buttons & PIB_BTN_GRIP) != 0);
+    EXPECT_TRUE(other.system_button == 0 && (other.buttons & PIB_BTN_GRIP) == 0);
+    src.trackpad_force = 0.20f;
+    src.grip_force = 0.05f;
+    auto up = map(left);
+    EXPECT_TRUE(up.system_button == 0 && (up.buttons & PIB_BTN_GRIP) == 0);
+
+    src.trackpad_force = 1.0f;
+    src.grip_force = 2.0f;
+    EXPECT_TRUE(map(left).grip == 255);
+    src.trackpad_force = 0.22f;
+    src.grip_force = 0.10f;
+    src.serial = "replacement";
+    src.system_click = true;
+    auto replaced = map(left);
+    EXPECT_TRUE(replaced.system_button == 0 && (replaced.buttons & PIB_BTN_GRIP) == 0);
+    EXPECT_TRUE(replaced.buttons == PIB_BTN_APP && replaced.app_virtual_key == 0);
+    src.system_click = false;
+    src.trackpad_force = src.grip_force = 1.0f;
+    EXPECT_TRUE(map(left).system_button == 1);
+    src.connected = false;
+    EXPECT_TRUE(map(left).buttons == 0 && !left.home_down && !left.grip_down);
+    src.connected = true;
+    src.trackpad_force = 0.22f;
+    src.grip_force = -1.0f;
+    auto reconnected = map(left);
+    EXPECT_TRUE(reconnected.system_button == 0 && reconnected.buttons == 0 && reconnected.grip == 0);
+}
+
+void TestControllerShmEncoderAndRingBuffer() {
+    // Exact forward simulation of libpico_controller_tracking.client.so::alg_get_controller_data_new
+    // + predict_motion_new + getResetControllerPose (verified from PICO OS 5.13.7 disassembly).
+    auto simulate_pico_forward = [](int hand,
+                                    const PibAlgoResult& in,
+                                    int64_t target_qtimer_ns,
+                                    const pib::Pose3& pose_offset_m,
+                                    PibAlgoResult& out_global,
+                                    PibAlgoResult& out_local) {
+        out_global = in;
+        // 1. +90 deg Z-axis swap: out_x = -in_y, out_y = +in_x, out_z = +in_z
+        out_global.x  = -in.y;
+        out_global.y  =  in.x;
+        out_global.z  =  in.z;
+        out_global.rw =  in.rw;
+        out_global.rx = -in.ry;
+        out_global.ry =  in.rx;
+        out_global.rz =  in.rz;
+        out_global.lin_vel[0] = -in.lin_vel[1];
+        out_global.lin_vel[1] =  in.lin_vel[0];
+        out_global.lin_vel[2] =  in.lin_vel[2];
+        double w_body[3] = {-in.ang_vel[1], in.ang_vel[0], in.ang_vel[2]};
+
+        pib::Quat q_init{out_global.rw, out_global.rx, out_global.ry, out_global.rz};
+        pib::Vec3 w_world = q_init.rotate({w_body[0], w_body[1], w_body[2]});
+
+        // 2. predict_motion_new
+        double dt = static_cast<double>(target_qtimer_ns - in.timestamp_ns) * 1e-9;
+        pib::Quat q_pred = q_init;
+        pib::Vec3 p_pred{out_global.x, out_global.y, out_global.z};
+        if (dt <= 1.0) {
+            p_pred.x += out_global.lin_vel[0] * dt;
+            p_pred.y += out_global.lin_vel[1] * dt;
+            p_pred.z += out_global.lin_vel[2] * dt;
+            double wnorm = std::sqrt(w_body[0] * w_body[0] + w_body[1] * w_body[1] + w_body[2] * w_body[2]);
+            if (wnorm > 0.001) {
+                pib::Quat dq = pib::Quat::FromAxisAngle({w_body[0] / wnorm, w_body[1] / wnorm, w_body[2] / wnorm},
+                                                        wnorm * dt);
+                q_pred = (q_init * dq).normalized();
+            }
+        }
+        out_global.timestamp_ns = target_qtimer_ns;
+        out_global.ang_vel[0] = w_world.x;
+        out_global.ang_vel[1] = w_world.y;
+        out_global.ang_vel[2] = w_world.z;
+
+        // 3. model=1.0 lever arm addition
+        pib::Vec3 lever = (hand == 0) ? pib::Vec3{-7.2606, -16.4648, 6.4187}
+                                      : pib::Vec3{ 7.2606, -16.4648, 6.4187};
+        pib::Vec3 p_lever = p_pred + q_pred.rotate(lever);
+        out_global.x = p_lever.x;
+        out_global.y = p_lever.y;
+        out_global.z = p_lever.z;
+        out_global.rw = q_pred.w;
+        out_global.rx = q_pred.x;
+        out_global.ry = q_pred.y;
+        out_global.rz = q_pred.z;
+
+        // 4. getResetControllerPose(pose_offset)
+        out_local = out_global;
+        pib::Quat q_loc = (pose_offset_m.q * q_pred).normalized();
+        pib::Vec3 p_loc = pose_offset_m.p * 1000.0 + pose_offset_m.q.rotate(p_lever);
+        out_local.x = p_loc.x;
+        out_local.y = p_loc.y;
+        out_local.z = p_loc.z;
+        out_local.rw = q_loc.w;
+        out_local.rx = q_loc.x;
+        out_local.ry = q_loc.y;
+        out_local.rz = q_loc.z;
+    };
+
+    // Allocate a mock type=3 ring buffer matching PICO 5.13.7 layout (0x28 + 50 * 0x2e0 = 36840 bytes)
+    constexpr size_t kCap = 50;
+    constexpr size_t kRingSize = sizeof(PibControllerRingHeader) + kCap * 2 * sizeof(PibAlgoResult);
+    std::vector<uint8_t> ring(kRingSize, 0);
+    auto* hdr = reinterpret_cast<PibControllerRingHeader*>(ring.data());
+    hdr->version = 1;
+    hdr->elem_size = static_cast<uint32_t>(2 * sizeof(PibAlgoResult));
+    hdr->capacity = static_cast<uint32_t>(kCap);
+    hdr->write_index = 40;
+    hdr->data_offset = static_cast<uint32_t>(sizeof(PibControllerRingHeader));
+    hdr->count = static_cast<uint32_t>(kCap);
+    EXPECT_TRUE(pib::ValidateControllerRingHeader(ring.data(), ring.size()));
+
+    // Pre-seed slot #40 RIGHT hand with sentinel bytes to verify physical hand preservation
+    PibAlgoResult* slot40 = reinterpret_cast<PibAlgoResult*>(ring.data() + hdr->data_offset + 40 * hdr->elem_size);
+    slot40[1].timestamp_ns = 999888777ll;
+    slot40[1].x = 123.456;
+    slot40[1].lin_vel[0] = 50.0;
+    slot40[1].ang_vel[2] = 2.0;
+    slot40[1].model_type = 1.0;
+    slot40[1].is_6dof_hw = 1;
+    slot40[1].confidence = 1;
+
+    // 1. Exact round-trip at dt=0 for both LEFT and RIGHT with arbitrary non-trivial poses & velocities
+    const pib::Pose3 want_l{pib::Quat::FromEulerDegYXZ(37.5, -24.0, 18.25), {-0.312, 1.145, -0.528}};
+    const pib::Pose3 want_r{pib::Quat::FromEulerDegYXZ(-142.0, 31.5, -63.0), {0.289, 0.987, -0.415}};
+    const pib::Vec3 want_lv_l{0.42, -0.18, 0.95};
+    const pib::Vec3 want_av_l{1.2, -0.7, 0.5};
+    const pib::Vec3 want_lv_r{-0.55, 0.33, -0.21};
+    const pib::Vec3 want_av_r{-0.4, 1.8, -0.9};
+
+    PibControllerHand hl{}, hr{};
+    hl.connected = 1; hl.tracking_valid = 1;
+    auto ql = want_l.q.toWireXYZW();
+    std::memcpy(hl.pose_q, ql.data(), sizeof(hl.pose_q));
+    hl.pose_p[0] = (float)want_l.p.x; hl.pose_p[1] = (float)want_l.p.y; hl.pose_p[2] = (float)want_l.p.z;
+    hl.lin_vel[0] = (float)want_lv_l.x; hl.lin_vel[1] = (float)want_lv_l.y; hl.lin_vel[2] = (float)want_lv_l.z;
+    hl.ang_vel[0] = (float)want_av_l.x; hl.ang_vel[1] = (float)want_av_l.y; hl.ang_vel[2] = (float)want_av_l.z;
+
+    hr.connected = 1; hr.tracking_valid = 1;
+    auto qr = want_r.q.toWireXYZW();
+    std::memcpy(hr.pose_q, qr.data(), sizeof(hr.pose_q));
+    hr.pose_p[0] = (float)want_r.p.x; hr.pose_p[1] = (float)want_r.p.y; hr.pose_p[2] = (float)want_r.p.z;
+    hr.lin_vel[0] = (float)want_lv_r.x; hr.lin_vel[1] = (float)want_lv_r.y; hr.lin_vel[2] = (float)want_lv_r.z;
+    hr.ang_vel[0] = (float)want_av_r.x; hr.ang_vel[1] = (float)want_av_r.y; hr.ang_vel[2] = (float)want_av_r.z;
+
+    const int64_t t0 = 500000000000ll;
+    PibAlgoResult enc[2]{};
+    pib::EncodeControllerAlgoResult(0, hl, t0, &enc[0]);
+    pib::EncodeControllerAlgoResult(1, hr, t0, &enc[1]);
+    const double zero_motion[3]{};
+    for (const auto& h : enc) {
+        EXPECT_TRUE(h.timestamp_ns == t0);
+        EXPECT_TRUE(std::memcmp(h.lin_vel, zero_motion, sizeof(zero_motion)) == 0);
+        EXPECT_TRUE(std::memcmp(h.ang_vel, zero_motion, sizeof(zero_motion)) == 0);
+        EXPECT_TRUE(std::memcmp(h.lin_acc, zero_motion, sizeof(zero_motion)) == 0);
+        EXPECT_TRUE(std::memcmp(h.ang_acc, zero_motion, sizeof(zero_motion)) == 0);
+    }
+
+    // First test partial publish (only LEFT) -> must advance write_index to 41 AND preserve RIGHT slot #40!
+    bool only_left[2] = {true, false};
+    EXPECT_TRUE(pib::PublishControllerRingSlot(ring.data(), ring.size(), only_left, enc));
+    EXPECT_TRUE(hdr->write_index == 41);
+    const PibAlgoResult* slot41 = reinterpret_cast<const PibAlgoResult*>(ring.data() + hdr->data_offset + 41 * hdr->elem_size);
+    EXPECT_TRUE(slot41[1].timestamp_ns == 999888777ll);
+    EXPECT_NEAR(slot41[1].x, 123.456, 1e-9);
+    EXPECT_TRUE(slot41[1].lin_vel[0] == 50.0 && slot41[1].ang_vel[2] == 2.0);
+    EXPECT_TRUE(slot41[0].is_6dof_hw == 1 && slot41[1].is_6dof_hw == 1);
+
+    // Now publish BOTH hands -> write_index = 42
+    bool both[2] = {true, true};
+    EXPECT_TRUE(pib::PublishControllerRingSlot(ring.data(), ring.size(), both, enc));
+    EXPECT_TRUE(hdr->write_index == 42);
+    const PibAlgoResult* slot42 = reinterpret_cast<const PibAlgoResult*>(ring.data() + hdr->data_offset + 42 * hdr->elem_size);
+
+    const pib::Pose3 recenter{pib::Quat::FromEulerDegYXZ(55.0, 0.0, 0.0), {0.35, -0.10, 0.42}};
+    PibAlgoResult gl{}, ll{}, gr{}, lr{};
+    simulate_pico_forward(0, slot42[0], t0, recenter, gl, ll);
+    simulate_pico_forward(1, slot42[1], t0, recenter, gr, lr);
+
+    // Check dt=0 exact global pose, orientation, zero motion and flags.
+    EXPECT_TRUE(gl.type == 1 && gl.confidence == 1 && gl.error == 0);
+    EXPECT_TRUE(gr.type == 1 && gr.confidence == 1 && gr.error == 0);
+    EXPECT_NEAR(gl.x / 1000.0, want_l.p.x, 1e-5);
+    EXPECT_NEAR(gl.y / 1000.0, want_l.p.y, 1e-5);
+    EXPECT_NEAR(gl.z / 1000.0, want_l.p.z, 1e-5);
+    EXPECT_NEAR(pib::Quat::AngleRad({gl.rw, gl.rx, gl.ry, gl.rz}, want_l.q), 0.0, 1e-5);
+    EXPECT_TRUE(gl.lin_vel[0] == 0 && gl.lin_vel[1] == 0 && gl.lin_vel[2] == 0);
+    EXPECT_TRUE(gl.ang_vel[0] == 0 && gl.ang_vel[1] == 0 && gl.ang_vel[2] == 0);
+
+    EXPECT_NEAR(gr.x / 1000.0, want_r.p.x, 1e-5);
+    EXPECT_NEAR(gr.y / 1000.0, want_r.p.y, 1e-5);
+    EXPECT_NEAR(gr.z / 1000.0, want_r.p.z, 1e-5);
+    EXPECT_NEAR(pib::Quat::AngleRad({gr.rw, gr.rx, gr.ry, gr.rz}, want_r.q), 0.0, 1e-5);
+    EXPECT_TRUE(gr.lin_vel[0] == 0 && gr.lin_vel[1] == 0 && gr.lin_vel[2] == 0);
+    EXPECT_TRUE(gr.ang_vel[0] == 0 && gr.ang_vel[1] == 0 && gr.ang_vel[2] == 0);
+
+    // Check recentered local pose matches recenter * global!
+    pib::Pose3 exp_ll = recenter * want_l;
+    EXPECT_NEAR(ll.x / 1000.0, exp_ll.p.x, 1e-5);
+    EXPECT_NEAR(ll.y / 1000.0, exp_ll.p.y, 1e-5);
+    EXPECT_NEAR(ll.z / 1000.0, exp_ll.p.z, 1e-5);
+    EXPECT_NEAR(pib::Quat::AngleRad({ll.rw, ll.rx, ll.ry, ll.rz}, exp_ll.q), 0.0, 1e-5);
+
+    // PICO can request +40 ms, but the zero motion fields keep the pose unchanged.
+    const int64_t t40 = t0 + 40000000ll;
+    PibAlgoResult gl40{}, ll40{};
+    simulate_pico_forward(0, slot42[0], t40, recenter, gl40, ll40);
+    EXPECT_TRUE(gl40.timestamp_ns == t40 && ll40.timestamp_ns == t40);
+    EXPECT_TRUE(gl40.x == gl.x && gl40.y == gl.y && gl40.z == gl.z);
+    EXPECT_TRUE(gl40.rw == gl.rw && gl40.rx == gl.rx && gl40.ry == gl.ry && gl40.rz == gl.rz);
+    EXPECT_TRUE(ll40.x == ll.x && ll40.y == ll.y && ll40.z == ll.z);
+
+    // Check offline encoding keeps is_6dof_hw=1 and sets type=0, confidence=0
+    PibControllerHand off_h{};
+    PibAlgoResult off_r{};
+    pib::EncodeControllerAlgoResult(0, off_h, t40, &off_r);
+    EXPECT_TRUE(off_r.type == 0 && off_r.confidence == 0 && off_r.is_6dof_hw == 1 && off_r.model_type == 1.0);
+}
+
+void TestBatteryPackingAimOffsetsAndHandoffHardening() {
+    // 1. Exact battery % + charging bitfield packing (zero wire-size break!)
+    EXPECT_TRUE(sizeof(PibLiveState) == 64);
+    EXPECT_TRUE(pib_unpack_battery_pct(pib_pack_battery(87, 0), 4) == 87);
+    EXPECT_TRUE(pib_unpack_battery_charging(pib_pack_battery(87, 0)) == 0);
+    EXPECT_TRUE(pib_unpack_battery_pct(pib_pack_battery(42, 1), 2) == 42);
+    EXPECT_TRUE(pib_unpack_battery_charging(pib_pack_battery(42, 1)) == 1);
+    EXPECT_TRUE(pib_unpack_battery_pct(pib_pack_battery(100, 1), 5) == 100);
+    EXPECT_TRUE(pib_unpack_battery_pct(0, 3) == 60); // legacy zero byte -> fallback level * 20
+
+    // Verify MapIndexToPicoHand populates battery_pct_flags
+    pib::MountCalibration cal{};
+    cal.valid = true;
+    cal.hmd_scale = 1.0;
+    pib::FollowSlamAligner aligner(cal);
+    aligner.Update({}, true, 0.0, {}, true, 0.011);
+    pib::LighthouseControllerSample src{};
+    src.connected = true;
+    src.tracking_valid = true;
+    src.battery_percent = 63;
+    src.charging = true;
+    pib::BridgeConfig def_cfg{};
+    EXPECT_TRUE(def_cfg.use_explicit_grip == true);
+    pib::IndexHandInputState input_state;
+    PibControllerHand lh = pib::MapIndexToPicoHand(src, false, aligner,
+                                                    def_cfg.left_aim_offset, def_cfg.left_grip_offset, input_state);
+    EXPECT_TRUE(pib_unpack_battery_pct(lh.battery_pct_flags, lh.battery_level) == 63);
+    EXPECT_TRUE(pib_unpack_battery_charging(lh.battery_pct_flags) == 1);
+
+    // 2. Verify default left/right aim_offset composes with XRShell case 6 to match Valve Knuckles tip (<0.05mm, <0.05deg)
+    auto verify_tip = [](const pib::HandOffsetConfig& aim_cfg, double side, const pib::Vec3& tip_p, double tip_yaw_deg) {
+        pib::Pose3 t_aim = aim_cfg.toPose();
+        pib::Pose3 t_case6{
+            (pib::Quat::FromAxisAngle({0, 1, 0}, side * 8.0 * 3.14159265358979323846 / 180.0) *
+             pib::Quat::FromAxisAngle({1, 0, 0}, -10.0 * 3.14159265358979323846 / 180.0)).normalized(),
+            {side * 0.006, 0.0, -0.050}
+        };
+        pib::Pose3 t_ray = t_aim * t_case6;
+        pib::Quat q_tip = (pib::Quat::FromAxisAngle({0, 1, 0}, tip_yaw_deg * 3.14159265358979323846 / 180.0) *
+                           pib::Quat::FromAxisAngle({1, 0, 0}, -40.0 * 3.14159265358979323846 / 180.0)).normalized();
+        EXPECT_NEAR((t_ray.p - tip_p).norm(), 0.0, 0.00005);
+        EXPECT_NEAR(pib::Quat::AngleRad(t_ray.q, q_tip), 0.0, 0.0005);
+    };
+    verify_tip(def_cfg.left_aim_offset,  -1.0, {+0.006, -0.015, +0.020}, -5.0);
+    verify_tip(def_cfg.right_aim_offset, +1.0, {-0.006, -0.015, +0.020}, +5.0);
+
+    // 3. Hardened SteamVR handoff: transient launcher (vrstartup.exe) pauses bridge WITHOUT powering off body trackers;
+    //    real vrserver.exe session exit DOES power off ONLY body trackers while keeping head tracker + Knuckles on.
+    pib::BridgeConfig pcfg{};
+    pcfg.head_tracker_serial = "LHR-00000001";
+    pcfg.keep_on_serials = {"LHR-00000001", "LHR-00000002", "LHR-00000003"};
+    pcfg.body_tracker_serials = {"LHR-00000004", "LHR-00000005", "LHR-00000006"};
+    pcfg.power_off_body_trackers_on_steamvr_exit = true;
+    pib::PowerManager pm(pcfg);
+
+    std::vector<pib::PowerDeviceSnapshot> devs = {
+        {"LHR-00000002", true,  false, true, false, true, true},
+        {"LHR-00000001", false, true,  true, false, true, false},
+        {"LHR-00000004", false, true,  true, false, true, false},
+    };
+    // Launcher appears -> bridge paused immediately
+    auto a1 = pm.Evaluate({10.0, false, true, true, true, false, devs});
+    EXPECT_TRUE(!a1.want_pico_bridge_active);
+    EXPECT_TRUE(a1.power_off_devices.empty());
+    // Launcher exits without vrserver ever starting -> NO body tracker power-off!
+    auto a2 = pm.Evaluate({11.0, false, false, true, true, false, devs});
+    EXPECT_TRUE(a2.want_pico_bridge_active);
+    EXPECT_TRUE(a2.power_off_devices.empty());
+    // Now real vrserver.exe runs, then exits -> ONLY body tracker powered off!
+    auto a3 = pm.Evaluate({12.0, true, true, true, true, false, devs});
+    EXPECT_TRUE(!a3.want_pico_bridge_active);
+    auto a4 = pm.Evaluate({15.0, false, false, true, true, false, devs});
+    EXPECT_TRUE(a4.power_off_devices.size() == 1 && a4.power_off_devices[0].serial == "LHR-00000004");
+}
+
+void TestSteamVrProcessViews() {
+    auto check = [](std::initializer_list<const wchar_t*> snapshot,
+                    std::initializer_list<const wchar_t*> openable,
+                    bool server, bool launcher, bool use_openable) {
+        auto enumerate = [](const auto& names, const auto& visit) {
+            for (const auto* name : names) {
+                if (visit(name)) break;
+            }
+        };
+        bool used_openable = false;
+        const auto st = pib::detail::QuerySteamVrProcessViews(
+            [&](const auto& visit) { enumerate(snapshot, visit); },
+            [&](const auto& visit) {
+                used_openable = true;
+                enumerate(openable, visit);
+            });
+        EXPECT_TRUE(st.vrserver == server && st.launcher == launcher);
+        EXPECT_TRUE(used_openable == use_openable);
+    };
+    // A successful snapshot listing unrelated processes must not mean SteamVR is stopped.
+    check({L"pib_daemon.exe"}, {L"VRSERVER.EXE", L"vrmonitor.exe"}, true, true, true);
+    check({L"vrmonitor.exe"}, {L"vrserver.exe"}, true, true, true);
+    check({L"vrserver.exe"}, {L"VrStartUp.exe"}, true, true, true);
+    check({L"vrserver.exe", L"vrmonitor.exe"}, {}, true, true, false);
+    check({}, {L"vrstartup.exe", L"vrserver.exe.bak"}, false, true, true);
+    check({}, {L"not-vrserver.exe", L"vrmonitor-helper.exe"}, false, false, true);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    TestCryptoAndProtocol();
+    TestConfigParsersAndLiveDiscovery();
+    TestFollowSlamAligner();
+    TestTrackerHistoryAndTimedAlignment();
+    TestBlePackets();
+    TestBleDiscoveryAfterCacheMiss();
+    TestPowerManagerLifecycle();
+    TestNoPoseSleepAndIndependentControllerIdle();
+    TestHeadsetVirtualStateAndAbi();
+    TestDirectPosePassthrough();
+    TestLiveInputExtension();
+    TestSharedHomeAndMenuRouting();
+    TestControllerShmEncoderAndRingBuffer();
+    TestIndexToPicoMappingAndConfigRoundTrip();
+    TestOpenHousePosePassthrough();
+    TestIndexPressureHysteresis();
+    TestUdpLoopbackEndToEnd();
+    TestBatteryPackingAimOffsetsAndHandoffHardening();
+    TestSteamVrProcessViews();
+    if (argc == 2 && std::strcmp(argv[1], "--expect-steamvr") == 0) {
+        // Run with the real vrserver and vrmonitor already active on the test PC.
+        const auto st = pib::QuerySteamVrProcesses();
+        std::cout << "[INFO] Live SteamVR discovery: " << st.vrserver << "/" << st.launcher << "\n";
+        EXPECT_TRUE(st.vrserver && st.launcher);
+    }
+
+    std::cout << "\n=== PicoIndexBridge PC & Protocol Test Suite ===\n"
+              << "Passed: " << g_pass << ", Failed: " << g_fail << std::endl;
+    return g_fail == 0 ? 0 : 1;
+}

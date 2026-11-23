@@ -1,0 +1,80 @@
+cmake_minimum_required(VERSION 3.22)
+project(PicoIndexBridgePC LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+if(MSVC)
+    # Match openhouse's static MSVC AVX2 triplet (x64-windows-static-avx2)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    add_compile_options(/W3 /utf-8 /bigobj /permissive- /Zc:__cplusplus /EHsc /await)
+    if(VCPKG_TARGET_TRIPLET MATCHES "avx2")
+        add_compile_options(/arch:AVX2)
+    endif()
+    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+endif()
+
+option(PIB_BUILD_WITH_OPENHOUSE "Embed openhouse liblh runtime in pib_daemon" ON)
+set(PIB_OPENHOUSE_DIR "$ENV{USERPROFILE}/Documents/openhouse" CACHE PATH "Path to YusufOzmen01/openhouse checkout")
+
+find_package(nlohmann_json REQUIRED)
+
+if(PIB_BUILD_WITH_OPENHOUSE AND EXISTS "${PIB_OPENHOUSE_DIR}/CMakeLists.txt")
+    # Build ONLY liblh + its tracking/usb libraries (skip tests/viewer/tools/driver)
+    set(LH_BUILD_USB ON CACHE BOOL "" FORCE)
+    set(LH_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+    set(LH_BUILD_VIEWER OFF CACHE BOOL "" FORCE)
+    set(LH_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(LH_BUILD_ORACLE_TESTS OFF CACHE BOOL "" FORCE)
+    set(LH_BUILD_OPENVR_DRIVER OFF CACHE BOOL "" FORCE)
+    add_subdirectory("${PIB_OPENHOUSE_DIR}" "${CMAKE_BINARY_DIR}/openhouse")
+    set(PIB_HAS_LIBLH ON)
+else()
+    set(PIB_HAS_LIBLH OFF)
+endif()
+
+add_library(pib_core STATIC
+    src/config.cpp
+    src/aligner.cpp
+    src/ble_basestation.cpp
+    src/power_manager.cpp
+    src/process_monitor.cpp
+    src/udp_bridge.cpp
+    src/lighthouse_host.cpp)
+target_include_directories(pib_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../protocol)
+target_link_libraries(pib_core PUBLIC
+    nlohmann_json::nlohmann_json
+    ws2_32
+    advapi32
+    windowsapp)
+if(PIB_HAS_LIBLH)
+    target_compile_definitions(pib_core PUBLIC PIB_WITH_LIBLH=1)
+    target_link_libraries(pib_core PUBLIC lh::lh)
+endif()
+
+add_executable(pib_daemon src/main.cpp)
+target_link_libraries(pib_daemon PRIVATE pib_core winmm)
+if(PIB_HAS_LIBLH AND WIN32)
+    # Copy lh.dll alongside pib_daemon.exe so it launches cleanly out-of-the-box
+    add_custom_command(TARGET pib_daemon POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_FILE:lh>
+            $<TARGET_FILE_DIR:pib_daemon>)
+endif()
+
+# Host unit + loopback integration test (also compiles headset/hook/src/virtual_state.cpp!)
+add_executable(pib_tests
+    tests/test_pib_pc.cpp
+    ../headset/hook/src/virtual_state.cpp
+    ../headset/hook/src/controller_shm.cpp)
+target_include_directories(pib_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../headset/hook/src)
+target_link_libraries(pib_tests PRIVATE pib_core)
+if(PIB_HAS_LIBLH AND WIN32)
+    add_custom_command(TARGET pib_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_FILE:lh>
+            $<TARGET_FILE_DIR:pib_tests>)
+endif()

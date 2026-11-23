@@ -1,0 +1,306 @@
+#include "pib/lighthouse_host.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+#ifdef PIB_WITH_LIBLH
+#include "lh/session.hpp"
+#endif
+
+namespace pib {
+
+namespace {
+
+uint8_t MapBatteryPercentToPicoLevel(int pct) {
+    if (pct <= 10) return 1;
+    if (pct <= 30) return 2;
+    if (pct <= 55) return 3;
+    if (pct <= 80) return 4;
+    return 5;
+}
+
+constexpr float kPadPress = 0.25f;
+constexpr float kPadRelease = 0.20f;
+constexpr float kGripPress = 0.15f;
+constexpr float kGripRelease = 0.05f;
+
+bool PressureDown(bool was_down, float force, float press, float release) {
+    return was_down ? force > release : force >= press;
+}
+
+} // namespace
+
+PibControllerHand MapIndexToPicoHand(const LighthouseControllerSample& src,
+                                     bool is_right,
+                                     const FollowSlamAligner& aligner,
+                                     const HandOffsetConfig& aim_off,
+                                     const HandOffsetConfig& grip_off,
+                                      IndexHandInputState& input_state) {
+    PibControllerHand out{};
+    if (!src.connected) {
+        input_state = {};
+        out.pose_q[3] = out.grip_q[3] = 1.0f;
+        out.stick_x = out.stick_y = out.pad_x = out.pad_y = 128;
+        return out;
+    }
+    if (input_state.serial != src.serial) {
+        input_state = {src.serial};
+    }
+
+    out.connected = src.connected ? 1 : 0;
+    out.tracking_valid = (src.connected && src.tracking_valid && aligner.IsLocked()) ? 1 : 0;
+    out.battery_level = MapBatteryPercentToPicoLevel(src.battery_percent);
+    out.battery_pct_flags = pib_pack_battery(src.battery_percent, src.charging ? 1 : 0);
+
+    if (out.tracking_valid) {
+        const Pose3 base = aligner.TransformPose(src.world_from_head, {});
+        const Pose3 aim_pose = base * aim_off.toPose();
+        const Pose3 grip_pose = base * grip_off.toPose();
+        const Vec3 head_lv = aligner.TransformLinearVelocity(src.lin_vel + src.ang_vel.cross(src.imu_to_head_world));
+        const Vec3 av = aligner.TransformAngularVelocity(src.ang_vel);
+        const Vec3 aim_lv = head_lv + av.cross(aim_pose.p - base.p);
+
+        auto aq = aim_pose.q.toWireXYZW();
+        std::memcpy(out.pose_q, aq.data(), sizeof(out.pose_q));
+        out.pose_p[0] = static_cast<float>(aim_pose.p.x);
+        out.pose_p[1] = static_cast<float>(aim_pose.p.y);
+        out.pose_p[2] = static_cast<float>(aim_pose.p.z);
+
+        auto gq = grip_pose.q.toWireXYZW();
+        std::memcpy(out.grip_q, gq.data(), sizeof(out.grip_q));
+        out.grip_p[0] = static_cast<float>(grip_pose.p.x);
+        out.grip_p[1] = static_cast<float>(grip_pose.p.y);
+        out.grip_p[2] = static_cast<float>(grip_pose.p.z);
+
+        // Preserve Aim velocity as metadata without extrapolating the pose.
+        out.lin_vel[0] = static_cast<float>(aim_lv.x);
+        out.lin_vel[1] = static_cast<float>(aim_lv.y);
+        out.lin_vel[2] = static_cast<float>(aim_lv.z);
+        out.ang_vel[0] = static_cast<float>(av.x);
+        out.ang_vel[1] = static_cast<float>(av.y);
+        out.ang_vel[2] = static_cast<float>(av.z);
+    } else {
+        out.pose_q[3] = 1.0f;
+        out.grip_q[3] = 1.0f;
+    }
+
+    // Button mapping: Valve Index Knuckles -> PICO 4 Pro
+    uint16_t btns = 0;
+    if (src.a_click) btns |= PIB_BTN_AX;
+    if (src.b_click) btns |= PIB_BTN_BY;
+    // The PICO Menu only exists on the left. Never set the right Capture bit.
+    if (src.system_click) btns |= is_right ? PIB_BTN_LEFT_MENU_REQUEST : PIB_BTN_APP;
+
+    // Home (including long-press recenter) uses the virtual key, not an input bit.
+    input_state.home_down = PressureDown(input_state.home_down, src.trackpad_force, kPadPress, kPadRelease);
+    out.system_button = input_state.home_down;
+    const float grip = std::clamp(src.grip_force, 0.0f, 1.0f);
+    input_state.grip_down = PressureDown(input_state.grip_down, grip, kGripPress, kGripRelease);
+    if (input_state.grip_down) btns |= PIB_BTN_GRIP;
+    if (src.thumbstick_click) btns |= PIB_BTN_THUMBSTICK;
+    if (src.trigger_click || src.trigger >= 0.85f) btns |= PIB_BTN_TRIGGER;
+    out.buttons = btns;
+
+    // Capacitive touch mapping
+    uint16_t touches = 0;
+    if (src.a_touch || src.a_click) touches |= PIB_TOUCH_AX;
+    if (src.b_touch || src.b_click) touches |= PIB_TOUCH_BY;
+    if (src.thumbstick_touch || src.thumbstick_click) touches |= PIB_TOUCH_THUMBSTICK;
+    if (src.trigger_touch || src.trigger > 0.05f) touches |= PIB_TOUCH_TRIGGER;
+    if (src.trackpad_touch) touches |= PIB_TOUCH_THUMBREST;
+    out.touches = touches;
+
+    // Analog channels
+    out.trigger = pib_encode_unit(src.trigger);
+    out.grip = pib_encode_unit(grip);
+    out.stick_x = pib_encode_axis(src.stick_x);
+    out.stick_y = pib_encode_axis(src.stick_y);
+    out.pad_x = pib_encode_axis(src.trackpad_touch ? src.pad_x : 0.0f);
+    out.pad_y = pib_encode_axis(src.trackpad_touch ? src.pad_y : 0.0f);
+    return out;
+}
+
+#ifdef PIB_WITH_LIBLH
+
+void CopyIndexInput(const lh::ControllerInput& in, LighthouseControllerSample& out) {
+    out.system_click = in.systemClick;
+    out.a_click = in.aClick;
+    out.b_click = in.bClick;
+    out.trigger_click = in.triggerClick;
+    out.thumbstick_click = in.thumbstickClick;
+    out.trackpad_touch = in.trackpadTouch;
+    out.a_touch = in.aTouch;
+    out.b_touch = in.bTouch;
+    out.trigger_touch = in.triggerTouch;
+    out.thumbstick_touch = in.thumbstickTouch;
+    out.trigger = static_cast<float>(in.trigger);
+    out.grip_force = static_cast<float>(in.gripForce);
+    out.trackpad_force = static_cast<float>(in.trackpadForce);
+    out.stick_x = static_cast<float>(in.thumbstickX);
+    out.stick_y = static_cast<float>(in.thumbstickY);
+    out.pad_x = static_cast<float>(in.trackpadX);
+    out.pad_y = static_cast<float>(in.trackpadY);
+}
+
+LighthouseHost::LighthouseHost(const BridgeConfig& cfg) : cfg_(cfg) {}
+
+LighthouseHost::~LighthouseHost() {
+    Stop();
+}
+
+bool LighthouseHost::Start(std::string* err) {
+    if (session_ && session_->Running()) return true;
+    lh::SessionOptions opt;
+    opt.roomMapPath = cfg_.room_map_path;
+    opt.steamDatabasePath = cfg_.steam_db_path;
+    opt.steamConfigDir = cfg_.steam_config_dir;
+    // Only write room maps when a dedicated path is configured; never overwrite OpenHouse's shared roommap.json.
+    opt.saveRoomMap = !cfg_.room_map_path.empty();
+    // Disable preinit ghost devices so powered-off Knuckles in %APPDATA%\lh\preinit never look connected or wake base stations.
+    opt.preinitDirectory = "-";
+
+    session_ = lh::Session::Create(opt);
+    if (!session_) {
+        if (err) *err = "lh::Session::Create returned null";
+        return false;
+    }
+    if (!session_->Start(err)) {
+        session_.reset();
+        return false;
+    }
+    return true;
+}
+
+void LighthouseHost::Stop() {
+    if (session_) {
+        session_->Stop();
+        session_.reset();
+    }
+    left_serial_.clear();
+    right_serial_.clear();
+}
+
+bool LighthouseHost::IsRunning() const {
+    return session_ && session_->Running();
+}
+
+LighthouseFrame LighthouseHost::Poll() {
+    LighthouseFrame frame{};
+    if (!session_ || !session_->Running()) return frame;
+
+    auto snap = session_->Snapshot();
+    frame.host_time_sec = snap.hostTime;
+    frame.origin_epoch = snap.originEpoch;
+
+    for (const auto& d : snap.devices) {
+        if (!d.info.enabled) continue;
+
+        const bool live_connected = d.info.connected && (d.pose.state != lh::TrackingState::Disconnected);
+
+        PowerDeviceSnapshot pd{};
+        pd.serial = d.info.serial;
+        pd.connected = live_connected;
+        pd.charging = d.info.charging;
+        pd.tracking_valid = live_connected && d.pose.valid;
+        pd.is_controller = (d.info.role == lh::DeviceRole::Controller);
+        pd.is_tracker = (d.info.role == lh::DeviceRole::Tracker);
+
+        Pose3 head_pose{
+            Quat{d.pose.worldFromHead.orientation[0],
+                 d.pose.worldFromHead.orientation[1],
+                 d.pose.worldFromHead.orientation[2],
+                 d.pose.worldFromHead.orientation[3]}.normalized(),
+            Vec3{d.pose.worldFromHead.position[0],
+                 d.pose.worldFromHead.position[1],
+                 d.pose.worldFromHead.position[2]}
+        };
+        Vec3 lv{d.pose.velocity[0], d.pose.velocity[1], d.pose.velocity[2]};
+        Vec3 av{d.pose.angularVelocity[0], d.pose.angularVelocity[1], d.pose.angularVelocity[2]};
+
+        if (d.info.role == lh::DeviceRole::Controller) {
+            LighthouseControllerSample cs{};
+            cs.serial = d.info.serial;
+            cs.connected = live_connected;
+            cs.charging = d.info.charging;
+            cs.tracking_valid = live_connected && d.pose.valid;
+            cs.battery_percent = d.info.batteryPercent.value_or(100);
+            cs.world_from_head = head_pose;
+            cs.imu_to_head_world = head_pose.p - Vec3{d.pose.worldFromImu.position[0],
+                                                       d.pose.worldFromImu.position[1],
+                                                       d.pose.worldFromImu.position[2]};
+            cs.lin_vel = lv;
+            cs.ang_vel = av;
+
+            if (d.input.has_value()) {
+                const auto& in = *d.input;
+                CopyIndexInput(in, cs);
+
+                bool any_btn = in.systemClick || in.aClick || in.bClick || in.triggerClick ||
+                               in.thumbstickClick || cs.trackpad_force >= kPadPress ||
+                               in.trigger > 0.1 || in.gripForce > 0.1 ||
+                               std::fabs(in.thumbstickX) > 0.15 || std::fabs(in.thumbstickY) > 0.15;
+                pd.any_button_or_motion = any_btn || lv.norm() > 0.05 || av.norm() > 0.15;
+            } else {
+                pd.any_button_or_motion = lv.norm() > 0.05 || av.norm() > 0.15;
+            }
+
+            bool is_right = (d.info.controllerRole == "right_hand");
+            if (is_right) {
+                right_serial_ = d.info.serial;
+                frame.right = cs;
+            } else {
+                left_serial_ = d.info.serial;
+                frame.left = cs;
+            }
+        } else if (d.info.role == lh::DeviceRole::Tracker) {
+            LighthouseTrackerSample ts{};
+            ts.serial = d.info.serial;
+            ts.connected = live_connected;
+            ts.charging = d.info.charging;
+            ts.tracking_valid = live_connected && d.pose.valid;
+            ts.pose_host_sec = d.pose.hostTime;
+            ts.world_from_head = head_pose;
+            ts.ang_vel = av;
+            pd.any_button_or_motion = av.norm() > 0.15;
+            frame.trackers.push_back(ts);
+        }
+
+        frame.power_devices.push_back(pd);
+    }
+
+    return frame;
+}
+
+bool LighthouseHost::SendHaptic(bool is_right, float amplitude, float frequency_hz, uint32_t duration_ms) {
+    if (!session_ || !session_->Running()) return false;
+    const std::string& serial = is_right ? right_serial_ : left_serial_;
+    if (serial.empty()) return false;
+    double dur_sec = std::clamp(static_cast<double>(duration_ms) * 0.001, 0.002, 2.0);
+    double amp = std::clamp(static_cast<double>(amplitude), 0.0, 1.0);
+    double freq = frequency_hz > 0.0f ? static_cast<double>(frequency_hz) : 160.0;
+    return session_->Haptic(serial, freq, amp, dur_sec);
+}
+
+bool LighthouseHost::PowerOff(const std::string& serial) {
+    if (!session_ || !session_->Running() || serial.empty()) return false;
+    return session_->PowerOff(serial);
+}
+
+#else
+
+LighthouseHost::LighthouseHost(const BridgeConfig& cfg) : cfg_(cfg) {}
+LighthouseHost::~LighthouseHost() = default;
+bool LighthouseHost::Start(std::string* err) {
+    if (err) *err = "built without PIB_WITH_LIBLH";
+    return false;
+}
+void LighthouseHost::Stop() {}
+bool LighthouseHost::IsRunning() const { return false; }
+LighthouseFrame LighthouseHost::Poll() { return {}; }
+bool LighthouseHost::SendHaptic(bool, float, float, uint32_t) { return false; }
+bool LighthouseHost::PowerOff(const std::string&) { return false; }
+
+#endif
+
+} // namespace pib
