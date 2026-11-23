@@ -1,0 +1,5 @@
+type pib_pose_file file_type
+allow system_app pib_pose_file dir search
+allow system_app pib_pose_file file { open read write getattr map }
+allow pvrtrackingservice pib_pose_file dir search
+allow pvrtrackingservice pib_pose_file file { open read getattr map }

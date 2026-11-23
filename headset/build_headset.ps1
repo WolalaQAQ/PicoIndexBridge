@@ -16,6 +16,7 @@ $D8 = "$AndroidCache\sdk\build-tools\35.0.0\d8.bat"
 $BuildDir = "$Root\build"
 $DistDir = "$Root\dist"
 $StageDir = "$BuildDir\magisk_stage"
+$TrackingStage = "$BuildDir\magisk_tracking_stage"
 
 if ($Clean -and (Test-Path $BuildDir)) { Remove-Item -Recurse -Force $BuildDir }
 New-Item -ItemType Directory -Force -Path $BuildDir, $DistDir | Out-Null
@@ -40,6 +41,7 @@ Invoke-CmakeAndroid "hook"      "$Root\hook"      @("-DANDROID_STL=c++_static")
 Invoke-CmakeAndroid "xrshell"   "$Root\xrshell"   @("-DANDROID_STL=c++_static")
 Invoke-CmakeAndroid "settings"  "$Root\settings"  @("-DANDROID_STL=c++_static")
 Invoke-CmakeAndroid "vrshell"   "$Root\vrshell"   @("-DANDROID_STL=c++_static")
+Invoke-CmakeAndroid "tracking_proxy" "$Root\tracking_proxy" @("-DANDROID_STL=c++_static", "-DPIB_TRACKING_ISOLATED_TEST=OFF")
 Invoke-CmakeAndroid "companion" "$Root\daemon"    @("-DANDROID_STL=none")
 
 # 1. Build TrackingControl DEX JAR for app_process
@@ -80,12 +82,14 @@ Copy-Item "$Root\module\module.prop" "$StageDir\"
 Copy-Item "$Root\module\customize.sh" "$StageDir\"
 Copy-Item "$Root\module\post-fs-data.sh" "$StageDir\"
 Copy-Item "$Root\module\service.sh" "$StageDir\"
+Copy-Item "$Root\module\sepolicy.rule" "$StageDir\"
 Copy-Item "$Root\module\config\bridge.conf" "$StageDir\config\"
 Copy-Item "$BuildDir\zygisk\arm64-v8a.so" "$StageDir\zygisk\arm64-v8a.so"
 Copy-Item "$BuildDir\hook\libpib_hook.so" "$StageDir\payload\libpib_hook.so"
 Copy-Item "$BuildDir\xrshell\libpib_xrshell.so" "$StageDir\payload\libpib_xrshell.so"
 Copy-Item "$BuildDir\settings\libpib_settings.so" "$StageDir\payload\libpib_settings.so"
 Copy-Item "$BuildDir\vrshell\libpib_vrshell.so" "$StageDir\payload\libpib_vrshell.so"
+Copy-Item "$BuildDir\tracking_proxy\libpib_tracking_proxy.so" "$StageDir\payload\libpib_tracking_proxy.so"
 Copy-Item "$JavaBuild\pib_settings_ui.dex" "$StageDir\payload\pib_settings_ui.dex"
 Copy-Item "$BuildDir\companion\pib_companion" "$StageDir\bin\pib_companion"
 Copy-Item "$JavaBuild\tracking_control.jar" "$StageDir\bin\tracking_control.jar"
@@ -111,7 +115,7 @@ foreach ($name in @("knuckles_unity_l.pibmesh", "knuckles_unity_r.pibmesh", "knu
 }
 
 # Normalize shell scripts to LF line endings (critical for Android /system/bin/sh!)
-foreach ($sh in @("customize.sh", "post-fs-data.sh", "service.sh", "module.prop", "config\bridge.conf")) {
+foreach ($sh in @("customize.sh", "post-fs-data.sh", "service.sh", "sepolicy.rule", "module.prop", "config\bridge.conf")) {
     $p = Join-Path $StageDir $sh
     $txt = [System.IO.File]::ReadAllText($p) -replace "`r`n", "`n"
     [System.IO.File]::WriteAllText($p, $txt, (New-Object System.Text.UTF8Encoding($false)))
@@ -122,6 +126,19 @@ if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [System.IO.Compression.ZipFile]::CreateFromDirectory($StageDir, $ZipPath)
 
+# Magisk ignores Zygisk modules when built-in Zygisk is off, even if ReZygisk
+# runs their scripts. Keep the Magic Mount consumer free of a zygisk directory.
+if (Test-Path $TrackingStage) { Remove-Item -Recurse -Force $TrackingStage }
+New-Item -ItemType Directory -Path $TrackingStage | Out-Null
+foreach ($name in @("module.prop", "customize.sh", "post-fs-data.sh", "service.sh")) {
+    $txt = [System.IO.File]::ReadAllText("$Root\module\tracking\$name") -replace "`r`n", "`n"
+    [System.IO.File]::WriteAllText("$TrackingStage\$name", $txt, (New-Object System.Text.UTF8Encoding($false)))
+}
+$TrackingZip = "$DistDir\PicoIndexBridge-tracking-magisk-v1.0.0.zip"
+if (Test-Path $TrackingZip) { Remove-Item -Force $TrackingZip }
+[System.IO.Compression.ZipFile]::CreateFromDirectory($TrackingStage, $TrackingZip)
+
 Write-Host "SUCCESS: Built Magisk module at $ZipPath"
-Get-Item "$StageDir\zygisk\arm64-v8a.so", "$StageDir\payload\libpib_hook.so", "$StageDir\payload\libpib_xrshell.so", "$StageDir\payload\libpib_settings.so", "$StageDir\payload\libpib_vrshell.so", "$StageDir\payload\pib_settings_ui.dex", "$StageDir\bin\pib_companion", "$StageDir\bin\tracking_control.jar", $ZipPath |
+Write-Host "SUCCESS: Built companion tracking overlay at $TrackingZip"
+Get-Item "$StageDir\zygisk\arm64-v8a.so", "$StageDir\payload\libpib_hook.so", "$StageDir\payload\libpib_xrshell.so", "$StageDir\payload\libpib_settings.so", "$StageDir\payload\libpib_vrshell.so", "$StageDir\payload\libpib_tracking_proxy.so", "$StageDir\payload\pib_settings_ui.dex", "$StageDir\bin\pib_companion", "$StageDir\bin\tracking_control.jar", $ZipPath |
     Select-Object Name, Length | Format-Table -AutoSize

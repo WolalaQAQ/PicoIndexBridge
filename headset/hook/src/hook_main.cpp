@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -211,6 +212,9 @@ void* g_tracking_client = nullptr;
 void*    g_ctrl_shm_base = nullptr;
 size_t   g_ctrl_shm_size = 0;
 uint64_t g_last_shm_attach_try_ms = 0;
+bool g_tracking_service_publishes = false;
+uint64_t g_last_pose_mailbox_try_ms = 0;
+bool g_pose_mailbox_ready = false;
 uint64_t g_last_frame_rx_ms = 0;
 bool     g_shm_hand_published[2] = {false, false};
 pib::LivePoseWriter g_live_pose_writer;
@@ -566,6 +570,7 @@ void init_virtual_input() {
 }
 
 bool try_attach_controller_shm(uint64_t now_ms) {
+    if (g_tracking_service_publishes) return false;
     if (g_ctrl_shm_base) return true;
     if (!g_tracking_client || !g_get_ctrl_buf) return false;
     if (g_last_shm_attach_try_ms != 0 && now_ms - g_last_shm_attach_try_ms < 1000ull) {
@@ -579,6 +584,16 @@ bool try_attach_controller_shm(uint64_t now_ms) {
     if (rc != 0 || fd < 0 || size < (int)sizeof(PibControllerRingHeader)) {
         if (fd >= 0) close(fd);
         LOGW("GetControllerTrackingDataBuffer failed rc=%d fd=%d size=%d", rc, fd, size);
+        return false;
+    }
+
+    char name[256]{};
+    if (ioctl(fd, _IOR(0x77, 2, char[256]), name) == 0 &&
+        std::strncmp(name, pib::kPublicControllerAshmemName, sizeof(name)) == 0) {
+        close(fd);
+        g_tracking_service_publishes = true;
+        g_status_flags.fetch_or(PIB_STATUS_CTRL_SHM_OK);
+        LOGI("tracking service owns type=3; PIB Runtime writer disabled");
         return false;
     }
 
@@ -638,12 +653,22 @@ void publish_controller_poses(uint64_t now_ms) {
         pose.sample_boottime_ms = now_ms;
         pose.pose_qtimer_ns = qtimer_ns;
     }
-    g_live_pose_writer.Publish(pose);
+    if (g_tracking_service_publishes) {
+        if (!g_pose_mailbox_ready && (!g_last_pose_mailbox_try_ms ||
+                now_ms - g_last_pose_mailbox_try_ms >= 1000)) {
+            const bool first = g_last_pose_mailbox_try_ms == 0;
+            g_last_pose_mailbox_try_ms = now_ms;
+            g_pose_mailbox_ready = g_live_pose_writer.Open();
+            if (g_pose_mailbox_ready) LOGI("pose mailbox write map ready: %s", pib::kLivePosePath);
+            else if (first) LOGW("pose mailbox unavailable; leaving type=3 to tracking service");
+        }
+        if (g_pose_mailbox_ready) g_live_pose_writer.Publish(pose);
+    }
     g_last_pose_active_mask = pose.active_mask;
     g_last_pose_phys_mask = physical_mask_locked();
     g_last_pose_publish_ms = now_ms;
 
-    if (pose.phys_mask || left != 0 || right != 0) {
+    if (g_tracking_service_publishes || pose.phys_mask || left != 0 || right != 0) {
         // This is a dual-hand ring. Not even an offline cleanup slot is ours
         // to write when stock is connected or its connection state is unknown.
         g_shm_hand_published[0] = g_shm_hand_published[1] = false;
@@ -863,12 +888,6 @@ void* worker_thread(void*) {
     init_virtual_input();
     init_tracking_client();
     publish_live_state(now_boottime_ms());
-    if (g_live_pose_writer.Open()) {
-        LOGI("shared live_poses mmap ready at %s", pib::kLivePosePath);
-    } else {
-        LOGE("could not open private pose mmap");
-    }
-
     // Open UDP sockets
     g_udp_fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (g_udp_fd < 0) {

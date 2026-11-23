@@ -1,5 +1,22 @@
 # Changelog / 变更记录
 
+## [Unreleased] - 2026-11-24
+
+### Features
+
+- Publish native PICO and Index controller poses through one application-facing ring in the tracking service.
+- 原装 PICO 和指虎位姿由追踪服务统一发布到应用侧共享环。
+
+### Design Rationale
+
+- Separate the tracking overlay from the Zygisk module so Magisk can mount it when ReZygisk is in use. Keep head poses and physical button reporting on their existing paths.
+- 将追踪 Overlay 与 Zygisk 模块分开，使使用 ReZygisk 时仍可由 Magisk 挂载；保留头显位姿和原装按键的数据路径。
+
+### Notes & Caveats
+
+- Install both matching packages before rebooting. The tracking overlay targets PICO OS 5.13.7 and skips a retry after a failed startup check.
+- 安装同一构建的两份模块包后再重启。追踪 Overlay 针对 PICO OS 5.13.7；启动未通过健康检查时，下次启动跳过 Overlay。
+
 ## [1.0.0] - 2026-11-23
 
 ### Features

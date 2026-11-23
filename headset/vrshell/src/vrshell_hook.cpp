@@ -1,5 +1,4 @@
 #include "live_state_reader.h"
-#include "pib/tracking_client_hook.h"
 #include "../../../protocol/pib_protocol.h"
 #include "shadowhook.h"
 #include "xdl.h"
@@ -1195,7 +1194,6 @@ void* install(void*) {
 extern "C" __attribute__((visibility("default"))) int pib_vrshell_init(const char* assets) {
     if (!assets || !*assets) return EINVAL;
     if (started.exchange(true)) return 0;
-    pib::tracking_client_hook::Start("pib-vrshell");
     asset_dir = assets;
     pthread_t worker;
     const int rc = pthread_create(&worker, nullptr, install, nullptr);

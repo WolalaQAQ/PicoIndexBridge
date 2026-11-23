@@ -30,8 +30,7 @@ target_compile_options(shadowhook_obj PRIVATE -O2 -fPIC -fvisibility=hidden -Wno
 # Order ShadowHook objects before our sources so sh_errno_ctor runs first in .init_array.
 add_library(pib_xrshell SHARED
     $<TARGET_OBJECTS:shadowhook_obj>
-    src/xrshell_hook.cpp
-    ../hook/src/controller_shm.cpp)
+    src/xrshell_hook.cpp)
 
 target_include_directories(pib_xrshell PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../common

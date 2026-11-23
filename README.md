@@ -2,7 +2,7 @@
 
 使用 Valve Index 指虎控制器与 Lighthouse 头戴 Tracker 直接操作 PICO 4 Pro 原生系统（主界面、系统设置、原生应用及 Virtual Desktop 入口），无需启动 SteamVR 或 Virtual Desktop 串流，并支持与 SteamVR、HTC 1.0/Valve 2.0 基站电源和全身追踪器的无缝协同。
 
-已在 PICO 4 Pro（PICO OS 5.13.7、Android 10、Magisk/Zygisk、SELinux Enforcing）与 Windows PC（`YusufOzmen01/openhouse` `liblh`、HTC Base Station 1.0、`OpenVR-SpaceSync` 标定配置）环境下构建与离线测试。
+已在 PICO 4 Pro（PICO OS 5.13.7、Android 10、Magisk + ReZygisk、SELinux Enforcing）与 Windows PC（`YusufOzmen01/openhouse` `liblh`、HTC Base Station 1.0、`OpenVR-SpaceSync` 标定配置）上验证手柄位姿和头显 6DoF。
 
 ## 工作原理
 
@@ -14,11 +14,11 @@
    - 通过 Windows 原生 WinRT BLE 直接控制 HTC Base Station 1.0（服务 `0xCB00` / 特征 `0xCB01`）与 Valve Base Station 2.0（特征 `0x1525`）唤醒和休眠，将基站电源与 SteamVR 生命周期解耦。
    - 监测 `vrserver.exe`（SteamVR）启停：SteamVR 启动时立即释放 USB HID 并暂停头显虚拟手柄，将控制权交给原版 `openhouse` + `SpaceSync`；SteamVR 退出后自动接回控制权，按白名单只关闭腰腿等身体 Tracker，保留头戴 Tracker 与双指虎继续操作 PICO 系统，待使用结束进入宽限倒计时后再关闭头戴 Tracker 并休眠基站。
 
-2. **头显侧（`PicoIndexBridge-magisk-v1.0.0.zip`）**
+2. **头显侧（主模块与追踪 Overlay）**
    - Zygisk 加载器只在 OpenXR Runtime、XRShell、系统设置和 Unity HOME 进程中加载对应模块。OpenXR Runtime 接入连接、按键、追踪数据、Grip 位姿、主射线手和震动接口。
    - 通过 `libtrackingclient.pxr.so` 读取头显 SLAM 位姿回传 PC，通过 `libvirtualinputclient.so`（`pvrVirtualInputSendkey`）触发原生 Home 短按呼出菜单与长按重置视角。
    - 根权限伴随进程 `pib_companion` 仅监听本机回环 `127.0.0.1:29756`，在指虎接管期间通过 `app_process` 临时暂停 `pvrtracking` 手势追踪，并在退出或 2 秒租约到期后自动恢复基线。
-   - 物理 PICO 手柄始终优先于虚拟手柄；连续两次未完成开机将触发 `post-fs-data.sh` 防砖保护并自动禁用模块。
+   - 安装追踪 Overlay 后，由 `pvrtrackingservice` 统一向应用发布原装 PICO 和指虎位姿。OpenXR Runtime 将指虎位姿交给追踪服务，不再写应用侧共享环。主动操作原装 PICO 手柄会释放指虎租约，并切回原装位姿。
    - XRShell 和 Unity HOME 会为接管的手显示 Knuckles。Unity HOME 使用原版 Valve 漫反射和带枢轴的分件网格；左右手分别更新扳机、摇杆、按键、电量条和 LED。输入超过 100 ms 未刷新时，活动部件归位。
 
 ## 目录结构
@@ -36,7 +36,8 @@ pwsh -NoProfile -File .\tools\build_all.ps1
 ```
 
 产物位置：
-- 头显模块：`headset\dist\PicoIndexBridge-magisk-v1.0.0.zip`
+- 头显主模块：`headset\dist\PicoIndexBridge-magisk-v1.0.0.zip`
+- 追踪 Overlay：`headset\dist\PicoIndexBridge-tracking-magisk-v1.0.0.zip`
 - PC 守护程序：`pc\build\pib_daemon.exe`（同目录自动复制 `lh.dll`）
 - PC 测试程序：`pc\build\pib_tests.exe`
 
@@ -56,8 +57,8 @@ pwsh -NoProfile -File .\tools\phase0_preflight.ps1
 
 ### 2. 安装头显 Magisk 模块
 
-1. 将 `headset\dist\PicoIndexBridge-magisk-v1.0.0.zip` 推送到头显并在 Magisk 中刷入，重启头显。
-2. 安装脚本会自动在头显 `/data/adb/pico_index_bridge/token.txt` 生成 64 位随机十六进制共享密钥。用 ADB 读取该密钥与头显局域网 IP：
+1. 确认 USB ADB 可用。在 Magisk 中依次安装同一构建产出的主模块和追踪 Overlay，再重启一次。Overlay 单独安装，以便 Magisk 在使用 ReZygisk 时也能挂载系统追踪库。
+2. 安装脚本会在头显 `/data/adb/pico_index_bridge/token.txt` 生成 32 字节的共享密钥，以 64 个十六进制字符保存。用 ADB 读取该密钥和头显局域网 IP：
 
 ```powershell
 adb shell "su -c 'cat /data/adb/pico_index_bridge/token.txt'"
@@ -115,8 +116,8 @@ adb shell "ip -4 addr show wlan0"
 
 ### 紧急回退
 
-若需立即停用头显侧注入，在头显执行以下命令后重启即可：
+追踪服务未通过启动健康检查时，下次启动会跳过 Overlay，使用原厂追踪库。若要手动恢复原厂追踪库，在 Magisk 禁用 **PicoIndexBridge Tracking Overlay** 后重启。若要同时停用 OpenXR Runtime 和 Shell 注入，则两个模块都禁用：
 
 ```sh
-adb shell "su -c 'touch /data/adb/modules/pico_index_bridge/disable'"
+adb shell "su -c 'touch /data/adb/modules/pico_index_bridge_tracking/disable /data/adb/modules/pico_index_bridge/disable'"
 ```

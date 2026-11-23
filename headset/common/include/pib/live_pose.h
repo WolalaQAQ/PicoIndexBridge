@@ -13,8 +13,7 @@
 
 namespace pib {
 
-inline constexpr char kLivePosePath[] =
-    "/data/user_de/0/com.pico.xr.openxr_runtime/pib/live_poses.bin";
+inline constexpr char kLivePosePath[] = "/data/misc/pib_pose/live_poses.bin";
 inline constexpr uint32_t kLivePoseMagic = 0x4F504250u; // "PBPO", little endian
 inline constexpr uint32_t kLivePoseVersion = 1;
 
@@ -76,14 +75,12 @@ public:
 
     bool Open() {
         if (words_) return true;
-        const int fd = open(kLivePosePath, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        const int fd = open(kLivePosePath, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
         if (fd < 0) return false;
         struct stat st {};
         const bool ready = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
-            st.st_uid == 1000 && st.st_gid == 1000 &&
-            (st.st_size == sizeof(PibLivePoseShm) ||
-             (st.st_size == 0 && ftruncate(fd, sizeof(PibLivePoseShm)) == 0)) &&
-            fchmod(fd, 0600) == 0;
+            st.st_uid == 1000 && st.st_gid == 0 && (st.st_mode & 07777) == 0640 &&
+            st.st_size == sizeof(PibLivePoseShm);
         void* map = ready ? mmap(nullptr, sizeof(PibLivePoseShm), PROT_READ | PROT_WRITE,
                                  MAP_SHARED, fd, 0) : MAP_FAILED;
         close(fd);
@@ -132,9 +129,9 @@ public:
     LivePoseReader& operator=(const LivePoseReader&) = delete;
 
     // Call on setup (or retry from a worker). Read never opens a file.
-    bool Open() {
+    bool Open(const char* path = kLivePosePath) {
         if (words_) return true;
-        const int fd = open(kLivePosePath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
         if (fd < 0) return false;
         struct stat st {};
         const bool ready = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&

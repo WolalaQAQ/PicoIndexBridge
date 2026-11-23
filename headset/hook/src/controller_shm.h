@@ -12,6 +12,7 @@
 namespace pib {
 
 constexpr uint64_t kControllerShmMotionMaxAgeMs = 80;
+inline constexpr char kPublicControllerAshmemName[] = "pib_public_controller";
 
 // Validate a mapped mControllerTrackingDataBuffer header and backing size.
 bool ValidateControllerRingHeader(const void* ring_base, size_t ring_bytes);

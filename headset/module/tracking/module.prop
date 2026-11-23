@@ -1,0 +1,6 @@
+id=pico_index_bridge_tracking
+name=PicoIndexBridge Tracking Overlay
+version=v1.0.0
+versionCode=100
+author=PicoFacialDataExtractor
+description=Magisk mounts for the PicoIndexBridge tracking proxy. Requires the matching PicoIndexBridge module; contains no Zygisk payload.
