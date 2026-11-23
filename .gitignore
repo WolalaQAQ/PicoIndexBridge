@@ -1,5 +1,7 @@
 pc/build/
 pc/build-*/
+/pc/gui/bin/
+/pc/gui/obj/
 headset/build/
 headset/dist/
 pib_config.json

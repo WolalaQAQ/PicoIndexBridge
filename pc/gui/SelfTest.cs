@@ -1,0 +1,214 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+
+namespace PicoIndexBridgeGui;
+
+internal static class SelfTest
+{
+    private const string Fixture = """
+        {
+          "pid": 4567, "uptime_sec": 8627, "loop_hz": 120, "tx_hz": "120.0",
+          "steamvr_running": false, "vrserver_running": false, "vrmonitor_running": false,
+          "lh_active": 1, "hmd_reachable": true, "hmd_6dof": true, "headset_ip": "192.0.2.25",
+          "virtual_active": true, "active_mask": 3, "phys_pico_mask": 0,
+          "align": {
+            "locked": true, "pos_err_mm": 0.6, "rot_err_deg": 0.17,
+            "hmd_scale": 1.0034, "mount_valid": true, "pair_mode": "interp",
+            "pair_dt_ms": 0.2, "reject_count": 2, "relocal_count": 1
+          },
+          "power": {
+            "bs_state": "grace_countdown", "bs_state_code": 2, "no_pose_sec": 63,
+            "no_pose_grace_sec": 60, "bs_grace_remaining_sec": 177, "bs_sleep_grace_sec": 180, "last_reason": "no-pose"
+          },
+          "base_stations": [
+            {"name":"HTC BS 演示 01","id_hex":"11223344","managed":true,"awake":true,"last_ok":true},
+            {"name":"HTC BS 演示 02","id_hex":"55667788","managed":true,"awake":false,"last_ok":false}
+          ],
+          "devices": [
+            {"role":"head_tracker","serial":"LHR-00000001","connected":true,"tracking":true,"battery_pct":95,"charging":false},
+            {"role":"left_controller","serial":"LHR-00000002","connected":true,"tracking":true,"battery_pct":88,"charging":true},
+            {"role":"right_controller","serial":"LHR-00000003","connected":true,"tracking":true,"battery_pct":72,"charging":false},
+            {"role":"body_tracker","serial":"LHR-00000004","connected":true,"tracking":false,"battery_pct":18,"charging":false}
+          ],
+          "logs": ["22:00:01 [STAT] 跟踪已锁定", "22:00:02 [BLE] 基站 01 已响应"]
+        }
+        """;
+
+    public static int Run(string? report)
+    {
+        var results = new List<string>();
+        try
+        {
+            var full = Parse(Fixture);
+            Require(full.Pid == 4567 && full.Uptime == 8627 && full.LoopHz == 120 && full.TxHz == 120 &&
+                full.SteamVr == false && full.VrServer == false && full.VrMonitor == false && full.Lighthouse == true &&
+                full.HmdReachable == true && full.Hmd6Dof == true && full.HeadsetIp == "192.0.2.25" &&
+                full.VirtualActive == true && full.ActiveMask == 3 && full.PhysicalMask == 0, "status fields");
+            Require(full.Align == new Alignment(true, 0.6, 0.17, 1.0034, true, "interp", 0.2, 2, 1), "alignment fields");
+            Require(full.Power == new PowerState("grace_countdown", 2, 63, 60, 177, 180, "no-pose"), "power fields");
+            Require(full.Stations[0] == new BaseStation("HTC BS 演示 01", "11223344", true, true, true) &&
+                full.Stations[1].LastOk == false, "station fields");
+            Require(full.Devices[1] == new Device("left_controller", "LHR-00000002", true, true, 88, true) &&
+                full.Devices[2].Battery == 72 && full.Logs.Length == 2, "device fields and logs");
+            var partial = Parse("""
+                {"pid":"broken", "loop_hz":"NaN", "align":[], "power":null, "base_stations":[null,{"awake":"false"}],
+                 "devices":[false, {"battery_pct":127,"connected":null}], "logs":[42,"ok",null]}
+                """);
+            Require(partial.Pid is null && partial.LoopHz is null && partial.Align.PairTime is null &&
+                partial.Power.State is null && partial.Stations.Single().Awake == false &&
+                partial.Devices.Single().Battery is null && partial.Logs.Single() == "ok", "partial JSON");
+            Require(Parse("{}").Devices.Length == 0, "empty object");
+            var history = Enumerable.Range(1, 101).Select(n => $"00:00:00 log {n}").ToArray();
+            var limited = Parse(JsonSerializer.Serialize(new { logs = history }));
+            Require(limited.Logs.Length == 80 && limited.Logs[0] == history[21] && limited.Logs[^1] == history[^1], "trailing logs");
+            Require(DaemonApi.ParsePort("""{"status_port":30900}""") == 30900 &&
+                DaemonApi.ParsePort("""{"status_port":"30901"}""") == 30901 &&
+                DaemonApi.ParsePort("""{"status_port":65536}""") == 29756 &&
+                DaemonApi.ParsePort("invalid") == 29756, "port defaults");
+            results.Add("PASS: full/missing/invalid JSON fields, port defaults, 80-log truncation.");
+
+            var health = VisualStatus.From(full, true, false);
+            Require(health.Mode == LinkMode.Active && health.Tooltip(full).Contains("左 88% 右 72%") &&
+                VisualStatus.From(full with { VirtualActive = false, SteamVr = true }, true, false).Mode == LinkMode.Handoff &&
+                VisualStatus.From(full with { VirtualActive = false }, true, false).Mode == LinkMode.Idle &&
+                VisualStatus.From(full with { VirtualActive = false, HmdReachable = false }, true, false).Mode == LinkMode.HeadsetOffline &&
+                VisualStatus.From(null, true, false).Mode == LinkMode.ApiUnavailable &&
+                VisualStatus.From(null, false, false).Mode == LinkMode.Offline, "status modes");
+            using (var icon = TrayIcon.Draw(health.Color))
+                Require(icon.Size.Width >= 16, "tray icon");
+            results.Add("PASS: tray icon, status colors / modes and tooltip.");
+
+            ExerciseHttpAsync().GetAwaiter().GetResult();
+            results.Add("PASS: mocked GET /api/status and all three POST routes; HTTP and JSON failure handling.");
+
+            var window = new MainWindow { AllowClose = true, ShowInTaskbar = false };
+            try
+            {
+                var handle = new WindowInteropHelper(window).EnsureHandle();
+                Require(handle != IntPtr.Zero && !window.IsVisible, "hidden native window");
+                Require(AreDpiAwarenessContextsEqual(GetWindowDpiAwarenessContext(handle), new IntPtr(-4)),
+                    "PerMonitorV2 window DPI context");
+                window.RenderStatus(full, health);
+                window.SetControls(true, false, true, false);
+                Require(Label(window, "HealthText") == "原生接管中" && Label(window, "LoopRate") == "120.0 Hz" &&
+                    Label(window, "PowerPolicy").Contains("60 秒 + 基站休眠宽限 180 秒") &&
+                    Label(window, "BasePower").Contains("177 秒"), "rendered labels");
+                Require(((ItemsControl)window.FindName("Devices")).Items.Count == 4 &&
+                    ((ItemsControl)window.FindName("Stations")).Items.Count == 2, "rendered device lists");
+                var root = (FrameworkElement)window.Content;
+                CheckLayout(root, window, 1000, true);
+                var expander = (Expander)window.FindName("LogPanel");
+                expander.IsExpanded = true;
+                Require(((TextBox)window.FindName("LogText")).Text.Contains("22:00:02") &&
+                    ((Button)window.FindName("CopyButton")).IsEnabled, "expanded logs");
+                expander.IsExpanded = false;
+                CheckLayout(root, window, 520, false);
+                if (report is not null)
+                {
+                    var bitmap = CheckLayout(root, window, 1000, true);
+                    var png = new PngBitmapEncoder();
+                    png.Frames.Add(BitmapFrame.Create(bitmap));
+                    using var target = File.Create(Path.ChangeExtension(report, ".png"));
+                    png.Save(target);
+                }
+                window.RenderStatus(null, VisualStatus.From(null, false, false));
+                window.SetControls(false, true, true, false);
+                Require(Label(window, "HealthText") == "守护进程未运行" &&
+                    ((Button)window.FindName("StartButton")).Visibility == Visibility.Visible, "offline labels");
+            }
+            finally { window.Close(); }
+            results.Add("PASS: hidden PerMonitorV2 WPF HWND creation / close, two/one-column layout, log expander and offline UI.");
+            if (report is not null) File.WriteAllLines(report, results);
+            return 0;
+        }
+        catch (Exception e)
+        {
+            results.Add("FAIL: " + e);
+            if (report is not null) File.WriteAllLines(report, results);
+            return 1;
+        }
+    }
+
+    private static async Task ExerciseHttpAsync()
+    {
+        using var handler = new FakeHandler();
+        using var api = new DaemonApi(30900, handler);
+        Require((await api.GetStatusAsync(default).ConfigureAwait(false))?.Pid == 4567, "GET status");
+        foreach (var action in Enum.GetValues<DaemonCommand>())
+            await api.PostAsync(action, default).ConfigureAwait(false);
+        Require(handler.Routes.SequenceEqual(new[] {
+            "GET http://127.0.0.1:30900/api/status", "POST http://127.0.0.1:30900/api/ble/wake",
+            "POST http://127.0.0.1:30900/api/ble/sleep", "POST http://127.0.0.1:30900/api/shutdown"
+        }), "HTTP method and path");
+        handler.Code = HttpStatusCode.ServiceUnavailable;
+        Require(await api.GetStatusAsync(default).ConfigureAwait(false) is null, "unavailable status");
+        handler.Code = HttpStatusCode.OK;
+        handler.Body = "[]";
+        Require(await api.GetStatusAsync(default).ConfigureAwait(false) is null, "invalid status document");
+        handler.Body = """{"ok":false,"message":"test rejection"}""";
+        try { await api.PostAsync(DaemonCommand.Wake, default).ConfigureAwait(false); }
+        catch (InvalidOperationException e) when (e.Message == "test rejection") { return; }
+        throw new InvalidOperationException("Expected a rejected command");
+    }
+
+    private sealed class FakeHandler : HttpMessageHandler
+    {
+        public List<string> Routes { get; } = [];
+        public HttpStatusCode Code { get; set; } = HttpStatusCode.OK;
+        public string? Body { get; set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Routes.Add($"{request.Method} {request.RequestUri}");
+            return Task.FromResult(new HttpResponseMessage(Code)
+                { Content = new StringContent(Body ?? (request.Method == HttpMethod.Get ? Fixture : """{"ok":true}""")) });
+        }
+    }
+
+    private static RenderTargetBitmap CheckLayout(FrameworkElement root, Window window, int width, bool twoColumns)
+    {
+        const int height = 780;
+        root.Measure(new Size(width, height));
+        root.Arrange(new Rect(0, 0, width, height));
+        root.UpdateLayout();
+        var cards = (Panel)window.FindName("Cards");
+        var second = VisualTreeHelper.GetOffset(cards.Children[1]);
+        Require(twoColumns ? second.X > 0 && second.Y == 0 : second.X == 0 && second.Y > 0,
+            $"responsive layout at {width} DIP ({second})");
+        var bitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+        bitmap.Render(root);
+        return bitmap;
+    }
+
+    private static string Label(Window window, string name) => ((TextBlock)window.FindName(name)).Text;
+
+    private static BridgeStatus Parse(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        return BridgeStatus.Parse(doc.RootElement);
+    }
+
+    private static void Require(bool condition, string label)
+    {
+        if (!condition) throw new InvalidOperationException("Self-test failed: " + label);
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetWindowDpiAwarenessContext(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool AreDpiAwarenessContextsEqual(IntPtr first, IntPtr second);
+}

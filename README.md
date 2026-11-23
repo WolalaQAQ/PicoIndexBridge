@@ -93,6 +93,10 @@ adb shell "ip -4 addr show wlan0"
 
 守护进程的状态接口只监听本机回环地址。默认用 `GET http://127.0.0.1:29756/api/status` 查看状态；`pib_config.json` 中的 `status_port` 可更改端口，设为 `0` 可禁用接口。
 
+### Windows 托盘状态面板
+
+启动 `pc\build\pib_gui.exe` 后，从系统托盘打开面板即可查看头显、指虎、基站和最近的日志。关闭面板只会隐藏窗口，不会停止守护进程。安装与构建方法见[托盘界面说明](pc/gui/README.md)。
+
 ### 键位映射与常用调优
 
 以下映射需要 PC 守护程序和头显模块都更新。
