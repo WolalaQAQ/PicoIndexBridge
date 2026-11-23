@@ -44,6 +44,10 @@ public:
     // Periodic tick (e.g. every 50 ms) to enforce 2 s lease expiry fail-safe.
     StateTransitions Tick(uint64_t now_ms, bool diff_home_key);
 
+    // Cut the local lease on deliberate native input; the worker dispatches the edges.
+    void YieldToPhysical(uint64_t now_ms);
+    uint64_t lease_deadline_ms() const { return lease_deadline_ms_; }
+
     // Query whether virtual controller should override hand (0=left, 1=right) at `now_ms`.
     // In legacy frames a connected physical controller still owns its hand.
     bool IsVirtualHandActive(int hand, uint64_t now_ms) const;

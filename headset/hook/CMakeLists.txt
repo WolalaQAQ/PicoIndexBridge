@@ -37,6 +37,7 @@ set_target_properties(pib_hook PROPERTIES
 target_include_directories(pib_hook PRIVATE
     ${SH_DIR}/include
     ${SH_DIR}/third_party/xdl
+    ${CMAKE_CURRENT_SOURCE_DIR}/../common/include
     ${CMAKE_CURRENT_SOURCE_DIR}/../../protocol
     ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(pib_hook PRIVATE

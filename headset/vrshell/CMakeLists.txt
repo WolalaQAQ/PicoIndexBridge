@@ -22,8 +22,9 @@ target_compile_definitions(shadowhook_obj PRIVATE
     SH_CONFIG_DETECT_HOOK_LOOP=0)
 target_compile_options(shadowhook_obj PRIVATE -O2 -fPIC -Wno-unused-parameter)
 
-add_library(pib_vrshell SHARED $<TARGET_OBJECTS:shadowhook_obj> src/vrshell_hook.cpp)
-target_include_directories(pib_vrshell PRIVATE ../common ${SH_DIR}/include ${SH_DIR}/third_party/xdl)
+add_library(pib_vrshell SHARED $<TARGET_OBJECTS:shadowhook_obj> src/vrshell_hook.cpp
+    ../hook/src/controller_shm.cpp)
+target_include_directories(pib_vrshell PRIVATE ../common ../common/include ${SH_DIR}/include ${SH_DIR}/third_party/xdl)
 target_compile_features(pib_vrshell PRIVATE cxx_std_17)
 target_compile_options(pib_vrshell PRIVATE -O2 -fvisibility=hidden -Wall -Wextra)
 target_link_libraries(pib_vrshell PRIVATE log dl)

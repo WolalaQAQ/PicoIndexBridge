@@ -1,4 +1,5 @@
 #include "live_state_reader.h"
+#include "pib/tracking_client_hook.h"
 #include "../../../protocol/pib_protocol.h"
 #include "shadowhook.h"
 #include "xdl.h"
@@ -753,7 +754,7 @@ void update_model(Object* self) {
     if (side != 0 && side != 1) return;
     Hand& h = hands[side];
     const auto& state = frame.state;
-    const bool want = frame.fresh && (state.active_mask & (1u << side)) && !state.phys_connected[side];
+    const bool want = frame.fresh && (state.active_mask & (1u << side));
     if (h.owner.get() != self) {
         if (!want) {
             if (!h.owner.handle) report_switch(side, want, h, -1);
@@ -1194,6 +1195,7 @@ void* install(void*) {
 extern "C" __attribute__((visibility("default"))) int pib_vrshell_init(const char* assets) {
     if (!assets || !*assets) return EINVAL;
     if (started.exchange(true)) return 0;
+    pib::tracking_client_hook::Start("pib-vrshell");
     asset_dir = assets;
     pthread_t worker;
     const int rc = pthread_create(&worker, nullptr, install, nullptr);

@@ -2,7 +2,7 @@
 //
 // Responsibilities:
 //   1. ShadowHook the 4 JNI entry points in libcontroller_service.so (loaded lazily by settings):
-//        - nativeGetControllerStatus       -> marks virtual Knuckles online when !phys_connected
+//        - nativeGetControllerStatus       -> marks active virtual Knuckles online
 //        - nativeGetControllerKeyData      -> supplies battery_volume (1..5) + charging_flag
 //        - nativeGetControllerBondingState -> marks virtual Knuckles paired (state=1)
 //        - nativeSetConnectionCallback     -> captures callback to push live connect/disconnect
@@ -75,7 +75,7 @@ bool read_live(PibLiveState* out) {
 
 bool is_hand_virtual(const PibLiveState& st, bool fresh, int hand_idx) {
     if (!fresh || hand_idx < 0 || hand_idx > 1) return false;
-    return ((st.active_mask & (1u << hand_idx)) != 0u) && (st.phys_connected[hand_idx] == 0u);
+    return (st.active_mask & (1u << hand_idx)) != 0u;
 }
 
 void clear_exc(JNIEnv* env) {
@@ -461,6 +461,7 @@ void* worker_thread(void*) {
     bool sh_inited = false;
     bool cs_hooked = false;
     bool prev_virt[2] = {false, false};
+    bool prev_phys[2] = {false, false};
 
     for (;;) {
         if (!cs_hooked) {
@@ -475,13 +476,18 @@ void* worker_thread(void*) {
         };
         if (env && cs_hooked) {
             for (int h = 0; h < 2; ++h) {
+                const bool phys = fresh && st.phys_connected[h];
                 if (cur_virt[h] != prev_virt[h]) {
-                    LOGI("virtual Knuckles hand=%d -> %s (bat=%u%% chg=%u)",
-                         h, cur_virt[h] ? "CONNECTED" : "DISCONNECTED",
-                         (unsigned)st.battery_pct[h], (unsigned)st.charging[h]);
-                    push_connection_callback(env, h, cur_virt[h]);
+                    // A switch between two online sources is not a physical
+                    // plug/unplug. The Java helper polls ownership for the icon.
+                    if (!(cur_virt[h] ? prev_phys[h] : phys)) {
+                        push_connection_callback(env, h, cur_virt[h]);
+                    }
+                    LOGI("virtual Knuckles hand=%d active=%d (bat=%u%% chg=%u)",
+                         h, cur_virt[h], (unsigned)st.battery_pct[h], (unsigned)st.charging[h]);
                     prev_virt[h] = cur_virt[h];
                 }
+                prev_phys[h] = phys;
             }
         }
         usleep(cs_hooked ? (250 * 1000) : (100 * 1000));

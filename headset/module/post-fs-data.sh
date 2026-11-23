@@ -34,6 +34,8 @@ if [ -d /data/user_de/0/com.pico.xr.openxr_runtime ]; then
     [ -f "$MODDIR/payload/pib_settings_ui.dex" ] && cp "$MODDIR/payload/pib_settings_ui.dex" "$ASSET_DST/"
     chown -R 1000:1000 /data/user_de/0/com.pico.xr.openxr_runtime/pib
     chmod 700 /data/user_de/0/com.pico.xr.openxr_runtime/pib
+    POSE_FILE=${ASSET_DST%/assets}/live_poses.bin
+    [ -f "$POSE_FILE" ] && [ ! -L "$POSE_FILE" ] && chmod 600 "$POSE_FILE"
     chmod -R u=rwX,go=rX "$ASSET_DST"
     chcon -R u:object_r:system_app_data_file:s0 /data/user_de/0/com.pico.xr.openxr_runtime/pib 2>/dev/null || true
 fi

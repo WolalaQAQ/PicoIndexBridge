@@ -4,7 +4,7 @@
 //   - pib_hook_init() returns immediately and spawns a detached background thread.
 //   - Worker waits for sys.boot_completed=1 AND libpxrinputmanager.so to be mapped.
 //   - Hooks ONLY the exported C ABI of libpxrinputmanager.so via ShadowHook 2.0.1.
-//   - Physical PICO controllers always take priority over virtual controllers.
+//   - Deliberate native input releases the virtual lease.
 //   - Strict 2s lease expiry automatically disconnects virtual controllers if PC stops or Wi-Fi drops.
 //   - Reads live HMD SLAM pose from libtrackingclient.pxr.so and streams to PC over authenticated UDP.
 //   - Dispatches Home virtual keys via libvirtualinputclient.so (pvrVirtualInputSendkey).
@@ -38,6 +38,7 @@
 #include "xdl.h"
 #include "pib_protocol.h"
 #include "pib_live_state.h"
+#include "pib/live_pose.h"
 #include "pico_abi.h"
 #include "controller_shm.h"
 #include "virtual_state.h"
@@ -106,6 +107,12 @@ std::atomic<bool> g_started{false};
 // Virtual state protected by mutex
 std::mutex g_state_mtx;
 pib::VirtualControllerState g_state;
+uint64_t g_phys_user_until_ms = 0; // guarded by g_state_mtx
+constexpr uint64_t kPhysicalActivityHoldMs = 350;
+
+unsigned physical_mask_locked() {
+    return (g_state.phys_left() ? 1u : 0u) | (g_state.phys_right() ? 2u : 0u);
+}
 
 // UDP socket & peer (PC daemon)
 int g_udp_fd = -1;
@@ -205,8 +212,11 @@ void*    g_ctrl_shm_base = nullptr;
 size_t   g_ctrl_shm_size = 0;
 uint64_t g_last_shm_attach_try_ms = 0;
 uint64_t g_last_frame_rx_ms = 0;
-uint64_t g_last_shm_publish_ms = 0;
 bool     g_shm_hand_published[2] = {false, false};
+pib::LivePoseWriter g_live_pose_writer;
+uint32_t g_last_pose_active_mask = 0;
+uint32_t g_last_pose_phys_mask = 0;
+uint64_t g_last_pose_publish_ms = 0;
 
 // ---- Helpers ----
 
@@ -293,17 +303,21 @@ int proxy_GetPhyControllerConnectState(int controller_id) {
         bool pl = (controller_id == 0) ? (phys == 1) : g_state.phys_left();
         bool pr = (controller_id == 1) ? (phys == 1) : g_state.phys_right();
         g_state.UpdatePhysicalState(pl, pr);
-        if (phys == 1) return 1;
         if (g_state.IsVirtualHandActive(controller_id, now)) return 1;
+        if (g_state.PrefersVirtual(now)) return 0;
     }
     return phys;
 }
 
 int proxy_GetPhyControllerInputData(pxrControllerInputData_* out) {
-    int rc = g_orig_GetInputData ? g_orig_GetInputData(out) : 0;
+    int rc = g_orig_GetInputData ? g_orig_GetInputData(out) : -1;
     if (out) {
         uint64_t now = now_boottime_ms();
         std::lock_guard<std::mutex> lk(g_state_mtx);
+        if (rc == 0 && pib::DetectPhysicalUserInput(*out, physical_mask_locked())) {
+            g_phys_user_until_ms = now + kPhysicalActivityHoldMs;
+            g_state.YieldToPhysical(now);
+        }
         g_state.MergeInputData(out, now);
     }
     return rc;
@@ -337,7 +351,7 @@ int proxy_GetPhyControllerMainInputHandle(int* out_hand) {
     if (out_hand) {
         uint64_t now = now_boottime_ms();
         std::lock_guard<std::mutex> lk(g_state_mtx);
-        if (!g_state.phys_left() && !g_state.phys_right()) {
+        if (g_state.PrefersVirtual(now) || physical_mask_locked() == 0) {
             int pref = g_state.PreferredMainHand(now);
             if (pref >= 0) {
                 *out_hand = pref;
@@ -400,18 +414,17 @@ void trampoline_connect_cb(const pxrConnectStatus* status) {
     const int hand = status->controller_id;
     if (hand == 0 || hand == 1) {
         const uint64_t now = now_boottime_ms();
-        bool virt_active = false;
+        bool hide_edge = false;
         {
             std::lock_guard<std::mutex> lk(g_state_mtx);
+            const bool was_virtual = g_state.IsVirtualHandActive(hand, now);
             bool pl = (hand == 0) ? (status->status == 1) : g_state.phys_left();
             bool pr = (hand == 1) ? (status->status == 1) : g_state.phys_right();
             g_state.UpdatePhysicalState(pl, pr);
-            virt_active = g_state.IsVirtualHandActive(hand, now);
+            hide_edge = g_state.PrefersVirtual(now) || g_state.IsVirtualHandActive(hand, now) ||
+                        (was_virtual && status->status == 1);
         }
-        if (status->status == 0 && virt_active) {
-            LOGI("suppressed physical disconnect_cb hand=%d while virtual active", hand);
-            return;
-        }
+        if (hide_edge) return;
     }
     real_cb(status);
 }
@@ -593,29 +606,55 @@ bool try_attach_controller_shm(uint64_t now_ms) {
     return true;
 }
 
-void publish_controller_shm(uint64_t now_ms) {
-    if (!g_ctrl_shm_base && !try_attach_controller_shm(now_ms)) return;
-
+void publish_controller_poses(uint64_t now_ms) {
+    // The getter and connection callback can update the cached mask on different
+    // threads. Require both the fresh vendor query and the cached mask to be empty.
+    const bool ring_ready = g_ctrl_shm_base || try_attach_controller_shm(now_ms);
+    const int left = g_orig_GetConnectState(0);
+    const int right = g_orig_GetConnectState(1);
+    const unsigned queried_phys = (left == 1 ? 1u : 0u) | (right == 1 ? 2u : 0u);
+    std::lock_guard<std::mutex> lk(g_state_mtx);
     PibControllerHand snap[2] {};
     bool virt_active[2] = {false, false};
-    bool phys[2] = {false, false};
-    {
-        std::lock_guard<std::mutex> lk(g_state_mtx);
-        g_state.SnapshotVirtualHands(snap, virt_active, now_ms);
-        phys[0] = g_state.phys_left();
-        phys[1] = g_state.phys_right();
-    }
+    g_state.SnapshotVirtualHands(snap, virt_active, now_ms);
 
     const int64_t qtimer_ns = now_qtimer_ns();
+    pib::PibLivePoseShm pose {};
+    pose.phys_mask = physical_mask_locked() | queried_phys;
+    for (int h = 0; h < 2; ++h) {
+        if (!virt_active[h]) continue;
+        pose.active_mask |= 1u << h;
+        auto& dst = pose.hands[h];
+        const auto& src = snap[h];
+        std::copy_n(src.pose_q, 4, dst.orientation_xyzw);
+        std::copy_n(src.pose_p, 3, dst.position_m);
+        std::copy_n(src.lin_vel, 3, dst.linear_velocity_m_s);
+        std::copy_n(src.ang_vel, 3, dst.angular_velocity_rad_s);
+        dst.tracking_valid = src.tracking_valid;
+    }
+    if (pose.active_mask) {
+        pose.lease_until_boottime_ms = g_state.lease_deadline_ms();
+        pose.frame_rx_boottime_ms = g_last_frame_rx_ms;
+        pose.sample_boottime_ms = now_ms;
+        pose.pose_qtimer_ns = qtimer_ns;
+    }
+    g_live_pose_writer.Publish(pose);
+    g_last_pose_active_mask = pose.active_mask;
+    g_last_pose_phys_mask = physical_mask_locked();
+    g_last_pose_publish_ms = now_ms;
+
+    if (pose.phys_mask || left != 0 || right != 0) {
+        // This is a dual-hand ring. Not even an offline cleanup slot is ours
+        // to write when stock is connected or its connection state is unknown.
+        g_shm_hand_published[0] = g_shm_hand_published[1] = false;
+        return;
+    }
+    if (!ring_ready) return;
+
     const uint64_t frame_age_ms = now_ms - g_last_frame_rx_ms;
     bool write_hand[2] = {false, false};
     PibAlgoResult encoded[2] {};
     for (int h = 0; h < 2; ++h) {
-        if (phys[h]) {
-            // Physical PICO controller owns this hand; never overwrite it.
-            g_shm_hand_published[h] = false;
-            continue;
-        }
         if (virt_active[h]) {
             write_hand[h] = true;
             pib::EncodeControllerAlgoResult(h, snap[h], qtimer_ns, frame_age_ms, &encoded[h]);
@@ -633,7 +672,6 @@ void publish_controller_shm(uint64_t now_ms) {
         for (int h = 0; h < 2; ++h) {
             if (write_hand[h]) g_shm_hand_published[h] = virt_active[h];
         }
-        g_last_shm_publish_ms = now_ms;
     }
 }
 
@@ -737,14 +775,17 @@ void send_hmd_pose_to_pc(const struct sockaddr_in& peer, uint64_t now_ms) {
 
     bool pl = g_orig_GetConnectState ? (g_orig_GetConnectState(0) == 1) : false;
     bool pr = g_orig_GetConnectState ? (g_orig_GetConnectState(1) == 1) : false;
+    pkt.status_flags = g_status_flags.load(std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lk(g_state_mtx);
         g_state.UpdatePhysicalState(pl, pr);
         pkt.phys_left_connected = pl ? 1 : 0;
         pkt.phys_right_connected = pr ? 1 : 0;
         pkt.virtual_active = g_state.IsAnyVirtualActive(now_ms) ? 1 : 0;
+        if ((pl || pr) && now_ms < g_phys_user_until_ms) {
+            pkt.status_flags |= PIB_STATUS_PHYS_USER_ACTIVE;
+        }
     }
-    pkt.status_flags = g_status_flags.load(std::memory_order_relaxed);
     pib_sign_packet(&pkt, sizeof(pkt), g_key);
     (void)sendto(g_udp_fd, &pkt, sizeof(pkt), MSG_DONTWAIT,
                  reinterpret_cast<const struct sockaddr*>(&peer), sizeof(peer));
@@ -822,6 +863,11 @@ void* worker_thread(void*) {
     init_virtual_input();
     init_tracking_client();
     publish_live_state(now_boottime_ms());
+    if (g_live_pose_writer.Open()) {
+        LOGI("shared live_poses mmap ready at %s", pib::kLivePosePath);
+    } else {
+        LOGE("could not open private pose mmap");
+    }
 
     // Open UDP sockets
     g_udp_fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
@@ -910,6 +956,9 @@ void* worker_thread(void*) {
                     {
                         std::lock_guard<std::mutex> lk(g_state_mtx);
                         g_state.UpdatePhysicalState(pl, pr);
+                        if ((pl || pr) && recv_boot_ms < g_phys_user_until_ms) {
+                            frame.flags &= ~PIB_FLAG_ACTIVE;
+                        }
                         tr = g_state.ApplyFrame(frame, recv_boot_ms, recv_mono_ns, diff_home);
                     }
                     dispatch_transitions(tr);
@@ -922,33 +971,31 @@ void* worker_thread(void*) {
         }
 
         now = now_boottime_ms();
-        if (got_ctrl_frame) {
-            publish_controller_shm(now);
-            publish_live_state(now);
-        }
-
         // Enforce 2s lease expiry fail-safe even when no packets arrive
         pib::StateTransitions tick_tr {};
         bool want_suppress = false;
+        unsigned active_mask = 0;
+        unsigned phys_mask = 0;
         {
             std::lock_guard<std::mutex> lk(g_state_mtx);
             tick_tr = g_state.Tick(now, diff_home);
             want_suppress = g_suppress_hand_enabled && g_state.ShouldSuppressHandTracking(now);
+            active_mask = (g_state.IsVirtualHandActive(0, now) ? 1u : 0u) |
+                          (g_state.IsVirtualHandActive(1, now) ? 2u : 0u);
+            phys_mask = physical_mask_locked();
         }
         dispatch_transitions(tick_tr);
 
-        if (tick_tr.connect_changed[0] || tick_tr.connect_changed[1]) {
-            publish_controller_shm(now);
-            publish_live_state(now);
-        } else if (now - g_last_live_publish_ms >= 200ull) {
-            publish_live_state(now);
-        }
-        if (!(tick_tr.connect_changed[0] || tick_tr.connect_changed[1]) &&
-            (g_shm_hand_published[0] || g_shm_hand_published[1]) &&
+        const bool route_changed = active_mask != g_last_pose_active_mask ||
+                                   phys_mask != g_last_pose_phys_mask;
+        const bool refresh_held = active_mask &&
             now - g_last_frame_rx_ms >= pib::kControllerShmMotionMaxAgeMs &&
-            now - g_last_shm_publish_ms >= 20ull) {
-            // Refresh QTimer on the held pose; the encoder clears stale motion.
-            publish_controller_shm(now);
+            now - g_last_pose_publish_ms >= 20ull;
+        if (got_ctrl_frame || route_changed || refresh_held) {
+            publish_controller_poses(now);
+        }
+        if (got_ctrl_frame || route_changed || now - g_last_live_publish_ms >= 200ull) {
+            publish_live_state(now);
         }
 
         // Manage hand-tracking suppression lease with loopback root companion

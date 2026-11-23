@@ -26,6 +26,7 @@
 #include "shadowhook.h"
 #include "xdl.h"
 #include "live_state_reader.h"
+#include "pib/tracking_client_hook.h"
 
 #define TAG "pib-xrshell"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -238,9 +239,7 @@ uint8_t proxy_Phoenix_updateHand(void* self, void* clock, uint32_t input_source_
 
     PibLiveState st {};
     const bool fresh = g_live_reader.Read(pib::LiveStateNowBoottimeMs(), &st);
-    const bool hand_virt = fresh &&
-                           ((st.active_mask & (1u << hand_idx)) != 0u) &&
-                           (st.phys_connected[hand_idx] == 0u);
+    const bool hand_virt = fresh && ((st.active_mask & (1u << hand_idx)) != 0u);
 
     const bool want_hide = (self == g_stock_phoenix) ? hand_virt : !hand_virt;
     if (want_hide) {
@@ -373,6 +372,7 @@ void* worker_thread(void*) {
 extern "C" __attribute__((visibility("default")))
 int pib_xrshell_init(const char* asset_dir) {
     if (g_started.exchange(true)) return 0;
+    pib::tracking_client_hook::Start(TAG);
     const char* src = (asset_dir && asset_dir[0]) ? asset_dir : kDefaultAssetDir;
     snprintf(g_asset_dir, sizeof(g_asset_dir), "%s", src);
     size_t n = strlen(g_asset_dir);

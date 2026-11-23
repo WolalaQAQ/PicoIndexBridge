@@ -1,5 +1,7 @@
 #include "controller_shm.h"
+#include "../../common/include/pib/live_pose.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -155,6 +157,19 @@ void EncodeControllerAlgoResult(int hand,
     out->ang_vel[1] = -body_omega[0];
     out->ang_vel[2] = body_omega[2];
     // Both acceleration arrays stay zero.
+}
+
+void EncodeLivePoseControllerSample(int hand, const PibLivePoseShm& pose, PibAlgoResult* out) {
+    const auto& src = pose.hands[hand];
+    PibControllerHand sample {};
+    sample.connected = 1;
+    sample.tracking_valid = src.tracking_valid != 0;
+    std::copy_n(src.orientation_xyzw, 4, sample.pose_q);
+    std::copy_n(src.position_m, 3, sample.pose_p);
+    std::copy_n(src.linear_velocity_m_s, 3, sample.lin_vel);
+    std::copy_n(src.angular_velocity_rad_s, 3, sample.ang_vel);
+    EncodeControllerAlgoResult(hand, sample, pose.pose_qtimer_ns,
+                              pose.sample_boottime_ms - pose.frame_rx_boottime_ms, out);
 }
 
 bool PublishControllerRingSlot(void* ring_base,

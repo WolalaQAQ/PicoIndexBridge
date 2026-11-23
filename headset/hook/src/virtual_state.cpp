@@ -117,6 +117,12 @@ StateTransitions VirtualControllerState::Tick(uint64_t now_ms, bool diff_home_ke
     return ReconcileEdges(now_ms, diff_home_key);
 }
 
+void VirtualControllerState::YieldToPhysical(uint64_t now_ms) {
+    if (IsLeaseValidLocked(now_ms)) off_order_guard_until_ms_ = now_ms + 100;
+    frame_flags_ = 0;
+    lease_deadline_ms_ = 0;
+}
+
 StateTransitions VirtualControllerState::ReconcileEdges(uint64_t now_ms, bool diff_home_key) {
     StateTransitions tr{};
     bool any_virtual = false;

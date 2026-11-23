@@ -27,7 +27,7 @@ inline bool ReadLiveHandInput(const PibLiveState& snap, uint64_t now_ms, unsigne
         snap.input_ext_version != PIB_LIVE_INPUT_EXT_VERSION) return false;
     const unsigned bit = 1u << hand;
     const uint64_t rx = snap.input_rx_boottime_ms;
-    if (!(snap.input_valid_mask & snap.active_mask & bit) || snap.phys_connected[hand] ||
+    if (!(snap.input_valid_mask & snap.active_mask & bit) ||
         rx == 0 || now_ms < rx || now_ms - rx > PIB_LIVE_INPUT_MAX_AGE_MS) return false;
     out = snap.input[hand];
     return true;

@@ -33,9 +33,12 @@ void EncodeControllerAlgoResult(int hand,
                                 uint64_t frame_age_ms,
                                 PibAlgoResult* out);
 
+struct PibLivePoseShm;
+void EncodeLivePoseControllerSample(int hand, const PibLivePoseShm& pose, PibAlgoResult* out);
+
 // Publish selected hand(s) into the next ring-buffer slot with release ordering.
 // For any hand with `write_hand[h] == false`, preserves the existing bytes from the
-// current slot (e.g., when a physical PICO controller is active on that hand).
+// current slot. The caller must have ownership of the entire ring.
 // Returns false if header validation fails or neither hand is selected.
 bool PublishControllerRingSlot(void* ring_base,
                                size_t ring_bytes,
