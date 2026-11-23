@@ -1,0 +1,10 @@
+pc/build/
+pc/build-*/
+headset/build/
+headset/dist/
+pib_config.json
+*.log
+*.pdb
+*.ilk
+/lessons.md
+__pycache__/
