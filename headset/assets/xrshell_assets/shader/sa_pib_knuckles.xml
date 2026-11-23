@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<fx>
+	<shader>
+		<vertext>../shader/sa_pib_knuckles_vs.glsl</vertext>
+		<fragement>../shader/sa_pib_knuckles_ps.glsl</fragement>
+	</shader>
+
+	<textures>
+		<texture name="baseColorMap" sampler="clampPoint" type="sampler2D" >../texture/PIB_Knuckles.png</texture>
+	</textures>
+
+	<material>
+		<attribute name="fvMatDiffuse" type="color" disp="材质颜色" >[1.0, 1.0, 1.0, 1.0]</attribute>
+		<attribute name="midBoneNumber" type="int" disp="骨骼中间编号" >8</attribute>
+		<attribute name="leftMatrix" type="mat4" disp="左控制器矩阵" >[1.0, 0.0, 0.0, 0.0,    0.0, 1.0, 0.0, 0.0,   0.0, 0.0, 1.0, 0.0,   0.0, 0.0, 0.0, 1.0,]</attribute>
+		<attribute name="rightMatrix" type="mat4" disp="右控制器矩阵" >[1.0, 0.0, 0.0, 0.0,    0.0, 1.0, 0.0, 0.0,   0.0, 0.0, 1.0, 0.0,   0.0, 0.0, 0.0, 1.0,]</attribute>
+		<attribute name="boneHighLightColor" type="color" disp="骨骼高亮颜色" >[0.42745, 1.0, 0.81176, 1.0]</attribute>
+		<attribute name="leftTexcoordUOffset"     type="float">0.0</attribute>
+		<attribute name="rightTexcoordUOffset"     type="float">0.0</attribute>
+	</material>
+</fx>
