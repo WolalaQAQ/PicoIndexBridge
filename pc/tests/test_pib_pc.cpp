@@ -434,10 +434,11 @@ void TestPowerManagerLifecycle() {
     auto a7 = pm.Evaluate(in);
     EXPECT_TRUE(a7.power_off_devices.size() == 1 && a7.power_off_devices[0].serial == "LHR-00000001");
     EXPECT_TRUE(!a7.sleep_base_stations);
+    in.devices[0].connected = false;
 
     in.now_sec = 321.0; // +121s -> base stations sleep!
     auto a8 = pm.Evaluate(in);
-    EXPECT_TRUE(a8.sleep_base_stations);
+    EXPECT_TRUE(a8.sleep_base_stations && a8.power_off_devices.empty());
     EXPECT_TRUE(pm.bs_state() == pib::BaseStationState::UnknownAsleep);
 
     // 7. Long time later (> controller_idle_off_sec), user turns Knuckles back on without immediate motion ->
@@ -450,7 +451,7 @@ void TestPowerManagerLifecycle() {
     EXPECT_TRUE(pm.bs_state() == pib::BaseStationState::Awake);
 }
 
-void TestNoPoseSleepAndIndependentControllerIdle() {
+void TestNoPoseSleepAndSync() {
     pib::BridgeConfig cfg;
     cfg.head_tracker_serial = "head";
     EXPECT_TRUE(cfg.no_pose_grace_sec == 60 && cfg.bs_sleep_grace_sec == 180 &&
@@ -484,6 +485,7 @@ void TestNoPoseSleepAndIndependentControllerIdle() {
     auto head_idle = step(200);
     EXPECT_TRUE(!head_idle.sleep_base_stations && head_idle.power_off_devices.size() == 1 &&
                 head_idle.power_off_devices[0].serial == "head" && head_idle.power_off_devices[0].reason == "head_tracker_idle");
+    in.devices[2].connected = false;
 
     in.devices[1].any_button_or_motion = true;
     auto before_sleep = step(259.99);
@@ -492,21 +494,157 @@ void TestNoPoseSleepAndIndependentControllerIdle() {
     auto sleep = step(260);
     EXPECT_TRUE(sleep.sleep_base_stations && sleep.bs_reason == "sustained_no_pose");
     EXPECT_TRUE(pm.bs_state() == pib::BaseStationState::UnknownAsleep);
-    EXPECT_TRUE(sleep.power_off_devices.empty() && pm.BaseStationGraceRemaining(260) == 0);
-
-    EXPECT_TRUE(step(300.99).power_off_devices.empty());
-    auto left_idle = step(301);
-    EXPECT_TRUE(!left_idle.sleep_base_stations && left_idle.power_off_devices.size() == 1 &&
-                left_idle.power_off_devices[0].serial == "left" && left_idle.power_off_devices[0].reason == "controller_idle");
+    EXPECT_TRUE(sleep.power_off_devices.size() == 2 && pm.BaseStationGraceRemaining(260) == 0);
+    for (const auto& request : sleep.power_off_devices) {
+        EXPECT_TRUE(request.serial != "head" && request.reason == "bs_sleep_sync" && !request.retry);
+    }
     in.devices[0].connected = false;
-    EXPECT_TRUE(step(302).power_off_devices.empty());
-    auto right_idle = step(560);
-    EXPECT_TRUE(right_idle.power_off_devices.size() == 1 && right_idle.power_off_devices[0].serial == "right");
+    EXPECT_TRUE(step(279.99).power_off_devices.empty());
+    const auto retry = step(280);
+    EXPECT_TRUE(!retry.sleep_base_stations && retry.power_off_devices.size() == 1 &&
+                retry.power_off_devices[0].serial == "right" &&
+                retry.power_off_devices[0].reason == "bs_sleep_sync" && retry.power_off_devices[0].retry);
+    EXPECT_TRUE(step(560).power_off_devices.empty()); // no further idle/sync attempts in this sleep cycle
 
+    in.devices[1].connected = false;
     in.devices[0].connected = true;
     in.hmd_pose_valid = true;
     auto resumed = step(561);
     EXPECT_TRUE(resumed.want_pico_bridge_active && resumed.wake_base_stations);
+}
+
+void TestBaseStationSleepSyncTargets() {
+    for (const bool charging : {false, true}) {
+        pib::BridgeConfig cfg;
+        cfg.head_tracker_serial = "head";
+        cfg.head_tracker_idle_off_sec = cfg.bs_sleep_grace_sec;
+        cfg.controller_idle_off_sec = cfg.bs_sleep_grace_sec; // simultaneous idle must not duplicate a request
+        pib::PowerManager pm(cfg);
+        pib::PowerInputs in{};
+        in.headset_reachable = in.hmd_pose_valid = true;
+        in.devices = {
+            {"left", true, false, true, false, true, false},
+            {"right", true, false, true, charging, true, false},
+            {"head", false, true, true, charging, true, false},
+            {"body", false, true, true, false, true, false},
+        };
+        auto step = [&](double time) {
+            in.now_sec = time;
+            return pm.Evaluate(in);
+        };
+        EXPECT_TRUE(step(1).wake_base_stations);
+        in.phys_pico_controllers_active = true;
+        EXPECT_TRUE(!step(1).sleep_base_stations);
+        EXPECT_TRUE(step(180.99).power_off_devices.empty());
+        const auto sleep = step(181);
+        EXPECT_TRUE(sleep.sleep_base_stations && sleep.bs_reason == "physical_pico");
+        EXPECT_TRUE(sleep.power_off_devices.size() == (charging ? 1u : 3u));
+        std::set<std::string> targets;
+        for (const auto& req : sleep.power_off_devices) {
+            EXPECT_TRUE(req.reason == "bs_sleep_sync" && !req.retry);
+            targets.insert(req.serial);
+        }
+        EXPECT_TRUE(targets.contains("left") && !targets.contains("body"));
+        EXPECT_TRUE(targets.contains("right") == !charging && targets.contains("head") == !charging);
+        EXPECT_TRUE(step(200.99).power_off_devices.empty());
+
+        in.steamvr_running = true; // new session wins over the deferred shutdown
+        const auto handoff = step(201);
+        EXPECT_TRUE(handoff.wake_base_stations && handoff.power_off_devices.empty());
+    }
+}
+
+void TestControllerPowerActivityAndIdle() {
+    pib::ControllerPowerActivity activity;
+    pib::LighthouseControllerSample sample{};
+    sample.connected = true;
+    sample.lin_vel = {0.3, 0, 0};
+    sample.ang_vel = {1, 0, 0};
+    EXPECT_TRUE(!activity.Update(sample, 100.0, true)); // invalid tracking, even above both speed thresholds
+    EXPECT_TRUE(!activity.Update(sample, 100.2, true));
+    sample.tracking_valid = true;
+    EXPECT_TRUE(!activity.Update(sample, 101.0, false)); // valid extrapolated/coasting pose is not optical
+    EXPECT_TRUE(!activity.Update(sample, 101.2, false));
+    EXPECT_TRUE(!activity.Update(sample, 102.0, true));
+    EXPECT_TRUE(!activity.Update(sample, 102.0, true)); // same snapshot cannot accumulate time
+    sample.lin_vel = {0.08, 0, 0};
+    sample.ang_vel = {0.25, 0, 0};
+    EXPECT_TRUE(!activity.Update(sample, 102.01, true)); // isolated spike followed by rest
+    EXPECT_TRUE(!activity.Update(sample, 102.3, true)); // exact thresholds do not qualify
+    sample.lin_vel = {0.081, 0, 0};
+    EXPECT_TRUE(!activity.Update(sample, 103.000, true));
+    EXPECT_TRUE(!activity.Update(sample, 103.075, true));
+    EXPECT_TRUE(!activity.Update(sample, 103.149, true));
+    EXPECT_TRUE(activity.Update(sample, 103.151, true));
+    EXPECT_TRUE(!activity.Update(sample, 103.400, true)); // a gap breaks the debounce
+    sample.lin_vel = {};
+    sample.ang_vel = {0.251, 0, 0};
+    EXPECT_TRUE(!activity.Update(sample, 103.450, false)); // optical loss resets qualified motion
+    EXPECT_TRUE(!activity.Update(sample, 103.500, true));
+    EXPECT_TRUE(!activity.Update(sample, 103.575, true));
+    EXPECT_TRUE(activity.Update(sample, 103.651, true));
+
+    sample.tracking_valid = false;
+    sample.trackpad_touch = sample.a_touch = true;
+    sample.trigger = sample.grip_force = 0.15f;
+    sample.trackpad_force = 0.24f;
+    sample.stick_x = -0.20f;
+    EXPECT_TRUE(!activity.Update(sample, 104.0, false)); // touch and subthreshold analog values aren't activity
+    sample.trigger = 0.151f;
+    EXPECT_TRUE(activity.Update(sample, 104.01, false));
+    sample.trigger = 0;
+    sample.grip_force = 0.151f;
+    EXPECT_TRUE(activity.Update(sample, 104.02, false));
+    sample.grip_force = 0;
+    sample.trackpad_force = 0.25f;
+    EXPECT_TRUE(activity.Update(sample, 104.03, false));
+    sample.trackpad_force = 0;
+    sample.stick_x = -0.201f;
+    EXPECT_TRUE(activity.Update(sample, 104.04, false));
+    sample.stick_x = 0;
+    sample.a_click = true;
+    EXPECT_TRUE(activity.Update(sample, 104.05, false)); // a real button counts even without tracking
+    sample.charging = true;
+    EXPECT_TRUE(!activity.Update(sample, 104.06, true));
+
+    pib::BridgeConfig cfg;
+    pib::PowerManager pm(cfg);
+    pib::PowerInputs in{};
+    in.headset_reachable = in.hmd_pose_valid = true;
+    in.devices = {
+        {"idle", true, false, true, false, false, false},
+        {"moving", true, false, true, false, true, false},
+        {"button", true, false, true, false, false, false},
+    };
+    auto step = [&](double time) {
+        in.now_sec = time;
+        return pm.Evaluate(in);
+    };
+    EXPECT_TRUE(step(1).wake_base_stations);
+    pib::ControllerPowerActivity idle, moving, button;
+    sample = {};
+    sample.connected = true;
+    sample.lin_vel = {0.2, 0, 0};
+    in.devices[0].any_button_or_motion = idle.Update(sample, 250.0, false);
+    sample.tracking_valid = true;
+    in.devices[1].any_button_or_motion = moving.Update(sample, 250.0, true);
+    sample.a_click = true;
+    in.devices[2].any_button_or_motion = button.Update(sample, 250.0, false);
+    EXPECT_TRUE(step(250).power_off_devices.empty());
+    in.devices[2].any_button_or_motion = false;
+    sample.a_click = false;
+    in.devices[1].any_button_or_motion = moving.Update(sample, 250.075, true);
+    EXPECT_TRUE(step(250.075).power_off_devices.empty());
+    in.devices[1].any_button_or_motion = moving.Update(sample, 250.151, true);
+    sample.lin_vel = {};
+    EXPECT_TRUE(step(250.151).power_off_devices.empty());
+    in.devices[1].any_button_or_motion = moving.Update(sample, 251.0, true);
+    in.devices[0].any_button_or_motion = idle.Update(sample, 300.999, true);
+    EXPECT_TRUE(step(300.999).power_off_devices.empty());
+    const auto off = step(301);
+    EXPECT_TRUE(off.want_pico_bridge_active && !off.sleep_base_stations && pm.bs_state() == pib::BaseStationState::Awake);
+    EXPECT_TRUE(off.power_off_devices.size() == 1 && off.power_off_devices[0].serial == "idle" &&
+                off.power_off_devices[0].reason == "controller_idle");
 }
 
 void TestPrewearWakeAndSleep() {
@@ -536,6 +674,7 @@ void TestPrewearWakeAndSleep() {
     const auto tracker_idle = step(190);
     EXPECT_TRUE(!tracker_idle.sleep_base_stations && tracker_idle.power_off_devices.size() == 1 &&
                 tracker_idle.power_off_devices[0].serial == "head");
+    in.devices[0].connected = false;
     EXPECT_TRUE(!step(249.99).sleep_base_stations);
     const auto unused_tracker = step(250);
     EXPECT_TRUE(unused_tracker.sleep_base_stations && !unused_tracker.want_pico_bridge_active);
@@ -554,7 +693,10 @@ void TestPrewearWakeAndSleep() {
     in.devices[1].any_button_or_motion = true;
     EXPECT_TRUE(!step(310).wake_base_stations); // bases already on; extend existing window
     EXPECT_TRUE(!step(440).sleep_base_stations && !step(489.99).sleep_base_stations);
-    EXPECT_TRUE(step(490).sleep_base_stations && pm.bs_state() == pib::BaseStationState::UnknownAsleep);
+    const auto prewear_sleep = step(490);
+    EXPECT_TRUE(prewear_sleep.sleep_base_stations && pm.bs_state() == pib::BaseStationState::UnknownAsleep);
+    EXPECT_TRUE(prewear_sleep.power_off_devices.size() == 1 && prewear_sleep.power_off_devices[0].serial == "left" &&
+                prewear_sleep.power_off_devices[0].reason == "bs_sleep_sync");
     EXPECT_TRUE(!step(491).wake_base_stations);
     in.devices[1].any_button_or_motion = false;
     EXPECT_TRUE(!step(492).wake_base_stations);
@@ -1688,7 +1830,9 @@ int main(int argc, char** argv) {
     TestBlePackets();
     TestBleDiscoveryAfterCacheMiss();
     TestPowerManagerLifecycle();
-    TestNoPoseSleepAndIndependentControllerIdle();
+    TestNoPoseSleepAndSync();
+    TestBaseStationSleepSyncTargets();
+    TestControllerPowerActivityAndIdle();
     TestPrewearWakeAndSleep();
     TestHeadsetVirtualStateAndAbi();
     TestDirectPosePassthrough();

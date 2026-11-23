@@ -1,6 +1,7 @@
 #pragma once
 // OpenHouse liblh session wrapper + Valve Index Knuckles -> PICO 4 Pro input mapping.
 
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -63,6 +64,16 @@ struct IndexHandInputState {
     void Reset() { *this = {}; }
 };
 
+// Power activity uses optical pose samples, not the PC's faster polling cadence.
+class ControllerPowerActivity {
+public:
+    bool Update(const LighthouseControllerSample& sample, double pose_sec, bool optical_tracking);
+
+private:
+    std::optional<double> motion_since_sec_;
+    double last_pose_sec_ = 0.0;
+};
+
 #ifdef PIB_WITH_LIBLH
 void CopyIndexInput(const lh::ControllerInput& in, LighthouseControllerSample& out);
 #endif
@@ -114,6 +125,7 @@ private:
     std::unique_ptr<lh::Session> session_;
     std::string left_serial_;
     std::string right_serial_;
+    std::map<std::string, ControllerPowerActivity> controller_power_activity_;
 };
 
 } // namespace pib

@@ -381,7 +381,7 @@ int main(int argc, char** argv) {
     pib::ReceivedHmdState hmd_state{};
     std::optional<uint64_t> tracker_origin_epoch;
     std::vector<pib::ReceivedHapticEvent> haptics;
-    std::map<std::string, uint64_t> last_power_off_ms;
+    std::map<std::string, double> last_power_off_sec;
     pib::IndexHandInputState left_input_state, right_input_state;
 
     bool prev_steamvr = false;
@@ -436,7 +436,7 @@ int main(int argc, char** argv) {
             if (lh_host.IsRunning()) lh_host.Stop();
             aligner.Reset();
             tracker_origin_epoch.reset();
-            last_power_off_ms.clear();
+            last_power_off_sec.clear();
             // Send 2 back-to-back explicit inactive frames immediately so headset drops virtual controllers before VD starts
             if (udp.HasPeer()) {
                 PibControllerFramePacket off_pkt{};
@@ -450,7 +450,7 @@ int main(int argc, char** argv) {
             log("[HANDOFF]", "SteamVR exited -> waiting " + std::to_string(cfg.steamvr_handoff_delay_ms) +
                 " ms before reclaiming USB HID. reason=steamvr_handoff");
             steamvr_exit_ms = now_ms;
-            last_power_off_ms.clear();
+            last_power_off_sec.clear();
         }
         prev_steamvr = steamvr_any;
 
@@ -523,12 +523,12 @@ int main(int argc, char** argv) {
 
         if (pact.wake_base_stations) ble_worker.Enqueue(pib::BaseStationPowerCommand::Wake, pact.bs_reason);
         for (const auto& device : pact.power_off_devices) {
-            auto it = last_power_off_ms.find(device.serial);
-            if ((it == last_power_off_ms.end() || now_ms - it->second >= 20000ull) && lh_host.IsRunning()) {
-                last_power_off_ms[device.serial] = now_ms;
+            auto it = last_power_off_sec.find(device.serial);
+            if ((it == last_power_off_sec.end() || now_sec - it->second >= pib::kPowerOffRetrySec) && lh_host.IsRunning()) {
+                last_power_off_sec[device.serial] = now_sec;
                 const bool queued = lh_host.PowerOff(device.serial);
                 log("[PWR]", "PowerOff " + device.serial + " reason=" + std::string(device.reason) +
-                    " result=" + (queued ? "queued" : "rejected"));
+                    " result=" + (queued ? "queued" : "rejected") + (device.retry ? " retry=1" : ""));
             }
         }
         if (pact.sleep_base_stations) ble_worker.Enqueue(pib::BaseStationPowerCommand::Sleep, pact.bs_reason);

@@ -78,6 +78,30 @@ void UpdateSystemClick(IndexHandInputState& state, bool down, uint64_t now_ms) {
 
 } // namespace
 
+bool ControllerPowerActivity::Update(const LighthouseControllerSample& sample, double pose_sec,
+                                     bool optical_tracking) {
+    if (!sample.connected || sample.charging) {
+        motion_since_sec_.reset();
+        return false;
+    }
+    const bool input = sample.system_click || sample.a_click || sample.b_click || sample.trigger_click ||
+                       sample.thumbstick_click || sample.trigger > 0.15f || sample.grip_force > 0.15f ||
+                       sample.trackpad_force >= kPadPress ||
+                       std::fabs(sample.stick_x) > 0.20f || std::fabs(sample.stick_y) > 0.20f;
+    const bool moving = sample.tracking_valid && optical_tracking &&
+                        (sample.lin_vel.norm() > 0.08 || sample.ang_vel.norm() > 0.25);
+    if (!moving) {
+        motion_since_sec_.reset();
+        return input;
+    }
+    // Don't bridge a pose gap or count repeated reads of one pose as sustained motion.
+    if (!motion_since_sec_ || pose_sec < last_pose_sec_ || pose_sec - last_pose_sec_ > 0.100) {
+        motion_since_sec_ = pose_sec;
+    }
+    last_pose_sec_ = pose_sec;
+    return input || pose_sec - *motion_since_sec_ >= 0.150;
+}
+
 PibControllerHand MapIndexToPicoHand(const LighthouseControllerSample& src,
                                      bool is_right,
                                      const FollowSlamAligner& aligner,
@@ -234,6 +258,7 @@ void LighthouseHost::Stop() {
     }
     left_serial_.clear();
     right_serial_.clear();
+    controller_power_activity_.clear();
 }
 
 bool LighthouseHost::IsRunning() const {
@@ -288,17 +313,12 @@ LighthouseFrame LighthouseHost::Poll() {
             cs.lin_vel = lv;
             cs.ang_vel = av;
 
-            if (d.input.has_value()) {
-                const auto& in = *d.input;
-                CopyIndexInput(in, cs);
-
-                bool any_btn = in.systemClick || in.aClick || in.bClick || in.triggerClick ||
-                               in.thumbstickClick || cs.trackpad_force >= kPadPress ||
-                               in.trigger > 0.1 || in.gripForce > 0.1 ||
-                               std::fabs(in.thumbstickX) > 0.15 || std::fabs(in.thumbstickY) > 0.15;
-                pd.any_button_or_motion = any_btn || lv.norm() > 0.05 || av.norm() > 0.15;
-            } else {
-                pd.any_button_or_motion = lv.norm() > 0.05 || av.norm() > 0.15;
+            if (d.input) CopyIndexInput(*d.input, cs);
+            if (live_connected && !cs.charging) {
+                // OpenHouse can retain a valid pose while coasting after loss of light.
+                const bool optical = d.pose.state == lh::TrackingState::Tracking &&
+                                     snap.hostTime - d.pose.hostTime <= 0.100;
+                pd.any_button_or_motion = controller_power_activity_[cs.serial].Update(cs, d.pose.hostTime, optical);
             }
 
             bool is_right = (d.info.controllerRole == "right_hand");
@@ -325,6 +345,11 @@ LighthouseFrame LighthouseHost::Poll() {
         frame.power_devices.push_back(pd);
     }
 
+    std::erase_if(controller_power_activity_, [&](const auto& entry) {
+        return std::none_of(frame.power_devices.begin(), frame.power_devices.end(), [&](const auto& d) {
+            return d.serial == entry.first && d.is_controller && d.connected && !d.charging;
+        });
+    });
     return frame;
 }
 

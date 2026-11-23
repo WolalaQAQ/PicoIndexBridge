@@ -10,7 +10,8 @@
 //      - Keep head tracker + Knuckles ON so user seamlessly returns to PICO OS control.
 //   4. Grace-period auto-sleep:
 //      - Once PICO native stops needing Lighthouse and SteamVR is not running, start the
-//        head-tracker and base-station timers. Controller idle timers run independently.
+//        head-tracker and base-station timers. Sleep also powers off the remaining
+//        head tracker and controllers; controller idle timers run independently.
 
 #include <cstdint>
 #include <map>
@@ -47,7 +48,10 @@ struct PowerInputs {
 struct PowerOffRequest {
     std::string serial;
     std::string_view reason;
+    bool retry = false;
 };
+
+inline constexpr int kPowerOffRetrySec = 20;
 
 struct PowerActions {
     bool wake_base_stations = false;
@@ -75,6 +79,12 @@ private:
     bool IsKeepOnSerial(const std::string& serial) const;
     bool IsExplicitBodyTracker(const std::string& serial) const;
 
+    struct SleepSync {
+        double started_sec;
+        std::set<std::string> targets;
+        bool retry_sent = false;
+    };
+
     BridgeConfig cfg_;
     std::set<std::string> keep_on_set_;
     std::set<std::string> body_tracker_set_;
@@ -87,6 +97,7 @@ private:
     std::optional<double> no_pose_since_sec_;
     bool hmd_session_has_pose_ = false;
     std::optional<double> grace_start_sec_;
+    std::optional<SleepSync> sleep_sync_;
     std::string_view grace_reason_;
     std::map<std::string, double> controller_activity_sec_;
     std::map<std::string, bool> previous_wake_activity_;

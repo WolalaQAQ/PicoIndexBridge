@@ -70,6 +70,7 @@ PowerActions PowerManager::Evaluate(const PowerInputs& in) {
         pending_post_steamvr_body_off_ = false;
         head_tracker_powered_off_for_sleep_ = false;
         grace_start_sec_.reset();
+        sleep_sync_.reset();
         controller_activity_sec_.clear();
         previous_wake_activity_.clear();
         act.want_pico_bridge_active = false;
@@ -113,6 +114,13 @@ PowerActions PowerManager::Evaluate(const PowerInputs& in) {
         return live_controller(d) || (d.connected && !d.charging && d.is_tracker &&
                                      d.serial == cfg_.head_tracker_serial);
     };
+    if (sleep_sync_) {
+        std::erase_if(sleep_sync_->targets, [&](const auto& serial) {
+            return std::none_of(in.devices.begin(), in.devices.end(), [&](const auto& d) {
+                return d.serial == serial && wake_device(d);
+            });
+        });
+    }
     std::erase_if(controller_activity_sec_, [&](const auto& entry) {
         return std::none_of(in.devices.begin(), in.devices.end(), [&](const auto& d) {
             return live_controller(d) && d.serial == entry.first;
@@ -140,7 +148,10 @@ PowerActions PowerManager::Evaluate(const PowerInputs& in) {
             if (d.any_button_or_motion) activity->second = in.now_sec;
             if (cfg_.controller_idle_off_sec > 0 &&
                 in.now_sec - activity->second >= cfg_.controller_idle_off_sec) {
-                act.power_off_devices.push_back({d.serial, "controller_idle"});
+                // The sleep cycle already owns this device's shutdown and single retry.
+                if (!sleep_sync_ || !sleep_sync_->targets.contains(d.serial)) {
+                    act.power_off_devices.push_back({d.serial, "controller_idle"});
+                }
             } else {
                 any_nonidle_knuckles = true;
             }
@@ -156,6 +167,7 @@ PowerActions PowerManager::Evaluate(const PowerInputs& in) {
     if (pico_needs_lh) {
         act.bs_reason = "pico_active";
         grace_start_sec_.reset();
+        sleep_sync_.reset();
         head_tracker_powered_off_for_sleep_ = false;
         if (bs_state_ == BaseStationState::UnknownAsleep) {
             // Wake base stations immediately on demand!
@@ -186,6 +198,7 @@ PowerActions PowerManager::Evaluate(const PowerInputs& in) {
             last_wake_send_sec_ = in.now_sec;
         }
         bs_state_ = BaseStationState::GraceCountdown;
+        sleep_sync_.reset();
         grace_reason_ = "prewear_input";
         grace_start_sec_ = in.now_sec;
         head_tracker_powered_off_for_sleep_ = false;
@@ -206,6 +219,24 @@ PowerActions PowerManager::Evaluate(const PowerInputs& in) {
     if (grace_start_sec_) {
         act.bs_reason = grace_reason_;
         const double elapsed = in.now_sec - *grace_start_sec_;
+        if (bs_state_ == BaseStationState::GraceCountdown &&
+            elapsed >= static_cast<double>(cfg_.bs_sleep_grace_sec)) {
+            if (cfg_.enable_ble_power) {
+                act.sleep_base_stations = true;
+                sleep_sync_ = SleepSync{in.now_sec, {}};
+                for (const auto& d : in.devices) {
+                    if (!wake_device(d)) continue;
+                    sleep_sync_->targets.insert(d.serial);
+                    const auto pending = std::find_if(act.power_off_devices.begin(), act.power_off_devices.end(),
+                                                      [&](const auto& req) { return req.serial == d.serial; });
+                    if (pending != act.power_off_devices.end()) pending->reason = "bs_sleep_sync";
+                    else act.power_off_devices.push_back({d.serial, "bs_sleep_sync"});
+                }
+                head_tracker_powered_off_for_sleep_ = true;
+            }
+            bs_state_ = BaseStationState::UnknownAsleep;
+        }
+
         if (!head_tracker_powered_off_for_sleep_ &&
             elapsed >= static_cast<double>(cfg_.head_tracker_idle_off_sec)) {
             for (const auto& d : in.devices) {
@@ -215,14 +246,13 @@ PowerActions PowerManager::Evaluate(const PowerInputs& in) {
             }
             head_tracker_powered_off_for_sleep_ = true;
         }
+    }
 
-        if (bs_state_ == BaseStationState::GraceCountdown &&
-            elapsed >= static_cast<double>(cfg_.bs_sleep_grace_sec)) {
-            if (cfg_.enable_ble_power) {
-                act.sleep_base_stations = true;
-            }
-            bs_state_ = BaseStationState::UnknownAsleep;
+    if (sleep_sync_ && !sleep_sync_->retry_sent && in.now_sec - sleep_sync_->started_sec >= kPowerOffRetrySec) {
+        for (const auto& serial : sleep_sync_->targets) {
+            act.power_off_devices.push_back({serial, "bs_sleep_sync", true});
         }
+        sleep_sync_->retry_sent = true;
     }
 
     return act;
