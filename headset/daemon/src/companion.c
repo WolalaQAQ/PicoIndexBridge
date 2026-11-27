@@ -2,13 +2,14 @@
 //
 // Listens strictly on loopback UDP 127.0.0.1:29756 for authenticated commands
 // from libpib_hook.so inside com.pico.xr.openxr_runtime:
-//   - SUPPRESS <token> <lease_ms> : saves pvrtracking baseline and pauses hand tracking
-//   - RESTORE  <token>            : immediately restores hand tracking if baseline was enabled
+//   - SUPPRESS <token> <lease_ms> : samples the live state and pauses running hand tracking
+//   - RESTORE  <token>            : restores only the running session PIB paused
 //   - PING     <token>            : liveness check
 //
 // Fail-safe: if lease expires (default max 3000 ms) or daemon receives SIGTERM/SIGINT,
 // hand tracking is automatically restored to the saved baseline.
 #define _GNU_SOURCE
+#include <android/log.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -20,22 +21,25 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
-#define PIB_STATE_DIR     "/data/adb/pico_index_bridge"
-#define PIB_BASELINE_FILE "/data/adb/pico_index_bridge/hand_baseline.txt"
 #define PIB_TOKEN_FILE    "/data/adb/pico_index_bridge/token.txt"
 #define PIB_DEFAULT_PORT  29756
 #define PIB_MAX_LEASE_MS  3000u
+#define PIB_SETTLE_US     200000u
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "pib-companion", __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, "pib-companion", __VA_ARGS__)
+
+// Firmware 5.13.7: dumpsys reports the service's transition state, not the
+// ConfigManager setting returned by TrackingControl query.
+enum { HAND_UNKNOWN = -1, HAND_STARTING = 0, HAND_STARTED, HAND_STOPPING, HAND_STOPPED };
 
 static volatile sig_atomic_t g_stop = 0;
 static char g_token[96] = {0};
 static char g_jar_path[512] = {0};
-static int g_baseline = -1; // -1=unknown, 0=disabled, 1=enabled
-static bool g_suppressed = false;
+static bool g_stop_submitted = false;
 static uint64_t g_lease_deadline_ms = 0;
 
 static void on_sig(int sig) {
@@ -75,26 +79,15 @@ static bool read_small_file(const char* path, char* out, size_t cap) {
     return true;
 }
 
-static void save_baseline_file(int val) {
-    mkdir(PIB_STATE_DIR, 0700);
-    int fd = open(PIB_BASELINE_FILE, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (fd < 0) return;
-    char buf[8];
-    int n = snprintf(buf, sizeof(buf), "%d\n", val);
-    if (n > 0) (void)write(fd, buf, (size_t)n);
-    fsync(fd);
-    close(fd);
-}
-
-static int run_tracking_control(const char* op, char* out_buf, size_t out_cap) {
-    if (!g_jar_path[0] || access(g_jar_path, R_OK) != 0) return -1;
+static bool helper_line(char* const argv[], const char* jar, const char* prefix, char* out, size_t cap) {
+    out[0] = '\0';
     int pipefd[2];
-    if (pipe2(pipefd, O_CLOEXEC) != 0) return -1;
+    if (pipe2(pipefd, O_CLOEXEC) != 0) return false;
     pid_t pid = fork();
     if (pid < 0) {
         close(pipefd[0]);
         close(pipefd[1]);
-        return -1;
+        return false;
     }
     if (pid == 0) {
         dup2(pipefd[1], STDOUT_FILENO);
@@ -105,73 +98,115 @@ static int run_tracking_control(const char* op, char* out_buf, size_t out_cap) {
             dup2(devnull, STDERR_FILENO);
             close(devnull);
         }
-        setenv("CLASSPATH", g_jar_path, 1);
-        char* argv[] = {"/system/bin/app_process", "/system/bin", "org.pib.TrackingControl", (char*)op, NULL};
+        if (jar) setenv("CLASSPATH", jar, 1);
         execv(argv[0], argv);
         _exit(127);
     }
     close(pipefd[1]);
-    size_t used = 0;
-    if (out_buf && out_cap > 0) {
-        while (used + 1 < out_cap) {
-            ssize_t r = read(pipefd[0], out_buf + used, out_cap - 1 - used);
-            if (r < 0 && errno == EINTR) continue;
-            if (r <= 0) break;
-            used += (size_t)r;
+    FILE* stream = fdopen(pipefd[0], "r");
+    if (stream) {
+        char line[512];
+        const size_t len = strlen(prefix);
+        while (fgets(line, sizeof(line), stream)) {
+            if (strncmp(line, prefix, len) != 0) continue;
+            trim_str(line);
+            if (strlen(line) < cap) memcpy(out, line, strlen(line) + 1);
         }
-        out_buf[used] = '\0';
-        trim_str(out_buf);
-    }
-    close(pipefd[0]);
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+        fclose(stream);
+    } else close(pipefd[0]);
+    int status;
+    pid_t waited;
+    do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
+    return waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0 && out[0];
 }
 
-static void ensure_baseline_known(void) {
-    if (g_baseline >= 0) return;
-    char buf[64] = {0};
-    if (read_small_file(PIB_BASELINE_FILE, buf, sizeof(buf))) {
-        if (buf[0] == '0' || buf[0] == '1') {
-            g_baseline = buf[0] - '0';
-            return;
-        }
-    }
-    if (run_tracking_control("query", buf, sizeof(buf)) == 0) {
-        if (strcmp(buf, "tracking_config=1") == 0) {
-            g_baseline = 1;
-            save_baseline_file(1);
-        } else if (strcmp(buf, "tracking_config=0") == 0) {
-            g_baseline = 0;
-            save_baseline_file(0);
-        }
-    }
+static bool control(const char* op, char out[64]) {
+    if (!g_jar_path[0] || access(g_jar_path, R_OK) != 0) return false;
+    char* argv[] = {"/system/bin/toybox", "timeout", "-s", "KILL", "2", "/system/bin/app_process",
+                    "/system/bin", "org.pib.TrackingControl", (char*)op, NULL};
+    return helper_line(argv, g_jar_path, strcmp(op, "query") == 0 ? "tracking_config=" : "ok", out, 64);
 }
 
-static void apply_suppress(uint32_t lease_ms) {
+static int tracking_enabled(void) {
+    char reply[64];
+    if (!control("query", reply)) return -1;
+    if (!strcmp(reply, "tracking_config=1")) return 1;
+    if (!strcmp(reply, "tracking_config=0")) return 0;
+    return -1;
+}
+
+static int tracking_state(void) {
+    char* argv[] = {"/system/bin/dumpsys", "-t", "1", "pvrtracking", NULL};
+    char line[64];
+    const char prefix[] = "hand tracking state ";
+    if (!helper_line(argv, NULL, prefix, line, sizeof(line))) return HAND_UNKNOWN;
+    const char* state = line + sizeof(prefix) - 1;
+    return state[0] >= '0' && state[0] <= '3' && !state[1] ? state[0] - '0' : HAND_UNKNOWN;
+}
+
+static bool apply_suppress(uint32_t lease_ms) {
     if (lease_ms < 500u) lease_ms = 500u;
     if (lease_ms > PIB_MAX_LEASE_MS) lease_ms = PIB_MAX_LEASE_MS;
+    const bool renewing = g_lease_deadline_ms != 0;
     g_lease_deadline_ms = now_ms() + lease_ms;
-    if (g_suppressed) return;
-    ensure_baseline_known();
-    if (g_baseline == 1) {
-        char resp[64] = {0};
-        if (run_tracking_control("stop", resp, sizeof(resp)) == 0) {
-            g_suppressed = true;
-        }
-    } else {
-        g_suppressed = true;
+    if (renewing) return true;
+    const int enabled = tracking_enabled();
+    const int state = tracking_state();
+    LOGI("SUPPRESS live baseline: enabled=%d state=%d", enabled, state);
+    if (enabled == 0 || (enabled == 1 && state == HAND_STOPPED)) return true;
+    char reply[64];
+    if (enabled != 1 || state != HAND_STARTED || !control("stop", reply)) {
+        g_lease_deadline_ms = 0;
+        LOGW("SUPPRESS not applied");
+        return false;
     }
+    // If stop was delivered but its outcome isn't visible yet, still check
+    // before releasing. A delivery acknowledgement alone does not own a pause.
+    g_stop_submitted = true;
+    usleep(PIB_SETTLE_US);
+    const int stopped = tracking_state();
+    LOGI("SUPPRESS stop readback: state=%d", stopped);
+    return stopped == HAND_STOPPED;
 }
 
-static void apply_restore(void) {
+static bool apply_restore(const char* reason) {
+    const bool had_session = g_lease_deadline_ms != 0;
     g_lease_deadline_ms = 0;
-    if (!g_suppressed) return;
-    g_suppressed = false;
-    if (g_baseline == 1) {
-        char resp[64] = {0};
-        (void)run_tracking_control("start", resp, sizeof(resp));
+    if (!g_stop_submitted) {
+        if (had_session) LOGI("RESTORE %s: no PIB pause", reason);
+        return true;
     }
+    g_stop_submitted = false;
+    LOGI("RESTORE %s: checking PIB pause", reason);
+    int state = tracking_state();
+    if (state == HAND_STARTING || state == HAND_STOPPING) {
+        usleep(PIB_SETTLE_US);
+        state = tracking_state();
+    }
+    if (state == HAND_STARTED) {
+        LOGI("RESTORE %s: already running", reason);
+        return true;
+    }
+    if (state != HAND_STOPPED) {
+        LOGW("RESTORE %s: cannot confirm PIB pause (state=%d)", reason, state);
+        return false;
+    }
+    for (int attempt = 1; attempt <= 2; ++attempt) {
+        // An external OFF (e.g. VD's Index mode) wins over the old baseline.
+        const int enabled = tracking_enabled();
+        if (enabled != 1) {
+            LOGI("RESTORE %s: current enabled=%d, no start", reason, enabled);
+            return enabled == 0;
+        }
+        char reply[64];
+        const bool submitted = control("start", reply);
+        usleep(PIB_SETTLE_US);
+        state = tracking_state();
+        LOGI("RESTORE %s: attempt=%d submitted=%d state=%d", reason, attempt, submitted, state);
+        if (state == HAND_STARTED) return true;
+    }
+    LOGW("RESTORE %s: start not confirmed", reason);
+    return false;
 }
 
 int main(int argc, char** argv) {
@@ -197,14 +232,6 @@ int main(int argc, char** argv) {
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
 
-    // Recover from a previous crash where hand tracking might have been left stopped.
-    char saved[16] = {0};
-    if (read_small_file(PIB_BASELINE_FILE, saved, sizeof(saved)) && saved[0] == '1') {
-        g_baseline = 1;
-        char resp[64] = {0};
-        (void)run_tracking_control("start", resp, sizeof(resp));
-    }
-
     int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0) return 1;
     int one = 1;
@@ -223,6 +250,7 @@ int main(int argc, char** argv) {
     while (!g_stop) {
         struct pollfd pfd = {.fd = fd, .events = POLLIN, .revents = 0};
         int rc = poll(&pfd, 1, 200);
+        if (g_lease_deadline_ms && now_ms() >= g_lease_deadline_ms) apply_restore("timeout");
         if (rc > 0 && (pfd.revents & POLLIN)) {
             char buf[256];
             struct sockaddr_in peer;
@@ -237,11 +265,9 @@ int main(int argc, char** argv) {
                 if (fields >= 2 && consttime_streq(tok, g_token)) {
                     const char* reply = "ERR\n";
                     if (strcmp(cmd, "SUPPRESS") == 0) {
-                        apply_suppress((uint32_t)lease);
-                        reply = "OK SUPPRESSED\n";
+                        if (apply_suppress((uint32_t)lease)) reply = "OK SUPPRESSED\n";
                     } else if (strcmp(cmd, "RESTORE") == 0) {
-                        apply_restore();
-                        reply = "OK RESTORED\n";
+                        if (apply_restore("request")) reply = "OK RESTORED\n";
                     } else if (strcmp(cmd, "PING") == 0) {
                         reply = "OK PONG\n";
                     }
@@ -249,12 +275,9 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        if (g_suppressed && g_lease_deadline_ms > 0 && now_ms() > g_lease_deadline_ms) {
-            apply_restore();
-        }
     }
 
-    apply_restore();
+    apply_restore("shutdown");
     close(fd);
     return 0;
 }
