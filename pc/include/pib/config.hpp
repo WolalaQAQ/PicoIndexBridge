@@ -78,6 +78,8 @@ struct BridgeConfig {
     int      steamvr_handoff_delay_ms = 400;    // Wait after vrserver.exe exits before opening HID
     int      lease_ms = 2000;
     bool     suppress_hand_tracking = true;
+    bool     auto_release_for_hand_tracking = true;
+    double   knuckles_putdown_sec = 1.5;
     bool     default_main_hand_right = true;
     int      send_hz = 120;
 

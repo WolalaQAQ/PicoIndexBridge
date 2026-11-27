@@ -36,6 +36,18 @@ bool PressureDown(bool was_down, float force, float press, float release) {
     return was_down ? force > release : force >= press;
 }
 
+bool SustainedMotion(bool moving, double pose_sec, double duration_sec,
+                     std::optional<double>& since, double& last_pose_sec) {
+    if (!moving) {
+        since.reset();
+        return false;
+    }
+    // Don't bridge a pose gap or count repeated reads of one pose as sustained motion.
+    if (!since || pose_sec < last_pose_sec || pose_sec - last_pose_sec > 0.100) since = pose_sec;
+    last_pose_sec = pose_sec;
+    return pose_sec - *since >= duration_sec;
+}
+
 void UpdateSystemClick(IndexHandInputState& state, bool down, uint64_t now_ms) {
     using Phase = IndexHandInputState::SystemPhase;
     auto& phase = state.system_phase;
@@ -96,17 +108,37 @@ uint16_t ControllerPowerActivity::Update(const LighthouseControllerSample& sampl
     for (unsigned i = 0; i < 12; ++i) if (controls[i]) input |= 1u << i;
     const bool moving = sample.tracking_valid && optical_tracking &&
                         (sample.lin_vel.norm() > 0.08 || sample.ang_vel.norm() > 0.25);
-    if (!moving) {
-        motion_since_sec_.reset();
-        return input;
-    }
-    // Don't bridge a pose gap or count repeated reads of one pose as sustained motion.
-    if (!motion_since_sec_ || pose_sec < last_pose_sec_ || pose_sec - last_pose_sec_ > 0.100) {
-        motion_since_sec_ = pose_sec;
-    }
-    last_pose_sec_ = pose_sec;
-    if (pose_sec - *motion_since_sec_ >= 0.150) input |= 1u << 12;
+    if (SustainedMotion(moving, pose_sec, 0.150, motion_since_sec_, last_pose_sec_)) input |= 1u << 12;
     return input;
+}
+
+HandSwitchActivity ControllerPowerActivity::UpdateHandSwitch(const LighthouseControllerSample& sample,
+                                                            double pose_sec, bool optical_tracking) {
+    HandSwitchActivity out{};
+    if (!sample.connected || sample.charging || !sample.input_known) {
+        pickup_motion_since_sec_.reset();
+        return out;
+    }
+
+    const bool presses[] = {sample.system_click, sample.a_click, sample.b_click, sample.trigger_click,
+                            sample.thumbstick_click, sample.trigger > 0.10f, sample.grip_force > 0.08f};
+    for (unsigned i = 0; i < 7; ++i) if (presses[i]) out.pickup_mask |= 1u << i;
+    const bool touching = sample.trackpad_touch || sample.system_touch || sample.a_touch || sample.b_touch ||
+                          sample.trigger_touch || sample.thumbstick_touch;
+    const auto& curl = sample.finger_curl;
+    // Match OpenHouse's /input/grip/touch: Index strap/desk contact can pin 1-2
+    // grip channels at rest, while an actual hand wrap engages all three.
+    const float grip_curl = (curl[1] + curl[2] + curl[3]) / 3.0f;
+    out.hand_held = out.pickup_mask != 0 || touching || sample.trackpad_force > 0.10f ||
+                    std::hypot(sample.stick_x, sample.stick_y) > 0.15f ||
+                    grip_curl > 0.70f;
+
+    const double linear = sample.lin_vel.norm(), angular = sample.ang_vel.norm();
+    out.putdown_ready = optical_tracking && !out.hand_held && linear < 0.05 && angular < 0.15;
+    const bool moving_in_hand = optical_tracking && out.hand_held && (linear > 0.08 || angular > 0.25);
+    if (SustainedMotion(moving_in_hand, pose_sec, 0.100, pickup_motion_since_sec_, last_pickup_pose_sec_))
+        out.pickup_mask |= 1u << 7;
+    return out;
 }
 
 PibControllerHand MapIndexToPicoHand(const LighthouseControllerSample& src,
@@ -219,6 +251,7 @@ PibControllerHand MapIndexToPicoHand(const LighthouseControllerSample& src,
 #ifdef PIB_WITH_LIBLH
 
 void CopyIndexInput(const lh::ControllerInput& in, LighthouseControllerSample& out) {
+    out.input_known = in.hostTime > 0.0; // The decoder exists before the first real report.
     out.system_click = in.systemClick;
     out.a_click = in.aClick;
     out.b_click = in.bClick;
@@ -229,6 +262,9 @@ void CopyIndexInput(const lh::ControllerInput& in, LighthouseControllerSample& o
     out.b_touch = in.bTouch;
     out.trigger_touch = in.triggerTouch;
     out.thumbstick_touch = in.thumbstickTouch;
+    out.system_touch = in.systemTouch;
+    out.finger_curl = {static_cast<float>(in.fingerIndex), static_cast<float>(in.fingerMiddle),
+                       static_cast<float>(in.fingerRing), static_cast<float>(in.fingerPinky)};
     out.trigger = static_cast<float>(in.trigger);
     out.grip_force = static_cast<float>(in.gripForce);
     out.trackpad_force = static_cast<float>(in.trackpadForce);
@@ -334,8 +370,14 @@ LighthouseFrame LighthouseHost::Poll() {
                 // OpenHouse can retain a valid pose while coasting after loss of light.
                 cs.optical_tracking_valid = cs.tracking_valid && d.pose.state == lh::TrackingState::Tracking &&
                                             snap.hostTime - d.pose.hostTime <= 0.100;
-                cs.user_intent_mask = controller_power_activity_[cs.serial].Update(
-                    cs, d.pose.hostTime, cs.optical_tracking_valid);
+                auto& activity = controller_power_activity_[cs.serial];
+                cs.user_intent_mask = activity.Update(cs, d.pose.hostTime, cs.optical_tracking_valid);
+                if (d.info.controllerType == lh::ControllerType::Index) {
+                    const bool fresh_filter = snap.hostTime - d.pose.filterTime <= 0.100;
+                    cs.hand_switch = activity.UpdateHandSwitch(
+                        cs, d.pose.filterTime, cs.optical_tracking_valid && fresh_filter);
+                    pd.controller_held = cs.hand_switch.hand_held;
+                }
                 pd.any_button_or_motion = cs.user_intent_mask != 0;
             }
 

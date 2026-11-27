@@ -312,6 +312,8 @@ bool LoadBridgeConfig(const std::string& path, BridgeConfig& out, std::string* e
         out.steamvr_handoff_delay_ms = j.value("steamvr_handoff_delay_ms", out.steamvr_handoff_delay_ms);
         out.lease_ms = j.value("lease_ms", out.lease_ms);
         out.suppress_hand_tracking = j.value("suppress_hand_tracking", out.suppress_hand_tracking);
+        out.auto_release_for_hand_tracking = j.value("auto_release_for_hand_tracking", out.auto_release_for_hand_tracking);
+        out.knuckles_putdown_sec = j.value("knuckles_putdown_sec", out.knuckles_putdown_sec);
         out.default_main_hand_right = j.value("default_main_hand_right", out.default_main_hand_right);
         out.use_explicit_grip = j.value("use_explicit_grip", out.use_explicit_grip);
         out.send_hz = j.contains("send_hz") ? j.at("send_hz").get<int>() : j.value("poll_hz", out.send_hz);
@@ -386,6 +388,8 @@ bool SaveBridgeConfig(const std::string& path, const BridgeConfig& cfg, std::str
         j["steamvr_handoff_delay_ms"] = cfg.steamvr_handoff_delay_ms;
         j["lease_ms"] = cfg.lease_ms;
         j["suppress_hand_tracking"] = cfg.suppress_hand_tracking;
+        j["auto_release_for_hand_tracking"] = cfg.auto_release_for_hand_tracking;
+        j["knuckles_putdown_sec"] = cfg.knuckles_putdown_sec;
         j["default_main_hand_right"] = cfg.default_main_hand_right;
         j["use_explicit_grip"] = cfg.use_explicit_grip;
         j["send_hz"] = cfg.send_hz;

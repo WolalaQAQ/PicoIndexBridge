@@ -25,14 +25,21 @@
 
 namespace pib {
 
-enum class ControllerSource { None, Knuckles, Pico, SteamVR };
+enum class ControllerSource { None, Knuckles, Pico, SteamVR, Hand };
 const char* ControllerSourceName(ControllerSource source);
+
+struct HandSwitchActivity {
+    bool hand_held = false;
+    bool putdown_ready = false; // Known input, released and optically tracked at rest
+    uint16_t pickup_mask = 0;   // Independent presses and sustained motion with contact
+};
 
 struct ArbitrationHand {
     std::string_view serial;
     bool available = false;  // Connected and not charging
     bool tracking_valid = false;
     uint16_t intent_mask = 0; // Individual input thresholds and debounced motion
+    HandSwitchActivity hand_switch{};
 };
 
 struct ArbitrationInputs {
@@ -43,6 +50,7 @@ struct ArbitrationInputs {
     unsigned phys_pico_mask = 0;
     bool phys_user_active = false;
     std::array<ArbitrationHand, 2> hands{};
+    bool knuckles_streaming = false;
 };
 
 struct ArbitrationDecision {
@@ -54,6 +62,7 @@ struct ArbitrationDecision {
 
 class ControllerArbiter {
 public:
+    explicit ControllerArbiter(const BridgeConfig& cfg = {});
     ArbitrationDecision Evaluate(const ArbitrationInputs& in);
 
 private:
@@ -61,11 +70,16 @@ private:
         std::string serial;
         uint16_t intent_mask = 0;
         std::optional<uint64_t> pending_since_ms;
+        uint16_t pickup_mask = 0;
+        bool hand_held = false;
     };
     std::array<HandHistory, 2> hands_{};
     ControllerSource source_ = ControllerSource::None;
     uint64_t pico_since_ms_ = 0;
     std::optional<uint64_t> tracking_loss_since_ms_;
+    std::optional<uint64_t> putdown_since_ms_;
+    bool auto_release_for_hand_tracking_;
+    double knuckles_putdown_ms_;
 };
 
 struct PowerDeviceSnapshot {
@@ -77,6 +91,7 @@ struct PowerDeviceSnapshot {
     bool tracking_valid = false;
     bool any_button_or_motion = false;
     int battery_pct = -1; // Unknown until reported by the device
+    bool controller_held = false;
 };
 
 struct PowerInputs {
@@ -88,6 +103,7 @@ struct PowerInputs {
     bool phys_pico_controllers_active = false; // PICO owns input, not just physically connected
     std::vector<PowerDeviceSnapshot> devices;
     bool knuckles_prewake_requested = false;
+    bool hand_tracking_active = false;
 };
 
 struct PowerOffRequest {

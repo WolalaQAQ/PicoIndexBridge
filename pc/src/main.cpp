@@ -359,7 +359,7 @@ int main(int argc, char** argv) {
 
     pib::FollowSlamAligner aligner(cfg.mount);
     pib::PowerManager power(cfg);
-    pib::ControllerArbiter arbiter;
+    pib::ControllerArbiter arbiter(cfg);
     pib::LighthouseHost lh_host(cfg);
     pib::StatusApi status_api(cfg.base_stations);
     AsyncBleWorker ble_worker(cfg.enable_ble_power ? pib::CreateWinRtBleController() : nullptr,
@@ -518,12 +518,13 @@ int main(int argc, char** argv) {
             (hmd_state.phys_left_connected ? 1u : 0u) | (hmd_state.phys_right_connected ? 2u : 0u) : 0u;
         const auto arbitration_hand = [](const auto& hand) -> pib::ArbitrationHand {
             return hand ? pib::ArbitrationHand{hand->serial, hand->connected && !hand->charging,
-                                                hand->optical_tracking_valid, hand->user_intent_mask}
+                                                hand->optical_tracking_valid, hand->user_intent_mask,
+                                                hand->hand_switch}
                         : pib::ArbitrationHand{};
         };
         const auto choice = arbiter.Evaluate({now_ms, steamvr_any, headset_reachable, aligner.IsLocked(),
             phys_pico_mask, (hmd_state.status_flags & PIB_STATUS_PHYS_USER_ACTIVE) != 0,
-            {arbitration_hand(lh_frame.left), arbitration_hand(lh_frame.right)}});
+            {arbitration_hand(lh_frame.left), arbitration_hand(lh_frame.right)}, prev_bridge_active});
 
         // 4. Evaluate decoupled base-station & selective tracker power state machine
         pib::PowerInputs pin{};
@@ -533,6 +534,7 @@ int main(int argc, char** argv) {
         pin.headset_reachable = headset_reachable;
         pin.hmd_pose_valid = hmd_state.hmd_pose_valid;
         pin.phys_pico_controllers_active = choice.source == pib::ControllerSource::Pico;
+        pin.hand_tracking_active = choice.source == pib::ControllerSource::Hand;
         pin.knuckles_prewake_requested = choice.prewake_knuckles;
         pin.devices = lh_frame.power_devices;
 
@@ -564,11 +566,12 @@ int main(int argc, char** argv) {
         // from the other source do not cross the handoff.
         const bool can_stream = pact.want_pico_bridge_active && choice.ControllerFrameFlags() && udp.HasPeer();
         const auto active_source = can_stream ? pib::ControllerSource::Knuckles :
-            (choice.source == pib::ControllerSource::SteamVR ? choice.source :
+            (choice.source == pib::ControllerSource::SteamVR || choice.source == pib::ControllerSource::Hand ? choice.source :
              (phys_pico_mask ? pib::ControllerSource::Pico : pib::ControllerSource::None));
         if (active_source != prev_source) {
             const char* label = active_source == pib::ControllerSource::Knuckles ? "PURE_KNUCKLES" :
                 active_source == pib::ControllerSource::Pico ? "PURE_PICO" :
+                active_source == pib::ControllerSource::Hand ? "HAND_TRACKING" :
                 active_source == pib::ControllerSource::SteamVR ? "STEAMVR" : "NONE";
             const char* reason = active_source == choice.source ? choice.reason : "bridge_unavailable";
             log("[ARB]", std::string("Hot-switch -> ") + label + " (" + reason + ")");

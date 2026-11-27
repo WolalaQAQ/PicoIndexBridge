@@ -1,6 +1,7 @@
 #pragma once
 // OpenHouse liblh session wrapper + Valve Index Knuckles -> PICO 4 Pro input mapping.
 
+#include <array>
 #include <map>
 #include <memory>
 #include <optional>
@@ -25,6 +26,7 @@ struct LighthouseControllerSample {
     bool  tracking_valid = false;
     bool  optical_tracking_valid = false;
     uint16_t user_intent_mask = 0;
+    HandSwitchActivity hand_switch{};
     int   battery_percent = 100;
     Pose3 world_from_head;
     Vec3  imu_to_head_world;
@@ -41,6 +43,9 @@ struct LighthouseControllerSample {
     bool  b_touch = false;
     bool  trigger_touch = false;
     bool  thumbstick_touch = false;
+    bool  system_touch = false;
+    bool  input_known = false;
+    std::array<float, 4> finger_curl{};
     float trigger = 0.0f;
     float grip_force = 0.0f;
     float trackpad_force = 0.0f;
@@ -70,10 +75,13 @@ struct IndexHandInputState {
 class ControllerPowerActivity {
 public:
     uint16_t Update(const LighthouseControllerSample& sample, double pose_sec, bool optical_tracking);
+    HandSwitchActivity UpdateHandSwitch(const LighthouseControllerSample& sample, double pose_sec, bool optical_tracking);
 
 private:
     std::optional<double> motion_since_sec_;
     double last_pose_sec_ = 0.0;
+    std::optional<double> pickup_motion_since_sec_;
+    double last_pickup_pose_sec_ = 0.0;
 };
 
 #ifdef PIB_WITH_LIBLH

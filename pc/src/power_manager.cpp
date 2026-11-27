@@ -10,6 +10,7 @@ const char* ControllerSourceName(ControllerSource source) {
         case ControllerSource::Knuckles: return "knuckles";
         case ControllerSource::Pico: return "pico";
         case ControllerSource::SteamVR: return "steamvr";
+        case ControllerSource::Hand: return "hand";
         default: return "none";
     }
 }
@@ -18,14 +19,20 @@ uint32_t ArbitrationDecision::ControllerFrameFlags() const {
     return source == ControllerSource::Knuckles ? PIB_FLAG_ACTIVE | PIB_FLAG_PREFER_VIRTUAL : 0u;
 }
 
+ControllerArbiter::ControllerArbiter(const BridgeConfig& cfg)
+    : auto_release_for_hand_tracking_(cfg.auto_release_for_hand_tracking),
+      knuckles_putdown_ms_(cfg.knuckles_putdown_sec * 1000.0) {}
+
 ArbitrationDecision ControllerArbiter::Evaluate(const ArbitrationInputs& in) {
     constexpr uint64_t kTrackingLossGraceMs = 300;
     constexpr uint64_t kPendingIntentMs = 10'000; // Bounded wait for optics/alignment after a prewake.
+    constexpr uint64_t kHandPickupPendingMs = 30'000; // Allow a cold base station to spin up.
     const auto choose = [&](ControllerSource next, const char* reason, bool prewake = false) {
         if (next != source_) {
             if (next == ControllerSource::Pico) pico_since_ms_ = in.now_ms;
             for (auto& h : hands_) h.pending_since_ms.reset();
             tracking_loss_since_ms_.reset();
+            putdown_since_ms_.reset();
             source_ = next;
         }
         return ArbitrationDecision{source_, reason, prewake};
@@ -39,37 +46,66 @@ ArbitrationDecision ControllerArbiter::Evaluate(const ArbitrationInputs& in) {
 
     const bool pico_online = in.phys_pico_mask != 0;
     const bool pico_busy = pico_online && in.phys_user_active;
+    const bool waiting_in_hands = source_ == ControllerSource::Hand;
     bool available = false, tracked = false, ready_intent = false, prewake = false;
+    bool all_resting = true;
     for (size_t i = 0; i < hands_.size(); ++i) {
         const auto& sample = in.hands[i];
         auto& history = hands_[i];
         if (!sample.available) {
+            if (!history.serial.empty()) putdown_since_ms_.reset();
             history = {};
             continue;
         }
-        if (history.serial != sample.serial) history = {std::string(sample.serial)};
+        if (history.serial != sample.serial) {
+            history = {std::string(sample.serial)};
+            putdown_since_ms_.reset();
+        }
         const bool intent_edge = (sample.intent_mask & ~history.intent_mask) != 0;
+        const bool pickup_edge = (sample.hand_switch.pickup_mask & ~history.pickup_mask) != 0;
+        const bool contact_edge = sample.hand_switch.hand_held && !history.hand_held;
         history.intent_mask = sample.intent_mask;
+        history.pickup_mask = sample.hand_switch.pickup_mask;
+        history.hand_held = sample.hand_switch.hand_held;
         available = true;
         tracked |= sample.tracking_valid;
-        if (pico_busy) history.pending_since_ms.reset();
-        if (pico_online && !pico_busy && source_ == ControllerSource::Pico &&
-            in.now_ms > pico_since_ms_ && intent_edge) {
+        all_resting &= sample.tracking_valid && sample.hand_switch.putdown_ready;
+        if (pico_busy) {
+            history.pending_since_ms.reset();
+        } else if ((waiting_in_hands && pickup_edge) ||
+                   (pico_online && source_ == ControllerSource::Pico && in.now_ms > pico_since_ms_ && intent_edge)) {
             history.pending_since_ms = in.now_ms;
             prewake = true;
         }
-        if (history.pending_since_ms && in.now_ms - *history.pending_since_ms >= kPendingIntentMs)
+        // Contact alone wakes optics, but never grants a lease.
+        if (waiting_in_hands && !pico_busy && contact_edge) prewake = true;
+        const auto pending_ms = waiting_in_hands ? kHandPickupPendingMs : kPendingIntentMs;
+        if (history.pending_since_ms && in.now_ms - *history.pending_since_ms >= pending_ms)
             history.pending_since_ms.reset();
         ready_intent |= sample.tracking_valid && history.pending_since_ms.has_value();
     }
 
     if (pico_busy) return choose(ControllerSource::Pico, "phys_user_active");
+    if (waiting_in_hands) {
+        if (in.alignment_locked && ready_intent) return choose(ControllerSource::Knuckles, "knuckles_pickup");
+        return choose(ControllerSource::Hand, "knuckles_putdown", prewake);
+    }
+
+    if (!available || !all_resting || !in.knuckles_streaming || !in.alignment_locked)
+        putdown_since_ms_.reset();
     const auto fallback = pico_online ? ControllerSource::Pico : ControllerSource::None;
     if (!available) return choose(fallback, "knuckles_offline");
     if (!in.alignment_locked) return choose(fallback, "alignment_unavailable", prewake);
     if (tracked) {
         tracking_loss_since_ms_.reset();
-        if (source_ == ControllerSource::Knuckles) return choose(source_, "knuckles_tracking");
+        if (source_ == ControllerSource::Knuckles) {
+            if (auto_release_for_hand_tracking_ && in.knuckles_streaming && all_resting) {
+                if (!putdown_since_ms_) putdown_since_ms_ = in.now_ms;
+                if (in.now_ms - *putdown_since_ms_ >= knuckles_putdown_ms_)
+                    return choose(ControllerSource::Hand, "knuckles_putdown");
+            }
+            return choose(source_, "knuckles_tracking");
+        }
         if (!pico_online) return choose(ControllerSource::Knuckles, "no_physical_controller");
         if (ready_intent) return choose(ControllerSource::Knuckles, "knuckles_intent");
     } else if (source_ == ControllerSource::Knuckles) {
@@ -123,6 +159,9 @@ PowerActions PowerManager::Evaluate(const PowerInputs& in) {
         NoPoseSeconds(in.now_sec) >= cfg_.no_pose_grace_sec;
     if (!in.headset_reachable || sustained_no_pose) hmd_session_has_pose_ = false;
     else if (in.hmd_pose_valid) hmd_session_has_pose_ = true;
+    // In a worn hands session, let the bases sleep but keep input and the HMD
+    // reference tracker available for touch-to-wake and reacquisition.
+    const bool keep_pickup_devices = in.hand_tracking_active && hmd_session_has_pose_;
 
     const bool steamvr_active = in.steamvr_running || in.steamvr_launching;
     if (in.steamvr_running) {
@@ -222,8 +261,9 @@ PowerActions PowerManager::Evaluate(const PowerInputs& in) {
         if (live_controller(d)) {
             any_active_knuckles = true;
             auto activity = controller_activity_sec_.try_emplace(d.serial, in.now_sec).first;
-            if (d.any_button_or_motion) activity->second = in.now_sec;
+            if (d.any_button_or_motion || d.controller_held) activity->second = in.now_sec;
             if (cfg_.controller_idle_off_sec > 0 &&
+                !keep_pickup_devices &&
                 in.now_sec - activity->second >= cfg_.controller_idle_off_sec) {
                 // The sleep cycle already owns this device's shutdown and single retry.
                 if (!sleep_sync_ || !sleep_sync_->targets.contains(d.serial)) {
@@ -237,7 +277,7 @@ PowerActions PowerManager::Evaluate(const PowerInputs& in) {
     }
 
     const bool pico_needs_lh = any_nonidle_knuckles && hmd_session_has_pose_ &&
-                              !in.phys_pico_controllers_active;
+                              !in.phys_pico_controllers_active && !in.hand_tracking_active;
 
     act.want_pico_bridge_active = pico_needs_lh;
 
@@ -290,6 +330,7 @@ PowerActions PowerManager::Evaluate(const PowerInputs& in) {
         if (!in.headset_reachable) grace_reason_ = "headset_offline";
         else if (in.phys_pico_controllers_active) grace_reason_ = "physical_pico";
         else if (sustained_no_pose) grace_reason_ = "sustained_no_pose";
+        else if (in.hand_tracking_active) grace_reason_ = "hand_tracking";
         else if (any_active_knuckles) grace_reason_ = "controller_idle";
         else grace_reason_ = "controllers_offline";
     }
@@ -303,19 +344,19 @@ PowerActions PowerManager::Evaluate(const PowerInputs& in) {
                 act.sleep_base_stations = true;
                 sleep_sync_ = SleepSync{in.now_sec, {}};
                 for (const auto& d : in.devices) {
-                    if (!wake_device(d)) continue;
+                    if (keep_pickup_devices || !wake_device(d)) continue;
                     sleep_sync_->targets.insert(d.serial);
                     const auto pending = std::find_if(act.power_off_devices.begin(), act.power_off_devices.end(),
                                                       [&](const auto& req) { return req.serial == d.serial; });
                     if (pending != act.power_off_devices.end()) pending->reason = "bs_sleep_sync";
                     else act.power_off_devices.push_back({d.serial, "bs_sleep_sync"});
                 }
-                head_tracker_powered_off_for_sleep_ = true;
+                head_tracker_powered_off_for_sleep_ = !keep_pickup_devices;
             }
             bs_state_ = BaseStationState::UnknownAsleep;
         }
 
-        if (!head_tracker_powered_off_for_sleep_ &&
+        if (!keep_pickup_devices && !head_tracker_powered_off_for_sleep_ &&
             elapsed >= static_cast<double>(cfg_.head_tracker_idle_off_sec)) {
             for (const auto& d : in.devices) {
                 if (d.connected && !d.charging && d.serial == cfg_.head_tracker_serial) {
