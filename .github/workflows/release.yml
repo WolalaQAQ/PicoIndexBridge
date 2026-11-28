@@ -1,0 +1,163 @@
+name: Build and release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  OPENHOUSE_COMMIT: 370c0e03ed4b0eb307c6667dd97bd0b67100adf6
+  OPENVR_COMMIT: 91825305130f446f82054c1ec3d416321ace0072
+  VCPKG_BASELINE: a5f736224e85b32e25a8ffc52562333180396642
+
+jobs:
+  build:
+    name: Build PC daemon, GUI, observer driver & headset modules
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out PicoIndexBridge
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install pinned Android NDK, CMake & build-tools
+        run: |
+          sdkmanager "ndk;26.1.10909125" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0"
+          if ($LASTEXITCODE) { throw "sdkmanager failed ($LASTEXITCODE)" }
+
+      - name: Check out pinned OpenHouse and OpenVR headers
+        run: |
+          $ohDir = Join-Path $env:RUNNER_TEMP 'openhouse'
+          git init $ohDir
+          git -C $ohDir remote add origin https://github.com/YusufOzmen01/openhouse.git
+          git -C $ohDir fetch --depth 1 origin $env:OPENHOUSE_COMMIT
+          git -C $ohDir checkout --detach FETCH_HEAD
+
+          $ovrDir = Join-Path $env:RUNNER_TEMP 'openvr'
+          git init $ovrDir
+          git -C $ovrDir remote add origin https://github.com/ValveSoftware/openvr.git
+          git -C $ovrDir fetch --depth 1 origin $env:OPENVR_COMMIT
+          git -C $ovrDir checkout --detach FETCH_HEAD
+
+          "OPENHOUSE_DIR=$ohDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PIB_OPENVR_DIR=$ovrDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Set up pinned vcpkg
+        run: |
+          $vcpkgDir = Join-Path $env:RUNNER_TEMP 'vcpkg'
+          $cacheDir = Join-Path $env:RUNNER_TEMP 'vcpkg-cache'
+          New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+          git init $vcpkgDir
+          git -C $vcpkgDir remote add origin https://github.com/microsoft/vcpkg.git
+          git -C $vcpkgDir fetch --depth 1 origin $env:VCPKG_BASELINE
+          git -C $vcpkgDir checkout --detach FETCH_HEAD
+          & (Join-Path $vcpkgDir 'bootstrap-vcpkg.bat') -disableMetrics
+          if ($LASTEXITCODE) { throw "bootstrap-vcpkg failed ($LASTEXITCODE)" }
+          "VCPKG_ROOT=$vcpkgDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "VCPKG_DEFAULT_BINARY_CACHE=$cacheDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Restore vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\vcpkg-cache
+          key: vcpkg-win-avx2-${{ env.VCPKG_BASELINE }}-${{ env.OPENHOUSE_COMMIT }}
+          restore-keys: |
+            vcpkg-win-avx2-${{ env.VCPKG_BASELINE }}-
+
+      - name: Install OpenHouse vcpkg dependencies (x64-windows-static-avx2)
+        run: |
+          & (Join-Path $env:VCPKG_ROOT 'vcpkg.exe') install `
+            --triplet=x64-windows-static-avx2 `
+            --overlay-triplets="$env:OPENHOUSE_DIR\triplets" `
+            "ceres[core,schur]" eigen3 hidapi nlohmann-json zlib
+          if ($LASTEXITCODE) { throw "vcpkg install failed ($LASTEXITCODE)" }
+
+      - name: Build & test PC daemon, observer driver & unit tests
+        run: |
+          & cmd /c pc\build_pc.cmd
+          if ($LASTEXITCODE) { throw "PC build/tests failed ($LASTEXITCODE)" }
+
+      - name: Build PC tray GUI
+        run: |
+          pwsh -NoProfile -File pc/gui/build_gui.ps1
+          if ($LASTEXITCODE) { throw "PC GUI build failed ($LASTEXITCODE)" }
+
+      - name: Build headset ARM64 Magisk modules
+        run: |
+          pwsh -NoProfile -File headset/build_headset.ps1
+          if ($LASTEXITCODE) { throw "Headset build failed ($LASTEXITCODE)" }
+
+      - name: Assemble & verify release bundle
+        run: |
+          pwsh -NoProfile -File tools/pack-release.ps1 -OutputPath artifacts/release
+          if ($LASTEXITCODE) { throw "Release packing failed ($LASTEXITCODE)" }
+          Get-ChildItem artifacts/release | Format-Table Name, Length -AutoSize
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pico-index-bridge-release
+          path: artifacts/release/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: pico-index-bridge-release
+          path: release-assets
+
+      - name: Verify tag matches bundle version
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          test -f "release-assets/PicoIndexBridge-${tag}.zip"
+          test -f "release-assets/SHA256SUMS.txt"
+          test -f "release-assets/RELEASE_NOTES.md"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          gh release create "$tag" \
+            "release-assets/PicoIndexBridge-${tag}.zip" \
+            "release-assets/SHA256SUMS.txt" \
+            --title "PicoIndexBridge ${tag}" \
+            --notes-file "release-assets/RELEASE_NOTES.md" \
+            --verify-tag

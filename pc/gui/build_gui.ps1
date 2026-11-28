@@ -1,10 +1,16 @@
-param([switch]$Test)
+param(
+    [switch]$Test,
+    [string]$OutputDir
+)
 
 $ErrorActionPreference = 'Stop'
 $Dotnet = Join-Path $env:ProgramFiles 'dotnet\dotnet.exe'
+if (-not (Test-Path -LiteralPath $Dotnet -PathType Leaf)) {
+    $Dotnet = (Get-Command dotnet -ErrorAction Stop).Source
+}
 $Project = Join-Path $PSScriptRoot 'PicoIndexBridgeGui.csproj'
 $Stage = Join-Path $PSScriptRoot 'obj\publish'
-$Output = Join-Path (Split-Path -Parent $PSScriptRoot) 'build'
+$Output = if ($OutputDir) { $OutputDir } else { Join-Path (Split-Path -Parent $PSScriptRoot) 'build' }
 
 & $Dotnet publish $Project -c Release --self-contained false -o $Stage '-p:DebugType=None'
 if ($LASTEXITCODE -ne 0) { throw "GUI publish failed ($LASTEXITCODE)." }

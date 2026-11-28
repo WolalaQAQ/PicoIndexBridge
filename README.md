@@ -1,123 +1,191 @@
+<div align="center">
+
 # PicoIndexBridge
 
-使用 Valve Index 指虎控制器与 Lighthouse 头戴 Tracker 直接操作 PICO 4 Pro 原生系统（主界面、系统设置、原生应用及 Virtual Desktop 入口），无需启动 SteamVR 或 Virtual Desktop 串流，并支持与 SteamVR、HTC 1.0/Valve 2.0 基站电源和全身追踪器的无缝协同。
+**Use Valve Index Controllers (Knuckles) natively across PICO OS, SteamVR system controls, and automatic hand-tracking hot-switching.**
 
-已在 PICO 4 Pro（PICO OS 5.13.7、Android 10、Magisk + ReZygisk、SELinux Enforcing）与 Windows PC（`YusufOzmen01/openhouse` `liblh`、HTC Base Station 1.0、`OpenVR-SpaceSync` 标定配置）上验证手柄位姿和头显 6DoF。
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platform: PICO 4 Pro / Windows x64](https://img.shields.io/badge/Platform-PICO%204%20Pro%20%7C%20Windows%20x64-lightgrey)](#requirements)
+[![Latest Release](https://img.shields.io/github/v/release/WolalaQAQ/PicoIndexBridge)](https://github.com/WolalaQAQ/PicoIndexBridge/releases/latest)
 
-## 工作原理
+**English** | [简体中文](README_zh.md)
 
-系统由 PC 守护程序与头显 Magisk/Zygisk 模块两部分组成，通过带 HMAC-SHA256 鉴权的局域网 UDP 通信：
+[Features](#features) · [Quick Start](#quick-start) · [Controls & Hot-Switching](#controls--hot-switching) · [Configuration](#configuration) · [Architecture](#architecture) · [Build from Source](#build-from-source)
 
-1. **PC 侧（`pib_daemon.exe`）**
-   - 内嵌 `openhouse` 的 `liblh` 运行时，在不启动 SteamVR 的情况下直接解码 Lighthouse 1.0/2.0 光电与 2.4 GHz 指虎输入。
-   - 只读读取本机 `OpenVR-SpaceSync` 注册表中的头戴刚体偏移（`rel_q`、`rel_t`、`hmdScale`），结合头显回传的 HMD SLAM 位姿运行独立 `Follow SLAM` 空间对齐，并将指虎位姿与按键实时映射到 PICO 4 Pro 坐标系。
-   - 通过 Windows 原生 WinRT BLE 直接控制 HTC Base Station 1.0（服务 `0xCB00` / 特征 `0xCB01`）与 Valve Base Station 2.0（特征 `0x1525`）唤醒和休眠，将基站电源与 SteamVR 生命周期解耦。
-   - 监测 `vrserver.exe`（SteamVR）启停：SteamVR 启动时立即释放 USB HID 并暂停头显虚拟手柄，将控制权交给原版 `openhouse` + `SpaceSync`；SteamVR 退出后自动接回控制权，按白名单只关闭腰腿等身体 Tracker，保留头戴 Tracker 与双指虎继续操作 PICO 系统，待使用结束进入宽限倒计时后再关闭头戴 Tracker 并休眠基站。
+</div>
 
-2. **头显侧（主模块与追踪 Overlay）**
-   - Zygisk 加载器只在 OpenXR Runtime、XRShell、系统设置和 Unity HOME 进程中加载对应模块。OpenXR Runtime 接入连接、按键、追踪数据、Grip 位姿、主射线手和震动接口。
-   - 通过 `libtrackingclient.pxr.so` 读取头显 SLAM 位姿回传 PC，通过 `libvirtualinputclient.so`（`pvrVirtualInputSendkey`）触发原生 Home 短按呼出菜单与长按重置视角。
-   - 根权限伴随进程 `pib_companion` 仅监听本机回环 `127.0.0.1:29756`，在指虎接管期间通过 `app_process` 临时暂停 `pvrtracking` 手势追踪，并在退出或 2 秒租约到期后自动恢复基线。
-   - 安装追踪 Overlay 后，由 `pvrtrackingservice` 统一向应用发布原装 PICO 和指虎位姿。OpenXR Runtime 将指虎位姿交给追踪服务，不再写应用侧共享环。主动操作原装 PICO 手柄会释放指虎租约，并切回原装位姿。
-   - XRShell 和 Unity HOME 会为接管的手显示 Knuckles。Unity HOME 使用原版 Valve 漫反射和带枢轴的分件网格；左右手分别更新扳机、摇杆、按键、电量条和 LED。输入超过 100 ms 未刷新时，活动部件归位。
+---
 
-## 目录结构
+PicoIndexBridge lets you use Valve Index Controllers (Knuckles) with a head-mounted Lighthouse tracker directly inside the PICO native OS—home screen, Settings, native apps, and streaming launchers—without starting SteamVR. Once SteamVR starts, PicoIndexBridge yields USB HID cleanly to SteamVR, runs a read-only observer driver so Index shortcuts and Knuckles ↔ optical hand-tracking hot-switching keep working across any streaming app (Virtual Desktop, PICO Connect, ALVR, etc.), and manages Lighthouse 1.0/2.0 base-station BLE power independently of SteamVR.
 
-- `protocol/`：PC 与头显共享的 UDP 协议、HMAC-SHA256 鉴权和头显共享状态布局。
-- `pc/`：Windows PC 守护程序源码、CMake 配置与单元测试（`pib_daemon.exe`、`pib_tests.exe`）。
-- `headset/`：ARM64 Zygisk 加载器、Layer 2 Hook、伴随进程 `pib_companion`、Binder 助手与 Magisk 打包脚本。
-- `tools/`：统一构建脚本 `build_all.ps1` 与只读预检脚本 `phase0_preflight.ps1`。
+Verified on **PICO 4 Pro** (PICO OS 5.13.7, Android 10, Magisk + ReZygisk, SELinux Enforcing) and **Windows 10/11 x64** with `YusufOzmen01/openhouse` (`liblh`), Valve stock and OpenHouse SteamVR Lighthouse drivers, HTC Base Station 1.0, and `OpenVR-SpaceSync`.
 
-## 构建与离线测试
+## Features
 
-```powershell
-# 一键编译头显 ARM64 Magisk 模块 + PC 守护程序，并运行全部单元测试与回环集成测试
-pwsh -NoProfile -File .\tools\build_all.ps1
-```
+### Native PICO OS Control (No SteamVR Needed)
+- **Direct Lighthouse decoding**: `pib_daemon.exe` embeds OpenHouse `liblh` to track the head-mounted Lighthouse tracker and both Knuckles directly over USB HID at 120 Hz.
+- **Follow-SLAM alignment**: Reads your existing `OpenVR-SpaceSync` mount calibration (`rel_q`, `rel_t`, `hmdScale`) in read-only mode and aligns Knuckles to PICO SLAM continuously.
+- **Articulated Knuckles visuals**: Displays articulated Valve Index controller models with live trigger, grip, thumbstick, and button animation, per-hand battery percentage, and LED indicators in XRShell, Unity HOME, and PICO Settings.
+- **Native PICO controller coexistence**: Physical PICO controllers remain available; picking up a PICO controller automatically hands control back without ghost double controllers.
 
-产物位置：
-- 头显主模块：`headset\dist\PicoIndexBridge-magisk-v1.0.0.zip`
-- 追踪 Overlay：`headset\dist\PicoIndexBridge-tracking-magisk-v1.0.0.zip`
-- PC 守护程序：`pc\build\pib_daemon.exe`（同目录自动复制 `lh.dll`）
-- PC 测试程序：`pc\build\pib_tests.exe`
+### SteamVR Integration & Generic System Shortcuts
+- **Seamless USB HID handoff**: Automatically releases Lighthouse USB dongles when `vrserver.exe` launches, and reclaims them after SteamVR exits while powering off only body trackers (keeping the head tracker and Knuckles awake for PICO OS).
+- **Read-only SteamVR observer (`driver_pib_observer`)**: Captures physical Knuckles raw inputs inside `vrserver` without creating virtual devices and without modifying Valve or OpenHouse Lighthouse drivers. Shortcuts work even while the SteamVR Dashboard is open or a game holds input focus.
+- **Streaming-app-agnostic Standing HMD alignment**: Uses OpenVR `TrackingUniverseStanding` HMD pose with frozen-HMD coasting when bringing up PICO system menus or streaming client overlays inside SteamVR—no coupling to Virtual Desktop or SpaceSync internals.
 
-只构建和测试 PC 端可用 `.\pc\build_pc.cmd`。如果旧版 daemon 正在运行，传入独立的构建目录，例如 `.\pc\build_pc.cmd "$env:TEMP\pib-build"`，不会覆盖正在运行的程序。
+### Knuckles ↔ Optical Hand-Tracking Hot-Switching
+- **Unified across PICO OS and SteamVR**: Replaces the standalone `PicoHand<->Knuckles` module previously shipped with `VD-PicoEnhance`.
+- **Automatic pickup and putdown**:
+  - **Pick up**: Touch a Knuckles trackpad while moving that same controller.
+  - **Put down**: Release the trackpad on all connected Knuckles and keep them still for **1 second** (`knuckles_putdown_sec`).
+- **Clean SteamVR hand priority**: While Knuckles are online in SteamVR, `driver_pib_observer` raises Virtual Desktop optical hand controller (`HANDL`/`HANDR`) selection priority so putting Knuckles down hands SteamVR focus to optical hands immediately, while `pib_companion` pauses PICO system hand tracking during active Knuckles gameplay and restores it automatically on putdown, disconnect, or lease expiry.
 
-## 首次实机部署与测试流程
+### Decoupled Base-Station Power & Tray Panel
+- **WinRT BLE power management**: Wakes and sleeps HTC Base Station 1.0 (`0xCB00`/`0xCB01`) and Valve Base Station 2.0 (`0x1525`) directly from Windows Bluetooth, including pre-wake on controller/tracker activity before putting on the headset.
+- **Windows tray UI (`pib_gui.exe`)**: Shows bridge health, headset SLAM, Knuckles battery/pose, Lighthouse base-station status, manual wake/sleep controls, and live logs over loopback HTTP (`127.0.0.1:29756`).
 
-### 1. 只读预检（不修改任何设备状态）
+## Requirements
 
-连接头显 ADB 后执行：
+- **Headset**: Rooted **PICO 4 Pro** running **PICO OS 5.13.7** with Magisk + Zygisk (verified with ReZygisk) and SELinux Enforcing.
+- **PC**: Windows 10/11 x64 with Bluetooth LE (for optional base-station power control), SteamVR, Valve Index Knuckles, and a head-mounted Lighthouse tracker calibrated in `OpenVR-SpaceSync`.
+- **Desktop GUI (optional)**: [.NET 10 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/10.0) for `pib_gui.exe`. `pib_daemon.exe` and `driver_pib_observer.dll` are native binaries with no external runtime dependencies.
+- **ADB**: Android platform-tools (`adb.exe`) with USB or wireless ADB authorized on the headset.
 
-```powershell
-pwsh -NoProfile -File .\tools\phase0_preflight.ps1
-```
+## Quick Start
 
-核对头显版本为 PICO OS 5.13.7、SELinux 为 `Enforcing`、`com.pico.xr.openxr_runtime` 已映射 `libpxrinputmanager.so`，以及 PC 自动识别出 2 个基站、头戴 Tracker 与 3 个身体 Tracker。
-
-### 2. 安装头显 Magisk 模块
-
-1. 确认 USB ADB 可用。在 Magisk 中依次安装同一构建产出的主模块和追踪 Overlay，再重启一次。Overlay 单独安装，以便 Magisk 在使用 ReZygisk 时也能挂载系统追踪库。
-2. 安装脚本会在头显 `/data/adb/pico_index_bridge/token.txt` 生成 32 字节的共享密钥，以 64 个十六进制字符保存。用 ADB 读取该密钥和头显局域网 IP：
+1. Download and extract `PicoIndexBridge-v<version>.zip` from [Releases](https://github.com/WolalaQAQ/PicoIndexBridge/releases/latest).
+2. Close **SteamVR**, and connect your headset over USB or wireless ADB.
+3. Open PowerShell in the extracted folder and run:
 
 ```powershell
-adb shell "su -c 'cat /data/adb/pico_index_bridge/token.txt'"
-adb shell "ip -4 addr show wlan0"
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install-pico-index-bridge.ps1
 ```
 
-### 3. 生成 PC 配置并填入密钥
+The installer:
+- Copies `pib_daemon.exe`, `lh.dll`, and `pib_gui.exe` to `%LOCALAPPDATA%\PicoIndexBridge\app\` (preserving any existing `pib_config.json`).
+- Installs and registers `driver_pib_observer` with SteamVR via `vrpathreg.exe` (and automatically retires legacy `driver_picomixedvr` if present).
+- Flashes both headset Magisk modules (`PicoIndexBridge-magisk-v*.zip` and `PicoIndexBridge-tracking-magisk-v*.zip`), retires legacy `pico_mixedvr_standalone` if present, syncs the 64-hex shared key into `pib_config.json`, and reboots the headset once.
+- Creates a **PicoIndexBridge** Start Menu shortcut.
+
+After the headset reboots, launch **PicoIndexBridge** from the Start Menu (or run `%LOCALAPPDATA%\PicoIndexBridge\app\pib_gui.exe`).
+
+### Installer Options
+
+| Parameter | Purpose |
+|---|---|
+| `-Action Status` | Show PC install status, SteamVR observer registration, and headset module state |
+| `-Action Uninstall` | Unregister `driver_pib_observer`, remove PC binaries (keeps `pib_config.json` unless `-PurgeConfig`), and mark headset modules for removal |
+| `-PcOnly` / `-HeadsetOnly` | Update only the PC side or only the headset Magisk modules |
+| `-NoReboot` | Skip the automatic headset reboot after flashing |
+| `-Adb <path>` / `-Serial <id>` | Specify `adb.exe` or target device when multiple ADB transports are connected |
+| `-HeadsetIp <ip>` | Override the headset LAN IP stored in a newly generated `pib_config.json` |
+| `-StartGui` | Launch `pib_gui.exe` right after installation finishes |
+
+> [!TIP]
+> For seamless SteamVR → PICO OS handoff, disable SteamVR's **"Turn off controllers when SteamVR exits"** setting (`power.powerOffOnExit: false`, or `LH_NO_POWER_OFF_ON_EXIT=1` with OpenHouse). `pib_daemon` will then power off only body trackers on SteamVR exit while keeping your head tracker and Knuckles awake.
+
+## Controls & Hot-Switching
+
+### In PICO Native OS (SteamVR Stopped)
+
+| Valve Index Input | PICO Native Action |
+|---|---|
+| Trigger / Grip / Thumbstick / A, B | Mapped directly to PICO controller buttons, axes, and touches |
+| Left System (single press) | PICO Left Menu (three-line button) |
+| Right System (single press) | PICO Left Menu (convenience mirror) |
+| System (short / long press on Home hand) | PICO Home menu / Recenter |
+| Pick up Knuckles (touch trackpad + move) | Switch from hand tracking or PICO controllers to Knuckles |
+| Put down Knuckles (release trackpad + still 1 s) | Release virtual Knuckles for instant PICO hand tracking |
+
+### In SteamVR (Streaming-App Agnostic)
+
+| Valve Index Shortcut | Action |
+|---|---|
+| **Left Trigger + Left Trackpad** (single press) | PICO Left Menu (opens streaming client menu, e.g. Virtual Desktop menu) |
+| **Left Trigger + Left Trackpad** (double press) | Toggle streaming client VR ↔ Desktop view |
+| **Right Trigger + Right Trackpad** (short press) | Open PICO system menu with live Knuckles laser pointer |
+| **Right Trigger + Right Trackpad** (hold ≥ 0.7 s) | PICO Home recenter |
+| **Left Thumbstick Click + Right Thumbstick Click** (`L3 + R3`) | Toggle streaming performance overlay |
+| **Both Left & Right Trigger + Trackpad** | Exit client-menu controller takeover immediately |
+
+> [!NOTE]
+> After powering on each Knuckles controller in SteamVR, touch and release its trackpad once so the observer confirms the released state before the 1-second putdown timer can switch to optical hand tracking.
+
+## Configuration
+
+`pib_config.json` sits next to `pib_daemon.exe` (`%LOCALAPPDATA%\PicoIndexBridge\app\pib_config.json`) and auto-merges discovered `OVRLighthouseManager`, `SpaceSync`, and Steam Lighthouse roles when fields are omitted.
+
+| Key | Default | Description |
+|---|---|---|
+| `token_hex` | *(synced)* | 64-character hex HMAC-SHA256 key matching `/data/adb/pico_index_bridge/token.txt` |
+| `headset_ip` | `""` | Target headset IP; empty uses LAN discovery broadcast |
+| `headset_port` | `29755` | Authenticated UDP port on the headset |
+| `status_port` | `29756` | Loopback HTTP status API port (`0` disables) |
+| `suppress_hand_tracking` | `false` | Pause `pvrtracking` while virtual controllers are active in PICO native OS (default `false` gives instant 1 s hand switching without SNPE cold reload) |
+| `steamvr_suppress_hand_tracking` | `true` | Pause `pvrtracking` during active Knuckles gameplay in SteamVR and restore automatically 1 s after putting Knuckles down |
+| `auto_release_for_hand_tracking` | `true` | Release virtual Knuckles on putdown so PICO hand tracking takes over |
+| `knuckles_putdown_sec` | `1.0` | Stationary untouched duration (seconds) before switching to hand tracking |
+| `enable_ble_power` | `true` | Control HTC 1.0 / Valve 2.0 base stations via Windows BLE |
+| `no_pose_grace_sec` | `60` | Grace period after losing HMD 6DoF before dropping PICO base-station demand |
+| `bs_sleep_grace_sec` | `180` | Delay before sleeping base stations after all VR consumers stop |
+| `head_tracker_idle_off_sec` | `120` | Idle timeout before powering off the head-mounted tracker |
+| `controller_idle_off_sec` | `300` | Idle timeout before powering off Knuckles (`0` disables) |
+| `power_off_body_trackers_on_steamvr_exit` | `true` | Power off non-allowlisted body trackers when SteamVR exits |
+| `send_hz` | `120` | PC → headset controller frame rate (30–250 Hz) |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph PC["Windows x64 PC"]
+        GUI["pib_gui.exe<br/>.NET 10 Tray Panel"]
+        DAEMON["pib_daemon.exe + lh.dll<br/>liblh · Follow-SLAM · BLE · OpenVR Relay"]
+        OBS["driver_pib_observer.dll<br/>Read-only SteamVR Observer"]
+        GUI <-->|"HTTP 127.0.0.1:29756"| DAEMON
+        OBS -->|"Shared Memory<br/>SteamVrInput.v1"| DAEMON
+    end
+
+    subgraph Headset["PICO 4 Pro (Magisk + ReZygisk, SELinux Enforcing)"]
+        HOOK["libpib_hook.so<br/>openxr_runtime Layer-2 Hook"]
+        TP["libpib_tracking_proxy.so<br/>Tracking Overlay Ring"]
+        UI["libpib_xrshell / vrshell / settings<br/>3D Knuckles & Battery UI"]
+        COMP["pib_companion (root)<br/>127.0.0.1:29756 · 3 s lease"]
+        HOOK --> TP
+        HOOK --> UI
+        HOOK <-->|"Loopback UDP"| COMP
+    end
+
+    DAEMON <-->|"HMAC-SHA256 LAN UDP :29755"| HOOK
+```
+
+- **Two Magisk modules**: `pico_index_bridge` carries the Zygisk injector, runtime payloads, 3D assets, and `pib_companion`; `pico_index_bridge_tracking` is a Zygisk-free Magic Mount overlay for `libpvrtrackingservice.so` so Magisk mounts it reliably even when ReZygisk is used with built-in Zygisk disabled. Both modules include fail-safe boot guards that fall back to stock if a startup check fails.
+- **Strict fail-safe leases**: Controller injection uses a 2-second lease and hand-tracking suppression uses a 2–3 second lease. Stopping the PC daemon or losing Wi-Fi disconnects virtual controllers and restores hand tracking automatically.
+
+## Build from Source
+
+### Prerequisites
+- Visual Studio 2022 (MSVC x64 C++20), CMake 3.22+, Ninja
+- [vcpkg](https://github.com/microsoft/vcpkg) with `ceres[core,schur]`, `eigen3`, `hidapi`, `nlohmann-json`, `zlib` installed for `x64-windows-static-avx2` (using OpenHouse's overlay triplet)
+- Checkouts of [`YusufOzmen01/openhouse`](https://github.com/YusufOzmen01/openhouse) (`OPENHOUSE_DIR`) and [`ValveSoftware/openvr`](https://github.com/ValveSoftware/openvr) (`PIB_OPENVR_DIR`)
+- .NET 10 SDK (for `pib_gui.exe`)
+- JDK 17 + Android SDK (`ndk;26.1.10909125`, `cmake;3.22.1`, `platforms;android-35`, `build-tools;35.0.0`)
+
+### Commands
 
 ```powershell
-.\pc\build\pib_daemon.exe --init-config .\pib_config.json
+# 1. Build & test PC daemon, driver_pib_observer, and unit tests
+cmd /c pc\build_pc.cmd
+
+# 2. Build & self-test PC tray GUI
+pwsh -NoProfile -File pc\gui\build_gui.ps1 -Test
+
+# 3. Build headset ARM64 Magisk modules
+pwsh -NoProfile -File headset\build_headset.ps1
+
+# 4. Pack release ZIP + SHA256SUMS.txt
+pwsh -NoProfile -File tools\pack-release.ps1 -OutputPath artifacts\release
 ```
 
-打开生成的 `pib_config.json`，填入 `token_hex`（与头显 `token.txt` 一致）；若局域网路由器隔离广播，可同时填写 `headset_ip`。
+## License & Notices
 
-### 4. 配置 SteamVR 退出行为（用于无缝交接）
-
-为了在退出 SteamVR 时由 `pib_daemon` 选择性只关闭腰腿 Tracker 而不把头戴 Tracker 和指虎一并关机，请在 SteamVR 设置中关闭「退出 SteamVR 时关闭控制器」（或为 `openhouse` 设置环境变量 `LH_NO_POWER_OFF_ON_EXIT=1`），并在 `OVR Lighthouse Manager` 中暂停自动休眠，将基站电源统一交由 `pib_daemon` 的引用计数状态机管理。
-
-### 5. 启动守护程序与按阶段验证
-
-```powershell
-# 第一阶段可先加 --no-ble 手动确认追踪与按键，稳定后去掉 --no-ble 启用全自动基站唤醒/休眠
-.\pc\build\pib_daemon.exe --config .\pib_config.json
-```
-
-推荐按顺序验证：
-1. **常驻待机**：不打开指虎，确认基站保持休眠，头显手势追踪与原装 PICO 手柄完全不受影响。
-2. **开机接管**：打开双 Index 指虎与头戴 Tracker，观察基站自动唤醒、对齐残差收敛至毫米级，并确认系统射线及下表中的按键响应正常。
-3. **无双影进入 SteamVR**：用指虎打开 Virtual Desktop 并启动 SteamVR，确认 `pib_daemon` 日志打印释放 HID，SteamVR 内正常进入 `openhouse` + `SpaceSync` 且无双控制器冲突。
-4. **退出 SteamVR 返回原生系统**：关闭 SteamVR，确认腰腿身体 Tracker 自动关机，头戴 Tracker 与指虎保持在线并恢复 PICO 系统操控。
-5. **先开设备再戴头显**：指虎或头戴 Tracker 新上线，或已在线设备产生新的按键或动作时，可以预唤醒基站。头显尚未取得位姿时，预唤醒不会启用虚拟手柄；若没有新的活动，基站在 `bs_sleep_grace_sec`（默认 180 秒）后休眠。
-6. **结束后自动收尾**：SteamVR 未运行时，头显连续无有效位姿达到 `no_pose_grace_sec`（默认 60 秒）后，基站进入 180 秒休眠倒计时，头戴 Tracker 进入自己的倒计时（默认 120 秒）。指虎独立按 `controller_idle_off_sec`（默认 300 秒）判断空闲。`[PWR]` 记录倒计时原因，`[BLE]` 记录逐站写入结果。
-
-守护进程的状态接口只监听本机回环地址。默认用 `GET http://127.0.0.1:29756/api/status` 查看状态；`pib_config.json` 中的 `status_port` 可更改端口，设为 `0` 可禁用接口。
-
-### Windows 托盘状态面板
-
-启动 `pc\build\pib_gui.exe` 后，从系统托盘打开面板即可查看头显、指虎、基站和最近的日志。关闭面板只会隐藏窗口，不会停止守护进程。安装与构建方法见[托盘界面说明](pc/gui/README.md)。
-
-### 键位映射与常用调优
-
-以下映射需要 PC 守护程序和头显模块都更新。
-
-| Valve Index 指虎 | PICO 4 Pro 原生系统映射 |
-| --- | --- |
-| 扳机（模拟 + 点击） | 确认 / 射线点击 |
-| 握持压力（Grip） | 侧键握持；仅使用背部压力，不靠手指弯曲 |
-| 摇杆（X/Y + 按下） | 页面滚动 / 摇杆点击 |
-| A / B（左为 X / Y） | 确认 / 返回等常规按键 |
-| 单独按压或轻触触控板 | 不触发 Home |
-| 同一只手握紧 Grip 并用力按住触控板 | 约 200 ms 后开始持续按住 Home；保持到原生重置视角圆环完成 |
-| 左、右 System 键 | 单击打开三横线菜单（松开后等 320 ms），双击打开 Home，长按保留给指虎关机；不绑定截图键 |
-
-如需微调激光射线俯仰角或握持偏移，直接修改 `pib_config.json` 中的 `left_aim_offset`、`right_aim_offset`（默认 `pitch_deg: -35.0`）并重启 `pib_daemon.exe`。
-
-### 紧急回退
-
-追踪服务未通过启动健康检查时，下次启动会跳过 Overlay，使用原厂追踪库。若要手动恢复原厂追踪库，在 Magisk 禁用 **PicoIndexBridge Tracking Overlay** 后重启。若要同时停用 OpenXR Runtime 和 Shell 注入，则两个模块都禁用：
-
-```sh
-adb shell "su -c 'touch /data/adb/modules/pico_index_bridge_tracking/disable /data/adb/modules/pico_index_bridge/disable'"
-```
+Released under the [MIT License](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for licenses and attributions of OpenHouse (`liblh`), OpenVR SDK headers, ShadowHook, Zygisk API, and controller assets.

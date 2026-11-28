@@ -10,3 +10,4 @@ pib_config.json
 *.ilk
 /lessons.md
 __pycache__/
+artifacts/

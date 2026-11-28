@@ -1,17 +1,39 @@
 param(
-    [switch]$Clean
+    [switch]$Clean,
+    [string]$SdkRoot,
+    [string]$JdkRoot
 )
 $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $AndroidCache = Join-Path $env:USERPROFILE ".cache\pico-android"
-$Ndk = "$AndroidCache\sdk\ndk\26.1.10909125"
+
+if (-not $SdkRoot) { $SdkRoot = $env:ANDROID_SDK_ROOT }
+if (-not $SdkRoot) { $SdkRoot = $env:ANDROID_HOME }
+if (-not $SdkRoot) { $SdkRoot = "$AndroidCache\sdk" }
+
+if (-not $JdkRoot) { $JdkRoot = $env:JAVA_HOME }
+if (-not $JdkRoot -or -not (Test-Path "$JdkRoot\bin\javac.exe")) {
+    $JdkRoot = "$AndroidCache\jdk-17.0.20.1+1"
+}
+
+$Ndk = "$SdkRoot\ndk\26.1.10909125"
 $Toolchain = "$Ndk\build\cmake\android.toolchain.cmake"
-$Cmake = "$AndroidCache\sdk\cmake\3.22.1\bin\cmake.exe"
-$Ninja = "$AndroidCache\sdk\cmake\3.22.1\bin\ninja.exe"
-$Jdk = "$AndroidCache\jdk-17.0.20.1+1"
-$AndroidJar = "$AndroidCache\sdk\platforms\android-35\android.jar"
-$D8 = "$AndroidCache\sdk\build-tools\35.0.0\d8.bat"
+$Cmake = "$SdkRoot\cmake\3.22.1\bin\cmake.exe"
+$Ninja = "$SdkRoot\cmake\3.22.1\bin\ninja.exe"
+$AndroidJar = "$SdkRoot\platforms\android-35\android.jar"
+$D8 = "$SdkRoot\build-tools\35.0.0\d8.bat"
+
+foreach ($req in @($Toolchain, $Cmake, $Ninja, "$JdkRoot\bin\javac.exe", $AndroidJar, $D8)) {
+    if (-not (Test-Path -LiteralPath $req)) {
+        throw "Missing required Android build input: $req"
+    }
+}
+
+$ModuleProp = Get-Content -LiteralPath "$Root\module\module.prop" -Raw -Encoding UTF8
+$VersionMatch = [regex]::Match($ModuleProp, '(?m)^version=(.+)$')
+$VersionTag = if ($VersionMatch.Success) { $VersionMatch.Groups[1].Value.Trim() } else { "v1.0.0" }
+if (-not $VersionTag.StartsWith("v")) { $VersionTag = "v$VersionTag" }
 
 $BuildDir = "$Root\build"
 $DistDir = "$Root\dist"
@@ -36,6 +58,28 @@ function Invoke-CmakeAndroid($Name, $SrcDir, $ExtraArgs) {
     if ($LASTEXITCODE -ne 0) { throw "CMake build failed for $Name" }
 }
 
+function New-PosixZip([string]$SourceDir, [string]$ZipPath) {
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    if (Test-Path -LiteralPath $ZipPath) { Remove-Item -LiteralPath $ZipPath -Force }
+    $srcFull = [IO.Path]::GetFullPath($SourceDir).TrimEnd('\', '/')
+    $fs = [IO.File]::Open($ZipPath, [IO.FileMode]::CreateNew)
+    try {
+        $archive = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create, $false)
+        try {
+            foreach ($file in (Get-ChildItem -LiteralPath $srcFull -Recurse -File | Sort-Object FullName)) {
+                $rel = $file.FullName.Substring($srcFull.Length + 1).Replace('\', '/')
+                $entry = $archive.CreateEntry($rel, [System.IO.Compression.CompressionLevel]::Optimal)
+                $inStream = [IO.File]::OpenRead($file.FullName)
+                try {
+                    $outStream = $entry.Open()
+                    try { $inStream.CopyTo($outStream) } finally { $outStream.Dispose() }
+                } finally { $inStream.Dispose() }
+            }
+        } finally { $archive.Dispose() }
+    } finally { $fs.Dispose() }
+}
+
 Invoke-CmakeAndroid "zygisk"    "$Root\zygisk"    @("-DANDROID_STL=none")
 Invoke-CmakeAndroid "hook"      "$Root\hook"      @("-DANDROID_STL=c++_static")
 Invoke-CmakeAndroid "xrshell"   "$Root\xrshell"   @("-DANDROID_STL=c++_static")
@@ -50,12 +94,12 @@ $JavaBuild = "$BuildDir\java"
 $ClassesDir = "$JavaBuild\classes"
 $DexDir = "$JavaBuild\dex"
 New-Item -ItemType Directory -Force -Path $ClassesDir, $DexDir | Out-Null
-& "$Jdk\bin\javac.exe" --release 8 -cp $AndroidJar -d $ClassesDir "$Root\java\org\pib\TrackingControl.java"
+& "$JdkRoot\bin\javac.exe" --release 8 -cp $AndroidJar -d $ClassesDir "$Root\java\org\pib\TrackingControl.java"
 if ($LASTEXITCODE -ne 0) { throw "javac TrackingControl failed" }
-$env:JAVA_HOME = $Jdk
+$env:JAVA_HOME = $JdkRoot
 & cmd /c "`"$D8`" --min-api 29 --output `"$DexDir`" `"$ClassesDir\org\pib\TrackingControl.class`""
 if ($LASTEXITCODE -ne 0) { throw "d8 TrackingControl failed" }
-& "$Jdk\bin\jar.exe" cf "$JavaBuild\tracking_control.jar" -C $DexDir classes.dex
+& "$JdkRoot\bin\jar.exe" cf "$JavaBuild\tracking_control.jar" -C $DexDir classes.dex
 if ($LASTEXITCODE -ne 0) { throw "jar TrackingControl failed" }
 
 # 2. Build SettingsUiHelper raw DEX for InMemoryDexClassLoader
@@ -65,7 +109,7 @@ $UiDexDir = "$JavaBuild\ui_dex"
 if (Test-Path $UiClasses) { Remove-Item -Recurse -Force $UiClasses }
 if (Test-Path $UiDexDir) { Remove-Item -Recurse -Force $UiDexDir }
 New-Item -ItemType Directory -Force -Path $UiClasses, $UiDexDir | Out-Null
-& "$Jdk\bin\javac.exe" --release 8 -cp $AndroidJar -d $UiClasses "$Root\java\org\pib\SettingsUiHelper.java"
+& "$JdkRoot\bin\javac.exe" --release 8 -cp $AndroidJar -d $UiClasses "$Root\java\org\pib\SettingsUiHelper.java"
 if ($LASTEXITCODE -ne 0) { throw "javac SettingsUiHelper failed" }
 $UiClassFiles = Get-ChildItem -Path $UiClasses -Recurse -Filter "*.class" | ForEach-Object { $_.FullName }
 $UiClassArgs = ($UiClassFiles | ForEach-Object { "`"$_`"" }) -join " "
@@ -94,17 +138,17 @@ Copy-Item "$JavaBuild\pib_settings_ui.dex" "$StageDir\payload\pib_settings_ui.de
 Copy-Item "$BuildDir\companion\pib_companion" "$StageDir\bin\pib_companion"
 Copy-Item "$JavaBuild\tracking_control.jar" "$StageDir\bin\tracking_control.jar"
 
-# Bundle Knuckles 3D mesh/shader/texture & Settings UI icons if generated
+# Bundle Knuckles 3D mesh/shader/texture & Settings UI icons
 $AssetsDir = "$Root\assets"
 if (Test-Path "$AssetsDir\xrshell_assets") {
     Copy-Item -Recurse -Force "$AssetsDir\xrshell_assets" "$StageDir\payload\xrshell_assets"
 } else {
-    Write-Warning "xrshell_assets not found under $AssetsDir; run tools/build_knuckles_assets.py first!"
+    throw "Missing xrshell_assets under $AssetsDir; run tools/build_knuckles_assets.py"
 }
 if (Test-Path "$AssetsDir\settings_icons") {
     Copy-Item -Recurse -Force "$AssetsDir\settings_icons" "$StageDir\payload\settings_icons"
 } else {
-    Write-Warning "settings_icons not found under $AssetsDir; run tools/build_knuckles_assets.py first!"
+    throw "Missing settings_icons under $AssetsDir; run tools/build_knuckles_assets.py"
 }
 New-Item -ItemType Directory -Force -Path "$StageDir\payload\vrshell_assets" | Out-Null
 foreach ($name in @("knuckles_unity_l.pibmesh", "knuckles_unity_r.pibmesh", "knuckles_unity_albedo.png")) {
@@ -115,16 +159,15 @@ foreach ($name in @("knuckles_unity_l.pibmesh", "knuckles_unity_r.pibmesh", "knu
 }
 
 # Normalize shell scripts to LF line endings (critical for Android /system/bin/sh!)
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 foreach ($sh in @("customize.sh", "post-fs-data.sh", "service.sh", "sepolicy.rule", "module.prop", "config\bridge.conf")) {
     $p = Join-Path $StageDir $sh
     $txt = [System.IO.File]::ReadAllText($p) -replace "`r`n", "`n"
-    [System.IO.File]::WriteAllText($p, $txt, (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllText($p, $txt, $utf8NoBom)
 }
 
-$ZipPath = "$DistDir\PicoIndexBridge-magisk-v1.0.0.zip"
-if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-[System.IO.Compression.ZipFile]::CreateFromDirectory($StageDir, $ZipPath)
+$ZipPath = "$DistDir\PicoIndexBridge-magisk-$VersionTag.zip"
+New-PosixZip -SourceDir $StageDir -ZipPath $ZipPath
 
 # Magisk ignores Zygisk modules when built-in Zygisk is off, even if ReZygisk
 # runs their scripts. Keep the Magic Mount consumer free of a zygisk directory.
@@ -132,13 +175,12 @@ if (Test-Path $TrackingStage) { Remove-Item -Recurse -Force $TrackingStage }
 New-Item -ItemType Directory -Path $TrackingStage | Out-Null
 foreach ($name in @("module.prop", "customize.sh", "post-fs-data.sh", "service.sh")) {
     $txt = [System.IO.File]::ReadAllText("$Root\module\tracking\$name") -replace "`r`n", "`n"
-    [System.IO.File]::WriteAllText("$TrackingStage\$name", $txt, (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllText("$TrackingStage\$name", $txt, $utf8NoBom)
 }
-$TrackingZip = "$DistDir\PicoIndexBridge-tracking-magisk-v1.0.0.zip"
-if (Test-Path $TrackingZip) { Remove-Item -Force $TrackingZip }
-[System.IO.Compression.ZipFile]::CreateFromDirectory($TrackingStage, $TrackingZip)
+$TrackingZip = "$DistDir\PicoIndexBridge-tracking-magisk-$VersionTag.zip"
+New-PosixZip -SourceDir $TrackingStage -ZipPath $TrackingZip
 
 Write-Host "SUCCESS: Built Magisk module at $ZipPath"
 Write-Host "SUCCESS: Built companion tracking overlay at $TrackingZip"
-Get-Item "$StageDir\zygisk\arm64-v8a.so", "$StageDir\payload\libpib_hook.so", "$StageDir\payload\libpib_xrshell.so", "$StageDir\payload\libpib_settings.so", "$StageDir\payload\libpib_vrshell.so", "$StageDir\payload\libpib_tracking_proxy.so", "$StageDir\payload\pib_settings_ui.dex", "$StageDir\bin\pib_companion", "$StageDir\bin\tracking_control.jar", $ZipPath |
+Get-Item "$StageDir\zygisk\arm64-v8a.so", "$StageDir\payload\libpib_hook.so", "$StageDir\payload\libpib_xrshell.so", "$StageDir\payload\libpib_settings.so", "$StageDir\payload\libpib_vrshell.so", "$StageDir\payload\libpib_tracking_proxy.so", "$StageDir\payload\pib_settings_ui.dex", "$StageDir\bin\pib_companion", "$StageDir\bin\tracking_control.jar", $ZipPath, $TrackingZip |
     Select-Object Name, Length | Format-Table -AutoSize

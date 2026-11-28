@@ -93,7 +93,7 @@ typedef char pib_check_input_rbat[(offsetof(pxrControllerInputData_, right_batte
 typedef char pib_check_posef_size[(sizeof(pxrPosef_) == 56) ? 1 : -1];
 
 // ---- libtrackingclient.pxr.so six_dof (size 0x70 = 112 bytes) ----
-// DWARF-verified on PICO 4 Pro (PICO OS 5.13.7) and live-verified by HandProbe:
+// DWARF- and device-verified on PICO 4 Pro (PICO OS 5.13.7):
 // GetHeadTrackingData(client, 0, &out, 0) returns +Y-up HMD SLAM pose in METERS
 // with PICO's getResetPos recenter offset already applied (same space as controllers).
 typedef struct {

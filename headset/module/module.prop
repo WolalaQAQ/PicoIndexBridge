@@ -2,5 +2,5 @@ id=pico_index_bridge
 name=PicoIndexBridge
 version=v1.0.0
 versionCode=100
-author=PicoFacialDataExtractor
+author=WolalaQAQ
 description=Valve Index Knuckles native OS controller bridge for PICO 4 Pro (PICO OS 5.13.7, Layer 2 OpenXR runtime hook + fail-safe companion).
