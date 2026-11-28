@@ -61,6 +61,8 @@ extern "C" {
 #define PIB_STATUS_COMPANION_SUPPRESS (1u << 5)
 #define PIB_STATUS_CTRL_SHM_OK        (1u << 6)
 #define PIB_STATUS_PHYS_USER_ACTIVE  (1u << 7) /* Raw physical PICO button, trigger, grip or stick is active */
+#define PIB_STATUS_SYSTEM_UI_FOCUSED (1u << 8) /* Focused XR client is PICO system UI */
+#define PIB_STATUS_FOCUS_KNOWN       (1u << 9) /* Authoritative XR focus owner observed */
 
 #pragma pack(push, 1)
 

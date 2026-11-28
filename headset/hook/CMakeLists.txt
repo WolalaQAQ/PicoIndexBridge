@@ -30,6 +30,7 @@ add_library(pib_hook SHARED
     $<TARGET_OBJECTS:shadowhook_obj>
     src/virtual_state.cpp
     src/controller_shm.cpp
+    src/focus_tracker.cpp
     src/hook_main.cpp)
 set_target_properties(pib_hook PROPERTIES
     CXX_STANDARD 17

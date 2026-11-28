@@ -176,7 +176,6 @@ static bool apply_restore(const char* reason) {
         if (had_session) LOGI("RESTORE %s: no PIB pause", reason);
         return true;
     }
-    g_stop_submitted = false;
     LOGI("RESTORE %s: checking PIB pause", reason);
     int state = tracking_state();
     if (state == HAND_STARTING || state == HAND_STOPPING) {
@@ -184,6 +183,7 @@ static bool apply_restore(const char* reason) {
         state = tracking_state();
     }
     if (state == HAND_STARTED) {
+        g_stop_submitted = false;
         LOGI("RESTORE %s: already running", reason);
         return true;
     }
@@ -192,9 +192,10 @@ static bool apply_restore(const char* reason) {
         return false;
     }
     for (int attempt = 1; attempt <= 2; ++attempt) {
-        // An external OFF (e.g. VD's Index mode) wins over the old baseline.
+        // A confirmed external OFF wins over the old baseline.
         const int enabled = tracking_enabled();
         if (enabled != 1) {
+            if (enabled == 0) g_stop_submitted = false;
             LOGI("RESTORE %s: current enabled=%d, no start", reason, enabled);
             return enabled == 0;
         }
@@ -203,7 +204,10 @@ static bool apply_restore(const char* reason) {
         usleep(PIB_SETTLE_US);
         state = tracking_state();
         LOGI("RESTORE %s: attempt=%d submitted=%d state=%d", reason, attempt, submitted, state);
-        if (state == HAND_STARTED) return true;
+        if (state == HAND_STARTED) {
+            g_stop_submitted = false;
+            return true;
+        }
     }
     LOGW("RESTORE %s: start not confirmed", reason);
     return false;

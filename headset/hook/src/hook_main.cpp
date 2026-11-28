@@ -3,7 +3,7 @@
 // Safe boot behavior:
 //   - pib_hook_init() returns immediately and spawns a detached background thread.
 //   - Worker waits for sys.boot_completed=1 AND libpxrinputmanager.so to be mapped.
-//   - Hooks ONLY the exported C ABI of libpxrinputmanager.so via ShadowHook 2.0.1.
+//   - Hooks exported input and optional focus notification functions via ShadowHook.
 //   - Deliberate native input releases the virtual lease.
 //   - Strict 2s lease expiry automatically disconnects virtual controllers if PC stops or Wi-Fi drops.
 //   - Reads live HMD SLAM pose from libtrackingclient.pxr.so and streams to PC over authenticated UDP.
@@ -42,6 +42,7 @@
 #include "pib/live_pose.h"
 #include "pico_abi.h"
 #include "controller_shm.h"
+#include "focus_tracker.h"
 #include "virtual_state.h"
 
 #define TAG "pib-hook"
@@ -784,6 +785,23 @@ bool install_hook(void* im_handle, const char* sym, void* proxy, void** orig_out
     return true;
 }
 
+pib::SystemFocusTracker g_focus_tracker;
+std::mutex g_focus_mutex;
+using SendMessageFn = void (*)(const char*, int, const char*, int, const char*);
+SendMessageFn g_orig_send_message = nullptr;
+
+// 5.13.7: runtime +0x69a80 passes the focus owner in x2 and its state in w3.
+void proxy_send_message(const char* action, int code, const char* value1, int state, const char* value3) {
+    {
+        std::lock_guard<std::mutex> lock(g_focus_mutex);
+        if (g_focus_tracker.ObserveAppStateChange(action, value1, state)) {
+            LOGI("XR focus: owner=%s system_ui=%d", g_focus_tracker.focus_known() ?
+                 g_focus_tracker.focused_pkg() : "(unknown)", g_focus_tracker.system_ui_focused());
+        }
+    }
+    g_orig_send_message(action, code, value1, state, value3);
+}
+
 void send_hmd_pose_to_pc(const struct sockaddr_in& peer, uint64_t now_ms) {
     if (g_udp_fd < 0 || !g_key_valid) return;
     PibHmdPosePacket pkt {};
@@ -804,6 +822,10 @@ void send_hmd_pose_to_pc(const struct sockaddr_in& peer, uint64_t now_ms) {
     bool pl = g_orig_GetConnectState ? (g_orig_GetConnectState(0) == 1) : false;
     bool pr = g_orig_GetConnectState ? (g_orig_GetConnectState(1) == 1) : false;
     pkt.status_flags = g_status_flags.load(std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(g_focus_mutex);
+        pkt.status_flags |= g_focus_tracker.StatusFlags();
+    }
     bool poll_physical;
     {
         std::lock_guard<std::mutex> lk(g_state_mtx);
@@ -895,6 +917,12 @@ void* worker_thread(void*) {
         return nullptr;
     }
     g_status_flags.fetch_or(PIB_STATUS_HOOK_READY);
+    void* notification = xdl_open("libpxrnotification.pxr.so", XDL_DEFAULT);
+    if (!notification || !install_hook(notification, "sendMessage", reinterpret_cast<void*>(proxy_send_message),
+                                       reinterpret_cast<void**>(&g_orig_send_message))) {
+        LOGW("XR focus notifications unavailable; continuing with manual shortcuts");
+    }
+    if (notification) xdl_close(notification);
 
     recover_existing_callbacks(im);
     xdl_close(im);
