@@ -17,6 +17,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <vector>
 #include <nlohmann/json.hpp>
@@ -840,63 +841,50 @@ void TestArbitrationPrewakeAndAlignment() {
 void TestKnucklesHandContactAndMotion() {
     pib::ControllerPowerActivity activity;
     pib::LighthouseControllerSample sample{};
-    sample.connected = true;
-    EXPECT_TRUE(!activity.UpdateHandSwitch(sample, 1.0, true).putdown_ready); // no input report yet
+    sample.connected = sample.tracking_valid = true;
     sample.input_known = true;
     const auto state = [&] { return activity.UpdateHandSwitch(sample, 1.0, true); };
-    EXPECT_TRUE(state().putdown_ready && !state().hand_held);
-    sample.trigger = 0.10f;
-    sample.grip_force = 0.08f;
-    sample.trackpad_force = 0.10f;
-    sample.stick_x = 0.15f;
-    sample.finger_curl = {1.0f, 0.70f, 0.70f, 0.70f};
-    EXPECT_TRUE(!state().hand_held); // thresholds are strict
-    sample.trigger = 0.101f;
-    EXPECT_TRUE(state().hand_held && state().pickup_mask != 0);
-    sample.trigger = 0;
-    sample.grip_force = 0.081f;
-    EXPECT_TRUE(state().hand_held && state().pickup_mask != 0);
-    sample.grip_force = 0;
-    sample.trackpad_force = 0.101f;
-    EXPECT_TRUE(state().hand_held && state().pickup_mask == 0);
-    sample.trackpad_force = 0;
-    sample.stick_y = 0.04f;
-    EXPECT_TRUE(state().hand_held && state().pickup_mask == 0);
-    sample.stick_x = sample.stick_y = 0;
-    // Resting strap/desk capacitance can pin 1-2 grip channels without a hand present.
-    sample.finger_curl = {0.0f, 0.49f, 0.71f, 0.0f};
-    EXPECT_TRUE(!state().hand_held && state().putdown_ready);
-    sample.finger_curl = {0.0f, 1.0f, 1.0f, 0.0f};
-    EXPECT_TRUE(!state().hand_held && state().putdown_ready);
-    sample.finger_curl = {0.0f, 0.71f, 0.70f, 0.70f};
-    EXPECT_TRUE(state().hand_held && !state().putdown_ready && state().pickup_mask == 0);
-    sample.finger_curl = {};
-    sample.system_touch = true;
-    EXPECT_TRUE(state().hand_held && !state().putdown_ready);
-    sample.system_touch = false;
-
-    sample.lin_vel = {0.05, 0, 0};
+    EXPECT_TRUE(!state().trackpad_known && !state().putdown_ready); // Other actions can be active.
+    sample.trackpad_touch_known = true;
+    sample.grip_force = sample.stick_x = sample.trigger = sample.trackpad_force = 1;
+    sample.finger_curl.fill(1);
+    sample.a_click = sample.b_touch = sample.system_touch = sample.grip_touch = true;
+    sample.a_touch = sample.trigger_touch = true;
+    sample.lin_vel.x = 0.04;
+    sample.ang_vel.y = 0.40;
+    EXPECT_TRUE(state().stationary && state().putdown_ready && !state().pickup_ready);
+    sample.lin_vel.x = 0.04001;
     EXPECT_TRUE(!state().putdown_ready);
-    sample.lin_vel = {0, 0, 0};
-    sample.ang_vel = {0, 0.15, 0};
+    sample.lin_vel.x = 0;
+    sample.ang_vel.y = 0.40001;
     EXPECT_TRUE(!state().putdown_ready);
-    sample.ang_vel = {0, 0.26, 0};
-    EXPECT_TRUE(activity.UpdateHandSwitch(sample, 1.1, true).pickup_mask == 0);
-    EXPECT_TRUE(activity.UpdateHandSwitch(sample, 1.2, true).pickup_mask == 0); // desk bump
     sample.trackpad_touch = true;
-    EXPECT_TRUE(activity.UpdateHandSwitch(sample, 2.0, true).pickup_mask == 0);
-    EXPECT_TRUE(activity.UpdateHandSwitch(sample, 2.05, true).pickup_mask == 0);
-    EXPECT_TRUE(activity.UpdateHandSwitch(sample, 2.05, true).pickup_mask == 0); // same pose
-    EXPECT_TRUE(activity.UpdateHandSwitch(sample, 2.099, true).pickup_mask == 0);
-    EXPECT_TRUE(activity.UpdateHandSwitch(sample, 2.101, true).pickup_mask != 0);
-    EXPECT_TRUE(activity.UpdateHandSwitch(sample, 2.11, false).pickup_mask == 0);
-    EXPECT_TRUE(activity.UpdateHandSwitch(sample, 2.2, true).pickup_mask == 0);
-    EXPECT_TRUE(activity.UpdateHandSwitch(sample, 2.31, true).pickup_mask == 0); // pose gap
-    sample.a_click = true;
-    EXPECT_TRUE(activity.UpdateHandSwitch(sample, 2.32, false).pickup_mask != 0); // wakes without optics
+    sample.lin_vel.x = 0.02;
+    sample.ang_vel.y = 0.15;
+    EXPECT_TRUE(state().trackpad_touched && !state().moving && !state().putdown_ready);
+    sample.ang_vel.y = 0.15001;
+    EXPECT_TRUE(state().pickup_ready);
+    sample.ang_vel.y = 0;
+    sample.lin_vel.x = 0.02001;
+    EXPECT_TRUE(state().pickup_ready);
+    sample.trackpad_touch_known = false;
+    EXPECT_TRUE(state().moving && !state().trackpad_touched && !state().pickup_ready);
+    sample.trackpad_touch_known = true;
+    EXPECT_TRUE(!activity.UpdateHandSwitch(sample, 1.0, false).pickup_ready);
+    sample.ang_vel.z = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_TRUE(!state().pose_known && !state().moving && !state().stationary);
+    sample.ang_vel = {};
+    sample.tracking_valid = false;
+    EXPECT_TRUE(!state().pose_known && state().trackpad_touched);
+    sample.charging = true;
+    EXPECT_TRUE(!state().trackpad_known);
+    sample.charging = sample.connected = false;
+    EXPECT_TRUE(!state().trackpad_known);
 
 #ifdef PIB_WITH_LIBLH
     lh::ControllerInput openhouse{};
+    pib::CopyIndexInput(openhouse, sample);
+    EXPECT_TRUE(!sample.trackpad_touch_known);
     openhouse.hostTime = 3.0;
     openhouse.systemTouch = true;
     openhouse.fingerIndex = 0.30;
@@ -904,7 +892,7 @@ void TestKnucklesHandContactAndMotion() {
     openhouse.fingerRing = 0.10;
     openhouse.fingerPinky = 0.05;
     pib::CopyIndexInput(openhouse, sample);
-    EXPECT_TRUE((sample.input_known && sample.system_touch &&
+    EXPECT_TRUE((sample.input_known && sample.trackpad_touch_known && sample.system_touch &&
                  sample.finger_curl == std::array<float, 4>{0.30f, 0.20f, 0.10f, 0.05f}));
 #endif
 }
@@ -914,8 +902,12 @@ void TestKnucklesHandTrackingArbitration() {
     pib::ControllerArbiter arbiter;
     pib::ArbitrationInputs in{};
     in.headset_reachable = in.alignment_locked = true;
-    in.hands = {{{"left", true, true, 0, {true, false, 0}},
-                 {"right", true, true, 0, {false, true, 0}}}};
+    const pib::HandSwitchActivity resting{.trackpad_known = true, .pose_known = true,
+                                          .stationary = true, .putdown_ready = true};
+    const pib::HandSwitchActivity contact{.trackpad_known = true, .trackpad_touched = true};
+    const pib::HandSwitchActivity pickup{.trackpad_known = true, .trackpad_touched = true,
+                                         .pose_known = true, .moving = true, .pickup_ready = true};
+    in.hands = {{{"left", true, true, 0, contact}, {"right", true, true, 0, resting}}};
     const auto step = [&](uint64_t time) {
         in.now_ms = time;
         return arbiter.Evaluate(in);
@@ -924,14 +916,14 @@ void TestKnucklesHandTrackingArbitration() {
     EXPECT_TRUE(start.source == Source::Knuckles);
     in.knuckles_streaming = true;
     EXPECT_TRUE(step(15'000).source == Source::Knuckles); // motionless but held
-    in.hands[0].hand_switch = {false, true, 0};
+    in.hands[0].hand_switch = resting;
     EXPECT_TRUE(step(16'000).source == Source::Knuckles);
     in.hands[1].hand_switch = {};
     EXPECT_TRUE(step(17'499).source == Source::Knuckles); // unknown input interrupts putdown
-    in.hands[1].hand_switch = {false, true, 0};
+    in.hands[1].hand_switch = resting;
     EXPECT_TRUE(step(17'500).source == Source::Knuckles);
-    EXPECT_TRUE(step(18'999).source == Source::Knuckles);
-    const auto hands = step(19'000);
+    EXPECT_TRUE(step(18'499).source == Source::Knuckles);
+    const auto hands = step(18'500);
     EXPECT_TRUE(hands.source == Source::Hand && hands.ControllerFrameFlags() == 0);
     EXPECT_TRUE(std::string_view(hands.reason) == "knuckles_putdown" &&
                 std::string_view(pib::ControllerSourceName(hands.source)) == "hand");
@@ -955,11 +947,24 @@ void TestKnucklesHandTrackingArbitration() {
     in.hands[0].hand_switch = {};
     const auto bump = step(19'100);
     EXPECT_TRUE(bump.source == Source::Hand && !bump.prewake_knuckles);
-    in.hands[0].hand_switch.hand_held = true;
+    in.hands[0].hand_switch = contact;
+    in.hands[1].hand_switch = {.trackpad_known = true, .pose_known = true, .moving = true};
     const auto touched = step(19'200);
     EXPECT_TRUE(touched.source == Source::Hand && touched.prewake_knuckles);
     EXPECT_TRUE(step(19'250).source == Source::Hand);
-    in.hands[0].hand_switch.pickup_mask = 1u << 7;
+    in.hands[0].hand_switch = pickup;
+    // A real pickup can wait for alignment, but cannot grant a lease indefinitely.
+    auto warming = arbiter;
+    auto delayed = in;
+    delayed.alignment_locked = false;
+    EXPECT_TRUE(warming.Evaluate(delayed).source == Source::Hand);
+    delayed.hands[0].hand_switch = contact;
+    delayed.alignment_locked = true;
+    auto expired = warming;
+    delayed.now_ms += 29'999;
+    EXPECT_TRUE(warming.Evaluate(delayed).source == Source::Knuckles);
+    ++delayed.now_ms;
+    EXPECT_TRUE(expired.Evaluate(delayed).source == Source::Hand);
     const auto picked = step(19'301);
     EXPECT_TRUE(picked.source == Source::Knuckles && picked.ControllerFrameFlags() == start.ControllerFrameFlags());
     EXPECT_TRUE(std::string_view(picked.reason) == "knuckles_pickup");
@@ -968,16 +973,18 @@ void TestKnucklesHandTrackingArbitration() {
     EXPECT_TRUE(headset.ShouldSuppressHandTracking(19'301));
 
     in.knuckles_streaming = true;
-    in.hands[0].hand_switch = {false, true, 0};
+    in.hands[0].hand_switch = in.hands[1].hand_switch = resting;
     EXPECT_TRUE(step(20'000).source == Source::Knuckles);
     EXPECT_TRUE(step(21'500).source == Source::Hand);
     in.knuckles_streaming = false;
     in.hands[0].tracking_valid = false;
-    in.hands[0].hand_switch = {true, false, 1}; // input even while bases are asleep
+    in.hands[0].hand_switch = contact; // input even while bases are asleep
     const auto waking = step(22'000);
     EXPECT_TRUE(waking.source == Source::Hand && waking.prewake_knuckles);
     EXPECT_TRUE(step(32'001).source == Source::Hand); // the other hand's pose does not qualify
     in.hands[0].tracking_valid = true;
+    EXPECT_TRUE(step(32'500).source == Source::Hand); // contact alone still cannot pick up
+    in.hands[0].hand_switch = pickup;
     EXPECT_TRUE(step(33'000).source == Source::Knuckles);
 
     in.phys_pico_mask = 1;
@@ -995,12 +1002,59 @@ void TestKnucklesHandTrackingArbitration() {
     pib::ControllerArbiter disabled(cfg);
     in = {};
     in.headset_reachable = in.alignment_locked = in.knuckles_streaming = true;
-    in.hands[0] = {"left", true, true, 0, {false, true, 0}};
+    in.hands[0] = {"left", true, true, 0, resting};
     EXPECT_TRUE(disabled.Evaluate(in).source == Source::Knuckles);
     in.now_ms = 1500;
     EXPECT_TRUE(disabled.Evaluate(in).source == Source::Knuckles);
     in.now_ms = 15'000;
     EXPECT_TRUE(disabled.Evaluate(in).source == Source::Knuckles);
+}
+
+void TestPerHandSwitchTimers() {
+    using Source = pib::ControllerSource;
+    pib::HandSwitchPolicy policy;
+    pib::ControllerPowerActivity activity;
+    std::array<pib::LighthouseControllerSample, 2> samples{};
+    auto& left = samples[0];
+    auto& right = samples[1];
+    left.serial = "left";
+    right.serial = "right";
+    for (auto& sample : samples)
+        sample.connected = sample.trackpad_touch_known = sample.tracking_valid = true;
+    const auto tick = [&](uint64_t ms) {
+        std::array<pib::ArbitrationHand, 2> sides{};
+        for (size_t i = 0; i < sides.size(); ++i) {
+            const auto& s = samples[i];
+            sides[i] = {s.serial, s.connected, s.tracking_valid, 0, activity.UpdateHandSwitch(s, 0, true)};
+        }
+        return policy.Evaluate(ms, sides, 1000);
+    };
+    left.trackpad_touch = true;
+    right.lin_vel.x = 0.021;
+    EXPECT_TRUE(tick(0) == Source::None); // Cross-hand touch and motion.
+    left.ang_vel.y = 0.151;
+    EXPECT_TRUE(tick(1) == Source::Knuckles);
+    left.trackpad_touch = false;
+    EXPECT_TRUE(tick(10) == Source::Knuckles);
+    right.trackpad_touch_known = false;
+    EXPECT_TRUE(tick(1009) == Source::Knuckles);
+    right.trackpad_touch_known = true;
+    EXPECT_TRUE(tick(1010) == Source::Knuckles);
+    right.tracking_valid = false;
+    EXPECT_TRUE(tick(2009) == Source::Knuckles);
+    right.tracking_valid = true;
+    EXPECT_TRUE(tick(2010) == Source::Knuckles);
+    right.serial = "replacement";
+    EXPECT_TRUE(tick(3009) == Source::Knuckles);
+    EXPECT_TRUE(tick(4008) == Source::Knuckles);
+    EXPECT_TRUE(tick(4009) == Source::Hand);
+    left.connected = right.connected = false;
+    EXPECT_TRUE(tick(4010) == Source::None);
+    left.connected = true;
+    EXPECT_TRUE(tick(4020) == Source::None);
+    EXPECT_TRUE(tick(4000) == Source::None); // Clock rollback starts a new interval.
+    EXPECT_TRUE(tick(4999) == Source::None);
+    EXPECT_TRUE(tick(5000) == Source::Hand);
 }
 
 void TestHandTrackingPowerGrace() {
@@ -1485,7 +1539,7 @@ void TestIndexToPicoMappingAndConfigRoundTrip() {
     std::ofstream(tmp_path) << "{}";
     EXPECT_TRUE(pib::LoadBridgeConfig(tmp_path, loaded, &err));
     EXPECT_TRUE(loaded.no_pose_grace_sec == 60 && loaded.bs_sleep_grace_sec == 180 && loaded.status_port == 29756);
-    EXPECT_TRUE(loaded.auto_release_for_hand_tracking && loaded.knuckles_putdown_sec == 1.5);
+    EXPECT_TRUE(loaded.auto_release_for_hand_tracking && loaded.knuckles_putdown_sec == 1.0);
     std::ofstream(tmp_path) << R"({"hmd_no_pose_grace_sec":15,"no_pose_grace_sec":60,"bs_sleep_grace_sec":180})";
     EXPECT_TRUE(pib::LoadBridgeConfig(tmp_path, loaded, &err));
     EXPECT_TRUE(loaded.no_pose_grace_sec == 60 && loaded.bs_sleep_grace_sec == 180);
@@ -1880,6 +1934,66 @@ void TestOpenVrPose() {
 #endif
 }
 
+void TestSteamVrHmdCoast() {
+    pib::SteamVrHmdFreshness freshness;
+    pib::FollowSlamAligner aligner({.valid = true});
+    pib::Pose3 standing{}, slam{};
+    standing.p.y = slam.p.y = 1.6;
+    slam.p.x = 0.25;
+    const auto tick = [&](uint64_t ms, bool system_ui = false) {
+        const double t = ms / 1000.0;
+        const pib::OpenVrHmdSample hmd{true, true, t, standing};
+        const bool fresh = freshness.PushReference(aligner, ms, hmd, slam, true, system_ui);
+        aligner.UpdateFromHmd(slam, true, t);
+        return fresh;
+    };
+    EXPECT_TRUE(tick(0) && aligner.IsLocked());
+    EXPECT_TRUE(tick(150)); // Both devices stationary.
+    const auto before = aligner.TransformPose({}, {});
+    slam.q = pib::Quat::FromEulerDegYXZ(1, 0, 0);
+    EXPECT_TRUE(!tick(160));
+    slam.q = pib::Quat::Identity();
+    EXPECT_TRUE(!tick(170)); // Once frozen, returning the head to its origin doesn't thaw it.
+    const auto after = aligner.TransformPose({}, {});
+    EXPECT_TRUE(aligner.IsLocked() && aligner.Stats().coast_frames == 2);
+    EXPECT_NEAR((after.p - before.p).norm(), 0, 1e-12);
+    EXPECT_NEAR(pib::Quat::AngleRad(after.q, before.q), 0, 1e-12);
+    standing.p.z = slam.p.z = 0.1;
+    EXPECT_TRUE(tick(180, true));
+    EXPECT_TRUE(!tick(185, true)); // A duplicate while the menu has focus.
+    slam.p.x += 0.003;
+    EXPECT_TRUE(!tick(280));
+    standing.p.x += 0.003;
+    EXPECT_TRUE(tick(290) && aligner.Stats().updates_accepted == 4);
+    EXPECT_TRUE(!freshness.PushReference(aligner, 300, std::nullopt, slam, true, true));
+    aligner.Reset();
+    EXPECT_TRUE(tick(310, true) && aligner.IsLocked()); // Initial acquisition even with a static focused menu.
+}
+
+void TestVirtualTrackingAcquisition() {
+    pib::VirtualControllerState state;
+    PibControllerFramePacket frame{};
+    frame.flags = PIB_FLAG_ACTIVE;
+    frame.lease_ms = PIB_DEFAULT_LEASE_MS;
+    frame.hands[1].connected = 1;
+    const auto next = [&]() {
+        const auto seq = ++frame.hdr.seq;
+        return state.ApplyFrame(frame, seq, seq * kNsPerMs, false);
+    };
+    EXPECT_TRUE(next().active_input_changed); // HomeHold pulse, no pose yet.
+    EXPECT_TRUE(!next().active_input_changed);
+    frame.hands[1].tracking_valid = 1;
+    auto acquired = next();
+    EXPECT_TRUE(acquired.active_input_changed && acquired.active_input_type == PXR_ACTIVE_INPUT_CONTROLLER);
+    EXPECT_TRUE(!acquired.connect_changed[1] && !next().active_input_changed);
+    frame.hands[0].connected = frame.hands[0].tracking_valid = 1;
+    EXPECT_TRUE(next().active_input_changed);
+    frame.hands[1].tracking_valid = 0;
+    EXPECT_TRUE(!next().active_input_changed);
+    frame.hands[1].tracking_valid = 1;
+    EXPECT_TRUE(next().active_input_changed && !next().active_input_changed);
+}
+
 void TestSteamVrTakeover() {
     using Mode = pib::SteamVrTakeoverMode;
     pib::SteamVrTakeoverController ctrl;
@@ -1887,6 +2001,8 @@ void TestSteamVrTakeover() {
     in.headset_reachable = in.hmd_6dof = in.alignment_locked = true;
     in.suppress_hand_tracking_cfg = in.auto_release_for_hand_tracking_cfg = true;
     in.left.emplace().connected = in.right.emplace().connected = true;
+    in.left->serial = "left";
+    in.right->serial = "right";
     auto tick = [&](uint64_t t) { in.now_ms = t; return ctrl.Evaluate(in); };
     auto pulse = [](const auto& d) {
         return d.stream_active && !d.pose_valid && !d.suppress_hand && !d.pass_through_inputs;
@@ -1984,20 +2100,32 @@ void TestSteamVrTakeover() {
     EXPECT_TRUE(tick(7400).stream_active); // Other controller is still held.
     in.right->hand_switch.putdown_ready = true;
     EXPECT_TRUE(tick(7410).stream_active);
-    EXPECT_TRUE(tick(8909).stream_active);
-    auto putdown = tick(8910);
+    EXPECT_TRUE(tick(8409).stream_active);
+    auto putdown = tick(8410);
     EXPECT_TRUE(!putdown.stream_active && !putdown.suppress_hand && putdown.mode == Mode::ClientMenu);
     in.right->hand_switch.putdown_ready = false;
     EXPECT_TRUE(!tick(8950).stream_active); // Motion alone isn't a pickup edge.
-    in.right->hand_switch.pickup_mask = 1;
+    in.right->hand_switch.pickup_ready = true;
     EXPECT_TRUE(client(tick(9000)));
-    left(true); tick(9010); left(false); tick(9040);
-    left(true); tick(9050); left(false);
-    EXPECT_TRUE(client(tick(9070)) && !tick(9160).neutral_buttons); // Menu -> Desktop
-    left(true); tick(9200); left(false); tick(9230);
-    left(true); tick(9330); left(false);
-    EXPECT_TRUE(tick(9350).neutral_buttons && tick(9429).neutral_buttons);
-    EXPECT_TRUE(tick(9430).mode == Mode::Idle);
+    in.right->hand_switch.pickup_ready = false;
+    in.right->hand_switch.putdown_ready = true;
+    EXPECT_TRUE(client(tick(9001)));
+    // Left's dwell has already elapsed; replace the other device just before its deadline.
+    in.right->serial = "replacement";
+    EXPECT_TRUE(client(tick(10000)));
+    EXPECT_TRUE(client(tick(10999)));
+    EXPECT_TRUE(!tick(11000).stream_active);
+    in.left->thumbstick_click = in.right->thumbstick_click = true;
+    EXPECT_TRUE(client(tick(11001))); // Shortcut restores the lease without pickup.
+    in.left->thumbstick_click = in.right->thumbstick_click = false;
+    left(true); tick(11010); left(false); tick(11040);
+    left(true); tick(11050); left(false);
+    EXPECT_TRUE(client(tick(11070)) && !tick(11160).neutral_buttons); // Menu -> Desktop
+    left(true); tick(11200); left(false); tick(11230);
+    left(true); tick(11330); left(false);
+    EXPECT_TRUE(tick(11350).neutral_buttons && tick(11429).neutral_buttons);
+    EXPECT_TRUE(tick(11430).mode == Mode::Idle);
+    ctrl.Reset();
 
     auto home = [&](bool down) {
         in.right->trigger = down ? 0.70f : 0;
@@ -2533,6 +2661,8 @@ void TestStatusHttpLoopback() {
 int main(int argc, char** argv) {
     TestSystemFocusTracker();
     TestOpenVrPose();
+    TestSteamVrHmdCoast();
+    TestVirtualTrackingAcquisition();
     TestSteamVrTakeover();
     TestCryptoAndProtocol();
     TestConfigParsersAndLiveDiscovery();
@@ -2549,6 +2679,7 @@ int main(int argc, char** argv) {
     TestArbitrationPrewakeAndAlignment();
     TestKnucklesHandContactAndMotion();
     TestKnucklesHandTrackingArbitration();
+    TestPerHandSwitchTimers();
     TestHandTrackingPowerGrace();
     TestVirtualPhysicalHandoff();
     TestHeadsetVirtualStateAndAbi();

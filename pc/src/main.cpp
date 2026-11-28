@@ -360,6 +360,13 @@ int main(int argc, char** argv) {
               << ":" << cfg.headset_port << std::endl;
 
     pib::FollowSlamAligner aligner(cfg.mount);
+    pib::SteamVrHmdFreshness hmd_freshness;
+    const auto reset_alignment = [&](const pib::MountCalibration& mount) {
+        aligner.SetCalibration(mount);
+        aligner.Reset();
+        hmd_freshness = {};
+    };
+    const pib::MountCalibration identity_mount{.valid = true};
     pib::PowerManager power(cfg);
     pib::ControllerArbiter arbiter(cfg);
     pib::LighthouseHost lh_host(cfg);
@@ -448,7 +455,7 @@ int main(int argc, char** argv) {
             steamvr_takeover.Reset();
             left_input_state.Reset();
             right_input_state.Reset();
-            aligner.Reset();
+            reset_alignment(identity_mount);
             tracker_origin_epoch.reset();
             last_power_off_sec.clear();
             // Release virtual controllers before handing off to SteamVR.
@@ -467,7 +474,7 @@ int main(int argc, char** argv) {
             steamvr_exit_ms = now_ms;
             openvr_relay.Stop();
             steamvr_takeover.Reset();
-            aligner.Reset();
+            reset_alignment(cfg.mount);
             tracker_origin_epoch.reset();
             left_input_state.Reset();
             right_input_state.Reset();
@@ -517,6 +524,7 @@ int main(int argc, char** argv) {
             std::string error;
             next_openvr_attempt = now_ms + 500;
             if (openvr_relay.Start(&error)) {
+                reset_alignment(identity_mount);
                 last_openvr_error.clear();
                 log("[OPENVR]", "Attached read-only OpenVR relay");
             } else if (error != last_openvr_error) {
@@ -544,28 +552,26 @@ int main(int argc, char** argv) {
         const auto head = std::find_if(lh_frame.trackers.begin(), lh_frame.trackers.end(), [&](const auto& t) {
             return t.serial == cfg.head_tracker_serial || (steamvr_any && cfg.head_tracker_serial.empty());
         });
-        if (head != lh_frame.trackers.end() && head->tracking_valid) {
+        const pib::Pose3 hmd_slam{pib::Quat::FromWireXYZW(hmd_state.hmd_q),
+                                  {hmd_state.hmd_p[0], hmd_state.hmd_p[1], hmd_state.hmd_p[2]}};
+        const auto& vr_hmd = lh_frame.steamvr_hmd;
+        if (steamvr_any) {
+            hmd_freshness.PushReference(aligner, now_ms, vr_hmd, hmd_slam, headset_reachable && hmd_state.hmd_pose_valid,
+                                        focus_known && system_ui);
+        } else if (head != lh_frame.trackers.end() && head->tracking_valid) {
             aligner.PushTrackerPose({head->pose_host_sec, head->world_from_head, head->ang_vel.norm()});
         } else {
             aligner.ClearTrackerHistory();
         }
         if ((lh_host.IsRunning() || openvr_relay.IsRunning()) && new_hmd && (hmd_state.hmd_pose_valid || prev_bridge_active)) {
-            const pib::Pose3 hmd_slam{pib::Quat::FromWireXYZW(hmd_state.hmd_q),
-                                    {hmd_state.hmd_p[0], hmd_state.hmd_p[1], hmd_state.hmd_p[2]}};
             aligner.UpdateFromHmd(hmd_slam, hmd_state.hmd_pose_valid, hmd_state.rx_time_ms / 1000.0);
         }
 
         const unsigned phys_pico_mask = headset_reachable ?
             (hmd_state.phys_left_connected ? 1u : 0u) | (hmd_state.phys_right_connected ? 2u : 0u) : 0u;
-        const auto arbitration_hand = [](const auto& hand) -> pib::ArbitrationHand {
-            return hand ? pib::ArbitrationHand{hand->serial, hand->connected && !hand->charging,
-                                                hand->optical_tracking_valid, hand->user_intent_mask,
-                                                hand->hand_switch}
-                        : pib::ArbitrationHand{};
-        };
         const auto choice = arbiter.Evaluate({now_ms, steamvr_any, headset_reachable, aligner.IsLocked(),
             phys_pico_mask, (hmd_state.status_flags & PIB_STATUS_PHYS_USER_ACTIVE) != 0,
-            {arbitration_hand(lh_frame.left), arbitration_hand(lh_frame.right)}, prev_bridge_active});
+            {pib::ToArbitrationHand(lh_frame.left), pib::ToArbitrationHand(lh_frame.right)}, prev_bridge_active});
         pib::SteamVrTakeoverDirective directive;
         if (steamvr_any && openvr_relay.IsRunning()) {
             directive = steamvr_takeover.Evaluate({now_ms, headset_reachable, hmd_state.hmd_pose_valid,
@@ -699,8 +705,8 @@ int main(int argc, char** argv) {
             loop_hz = loop_count / window_sec;
             tx_hz = tx_count / window_sec;
             const auto& st = aligner.Stats();
-            const int htrk_conn = head != lh_frame.trackers.end() && head->connected;
-            const int htrk_valid = head != lh_frame.trackers.end() && head->tracking_valid;
+            const int htrk_conn = steamvr_any ? vr_hmd && vr_hmd->connected : head != lh_frame.trackers.end() && head->connected;
+            const int htrk_valid = steamvr_any ? vr_hmd && vr_hmd->tracking_valid : head != lh_frame.trackers.end() && head->tracking_valid;
             const int l_conn = (lh_frame.left && lh_frame.left->connected) ? 1 : 0;
             const int l_valid = (lh_frame.left && lh_frame.left->tracking_valid) ? 1 : 0;
             const int r_conn = (lh_frame.right && lh_frame.right->connected) ? 1 : 0;

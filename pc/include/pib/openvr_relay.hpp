@@ -4,6 +4,18 @@
 namespace pib {
 Pose3 Pose3FromOpenVrMatrix34(const float m[3][4]);
 
+class SteamVrHmdFreshness {
+public:
+    bool PushReference(FollowSlamAligner& aligner, uint64_t now_ms, const std::optional<OpenVrHmdSample>& hmd,
+                       const Pose3& slam, bool slam_valid, bool system_ui);
+private:
+    bool CanPair(uint64_t now_ms, const Pose3& standing, const Pose3& slam, bool system_ui);
+    std::optional<Pose3> last_standing_;
+    Pose3 slam_at_change_{};
+    uint64_t last_change_ms_ = 0;
+    bool frozen_ = false;
+};
+
 class OpenVrRelay {
 public:
     explicit OpenVrRelay(const BridgeConfig& cfg);

@@ -126,6 +126,7 @@ void VirtualControllerState::YieldToPhysical(uint64_t now_ms) {
 StateTransitions VirtualControllerState::ReconcileEdges(uint64_t now_ms, bool diff_home_key) {
     StateTransitions tr{};
     bool any_virtual = false;
+    bool tracking_acquired = false;
     bool home[2] = {};
     const bool prefer_virtual = PrefersVirtual(now_ms);
 
@@ -150,6 +151,9 @@ StateTransitions VirtualControllerState::ReconcileEdges(uint64_t now_ms, bool di
             }
         }
         announced_virtual_[h] = want_virtual;
+        const bool tracked = want_virtual && hands_[h].tracking_valid != 0;
+        tracking_acquired |= tracked && !announced_tracking_valid_[h];
+        announced_tracking_valid_[h] = tracked;
 
         home[h] = want_virtual && hands_[h].system_button;
     }
@@ -166,7 +170,7 @@ StateTransitions VirtualControllerState::ReconcileEdges(uint64_t now_ms, bool di
         }
     }
 
-    if (any_virtual && !announced_active_controller_) {
+    if (any_virtual && (!announced_active_controller_ || tracking_acquired)) {
         announced_active_controller_ = true;
         tr.active_input_changed = true;
         tr.active_input_type = PXR_ACTIVE_INPUT_CONTROLLER;

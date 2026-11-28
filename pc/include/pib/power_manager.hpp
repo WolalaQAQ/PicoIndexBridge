@@ -29,9 +29,13 @@ enum class ControllerSource { None, Knuckles, Pico, SteamVR, Hand };
 const char* ControllerSourceName(ControllerSource source);
 
 struct HandSwitchActivity {
-    bool hand_held = false;
-    bool putdown_ready = false; // Known input, released and optically tracked at rest
-    uint16_t pickup_mask = 0;   // Independent presses and sustained motion with contact
+    bool trackpad_known = false;
+    bool trackpad_touched = false;
+    bool pose_known = false;
+    bool moving = false;
+    bool stationary = false;
+    bool pickup_ready = false;
+    bool putdown_ready = false;
 };
 
 struct ArbitrationHand {
@@ -53,6 +57,19 @@ struct ArbitrationInputs {
     bool knuckles_streaming = false;
 };
 
+class HandSwitchPolicy {
+public:
+    ControllerSource Evaluate(uint64_t now_ms, const std::array<ArbitrationHand, 2>& hands,
+                              double putdown_ms);
+private:
+    struct Side {
+        std::string serial;
+        std::optional<uint64_t> idle_since_ms;
+    };
+    std::array<Side, 2> sides_{};
+    ControllerSource wanted_ = ControllerSource::None;
+};
+
 struct ArbitrationDecision {
     ControllerSource source = ControllerSource::None;
     const char* reason = "none";
@@ -70,14 +87,12 @@ private:
         std::string serial;
         uint16_t intent_mask = 0;
         std::optional<uint64_t> pending_since_ms;
-        uint16_t pickup_mask = 0;
-        bool hand_held = false;
     };
     std::array<HandHistory, 2> hands_{};
     ControllerSource source_ = ControllerSource::None;
     uint64_t pico_since_ms_ = 0;
     std::optional<uint64_t> tracking_loss_since_ms_;
-    std::optional<uint64_t> putdown_since_ms_;
+    HandSwitchPolicy hand_policy_;
     bool auto_release_for_hand_tracking_;
     double knuckles_putdown_ms_;
 };

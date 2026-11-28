@@ -10,6 +10,37 @@
 #endif
 
 namespace pib {
+bool SteamVrHmdFreshness::PushReference(FollowSlamAligner& aligner, uint64_t now_ms,
+                                        const std::optional<OpenVrHmdSample>& hmd, const Pose3& slam,
+                                        bool slam_valid, bool system_ui) {
+    if (hmd && hmd->tracking_valid && slam_valid) {
+        const bool fresh = CanPair(now_ms, hmd->world_from_head, slam, system_ui);
+        if (fresh || !aligner.IsLocked()) {
+            aligner.PushTrackerPose({hmd->pose_host_sec, hmd->world_from_head, hmd->ang_vel.norm()});
+            return true;
+        }
+    }
+    aligner.ClearTrackerHistory(); // A missing pair coasts without changing the locked transform.
+    return false;
+}
+
+bool SteamVrHmdFreshness::CanPair(uint64_t now_ms, const Pose3& standing, const Pose3& slam, bool system_ui) {
+    if (!last_standing_ || (standing.p - last_standing_->p).norm() >= 1e-6 ||
+        Quat::AngleRad(standing.q, last_standing_->q) >= 1e-6) {
+        last_standing_ = standing;
+        slam_at_change_ = slam;
+        last_change_ms_ = now_ms;
+        frozen_ = false;
+        return true;
+    }
+    const bool slam_moved = (slam.p - slam_at_change_.p).norm() > 0.002 ||
+                            Quat::AngleRad(slam.q, slam_at_change_.q) > 0.00872664626; // 0.5 degrees
+    if (slam_moved && now_ms - last_change_ms_ >= 100) frozen_ = true;
+    // Don't fit a divergent pair during the confirmation window. Once confirmed,
+    // even returning to the original SLAM pose cannot thaw a stalled stream.
+    return !system_ui && !slam_moved && !frozen_;
+}
+
 Pose3 Pose3FromOpenVrMatrix34(const float m[3][4]) {
     Quat q;
     const double trace = m[0][0] + m[1][1] + m[2][2];
@@ -150,10 +181,12 @@ struct OpenVrRelay::Runtime {
             s.input_known |= it->second;
             return it->second;
         };
-        auto digital = [&](const char* name) {
+        auto digital = [&](const char* name, bool* known = nullptr) {
             InputDigitalActionData_t data{};
-            return input->GetDigitalActionData(actions.find(name)->second, &data, sizeof(data), hands[hand]) == 0 &&
-                   data.bActive && matches(data.activeOrigin) && data.bState;
+            const bool active = input->GetDigitalActionData(actions.find(name)->second, &data, sizeof(data), hands[hand]) == 0 &&
+                                data.bActive && matches(data.activeOrigin);
+            if (known) *known = active;
+            return active && data.bState;
         };
         auto analog = [&](const char* name) {
             InputAnalogActionData_t data{};
@@ -165,7 +198,8 @@ struct OpenVrRelay::Runtime {
         s.b_click = digital("b_click"); s.b_touch = digital("b_touch");
         s.trigger_click = digital("trigger_click"); s.trigger_touch = digital("trigger_touch");
         s.thumbstick_click = digital("thumbstick_click"); s.thumbstick_touch = digital("thumbstick_touch");
-        s.trackpad_touch = digital("trackpad_touch"); s.grip_touch = digital("grip_touch");
+        s.trackpad_touch = digital("trackpad_touch", &s.trackpad_touch_known);
+        s.grip_touch = digital("grip_touch");
         s.trigger = analog("trigger").x;
         s.grip_value = analog("grip_value").x; s.grip_force = analog("grip_force").x;
         s.trackpad_force = analog("trackpad_force").x;
@@ -235,9 +269,14 @@ LighthouseFrame OpenVrRelay::Poll(double now_sec) {
     }
     const bool have_actions = r.input->UpdateActionState(&r.set, sizeof(r.set), 1) == 0;
     TrackedDevicePose_t poses[k_unMaxTrackedDeviceCount]{};
-    r.sys->GetDeviceToAbsoluteTrackingPose(ETrackingUniverseOrigin_TrackingUniverseRawAndUncalibrated, 0, poses,
+    r.sys->GetDeviceToAbsoluteTrackingPose(ETrackingUniverseOrigin_TrackingUniverseStanding, 0, poses,
                                           k_unMaxTrackedDeviceCount);
     f.host_time_sec = now_sec;
+    const auto& hmd = poses[k_unTrackedDeviceIndex_Hmd];
+    const bool hmd_valid = hmd.bDeviceIsConnected && hmd.bPoseIsValid &&
+                           hmd.eTrackingResult == ETrackingResult_TrackingResult_Running_OK;
+    f.steamvr_hmd = OpenVrHmdSample{hmd.bDeviceIsConnected, hmd_valid, now_sec,
+        hmd_valid ? Pose3FromOpenVrMatrix34(hmd.mDeviceToAbsoluteTracking.m) : Pose3{}, Vector(hmd.vAngularVelocity)};
     std::fill(std::begin(r.selected), std::end(r.selected), k_unTrackedDeviceIndexInvalid);
     for (uint32_t i = 0; i < k_unMaxTrackedDeviceCount; ++i) {
         const auto& p = poses[i];

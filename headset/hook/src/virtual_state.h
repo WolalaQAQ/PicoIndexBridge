@@ -86,6 +86,7 @@ private:
     bool announced_virtual_[2] = {false, false};
     bool announced_prefer_virtual_ = false;
     bool announced_active_controller_ = false;
+    bool announced_tracking_valid_[2]{};
     bool prev_home_keys_[3] = {}; // shared Home, left Home, right Home
 };
 

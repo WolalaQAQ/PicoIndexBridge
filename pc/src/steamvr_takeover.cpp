@@ -43,10 +43,10 @@ void SteamVrTakeoverController::Enter(Mode mode, uint64_t now) {
     mode_ = mode;
     since_ = now;
     release_since_.reset();
-    putdown_since_.reset();
+    hand_policy_ = {};
     client_left_down_.reset();
     first_click_up_.reset();
-    second_click_ = hands_released_ = false;
+    second_click_ = false;
     menu_phase_ = MenuPhase::FirstDown;
 }
 
@@ -82,21 +82,17 @@ SteamVrTakeoverDirective SteamVrTakeoverController::Evaluate(const SteamVrTakeov
         Reset();
         return d;
     }
-    bool chord[2]{}, stick[2]{}, any = false, all_down = true, pickup = false;
+    bool chord[2]{}, stick[2]{}, any = false;
     for (int i = 0; i < 2; ++i) {
         const auto& h = i ? in.right : in.left;
         if (!h || !h->connected || h->charging) {
             pad_[i] = false;
-            pickup_mask_[i] = 0;
             continue;
         }
         any = true;
         pad_[i] = pad_[i] ? h->trackpad_force > 0.20f : h->trackpad_force >= 0.25f;
         chord[i] = pad_[i] && (h->trigger_click || h->trigger >= 0.70f);
         stick[i] = h->thumbstick_click;
-        all_down &= h->hand_switch.putdown_ready;
-        pickup |= (h->hand_switch.pickup_mask & ~pickup_mask_[i]) != 0;
-        pickup_mask_[i] = h->hand_switch.pickup_mask;
     }
     const bool prev_left = std::exchange(prev_left_, chord[0]);
     const bool left_edge = !prev_left && chord[0];
@@ -218,14 +214,9 @@ SteamVrTakeoverDirective SteamVrTakeoverController::Evaluate(const SteamVrTakeov
     d.stream_active = any;
     d.neutral_buttons = release_since_.has_value();
     if (mode_ == Mode::ClientMenu && in.auto_release_for_hand_tracking_cfg) {
-        if (pickup || home_edge || left_edge || sticks_edge) {
-            hands_released_ = false;
-            putdown_since_.reset();
-        } else if (any && all_down) {
-            if (!putdown_since_) putdown_since_ = now;
-            if (now - *putdown_since_ >= in.knuckles_putdown_sec * 1000) hands_released_ = true;
-        } else putdown_since_.reset();
-        if (hands_released_) {
+        if (home_edge || left_edge || sticks_edge) hand_policy_ = {};
+        else if (hand_policy_.Evaluate(now, {ToArbitrationHand(in.left), ToArbitrationHand(in.right)},
+                                       in.knuckles_putdown_sec * 1000) == ControllerSource::Hand) {
             d.stream_active = false;
             d.suppress_hand = false;
             d.reason = "knuckles_putdown";

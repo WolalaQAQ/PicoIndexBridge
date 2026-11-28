@@ -39,6 +39,7 @@ struct LighthouseControllerSample {
     bool  trigger_click = false;
     bool  thumbstick_click = false;
     bool  trackpad_touch = false;
+    bool  trackpad_touch_known = false;
     bool  grip_touch = false;
     bool  a_touch = false;
     bool  b_touch = false;
@@ -56,6 +57,8 @@ struct LighthouseControllerSample {
     float pad_x = 0.0f;
     float pad_y = 0.0f;
 };
+
+ArbitrationHand ToArbitrationHand(const std::optional<LighthouseControllerSample>& hand);
 
 struct IndexHandInputState {
     enum class SystemPhase { WaitRelease, Idle, FirstDown, WaitSecond, SecondDown };
@@ -81,8 +84,6 @@ public:
 private:
     std::optional<double> motion_since_sec_;
     double last_pose_sec_ = 0.0;
-    std::optional<double> pickup_motion_since_sec_;
-    double last_pickup_pose_sec_ = 0.0;
 };
 
 #ifdef PIB_WITH_LIBLH
@@ -99,11 +100,20 @@ struct LighthouseTrackerSample {
     Vec3  ang_vel;
 };
 
+struct OpenVrHmdSample {
+    bool connected = false;
+    bool tracking_valid = false;
+    double pose_host_sec = 0.0;
+    Pose3 world_from_head{};
+    Vec3 ang_vel{};
+};
+
 struct LighthouseFrame {
     double host_time_sec = 0.0;
     uint64_t origin_epoch = 0;
     std::optional<LighthouseControllerSample> left;
     std::optional<LighthouseControllerSample> right;
+    std::optional<OpenVrHmdSample> steamvr_hmd;
     std::vector<LighthouseTrackerSample> trackers;
     std::vector<PowerDeviceSnapshot> power_devices;
 };

@@ -19,6 +19,32 @@ uint32_t ArbitrationDecision::ControllerFrameFlags() const {
     return source == ControllerSource::Knuckles ? PIB_FLAG_ACTIVE | PIB_FLAG_PREFER_VIRTUAL : 0u;
 }
 
+ControllerSource HandSwitchPolicy::Evaluate(uint64_t now_ms, const std::array<ArbitrationHand, 2>& hands,
+                                            double putdown_ms) {
+    bool present = false, pickup = false, all_released = true;
+    for (size_t i = 0; i < hands.size(); ++i) {
+        const auto& hand = hands[i];
+        auto& side = sides_[i];
+        if (!hand.available) {
+            side = {};
+            continue;
+        }
+        present = true;
+        if (side.serial != hand.serial) {
+            side.serial = hand.serial;
+            side.idle_since_ms.reset();
+        }
+        pickup |= hand.hand_switch.pickup_ready;
+        if (!hand.hand_switch.putdown_ready) side.idle_since_ms.reset();
+        else if (!side.idle_since_ms || now_ms < *side.idle_since_ms) side.idle_since_ms = now_ms;
+        all_released &= side.idle_since_ms && now_ms - *side.idle_since_ms >= putdown_ms;
+    }
+    if (!present) wanted_ = ControllerSource::None;
+    else if (pickup) wanted_ = ControllerSource::Knuckles;
+    else if (all_released) wanted_ = ControllerSource::Hand;
+    return wanted_;
+}
+
 ControllerArbiter::ControllerArbiter(const BridgeConfig& cfg)
     : auto_release_for_hand_tracking_(cfg.auto_release_for_hand_tracking),
       knuckles_putdown_ms_(cfg.knuckles_putdown_sec * 1000.0) {}
@@ -32,7 +58,7 @@ ArbitrationDecision ControllerArbiter::Evaluate(const ArbitrationInputs& in) {
             if (next == ControllerSource::Pico) pico_since_ms_ = in.now_ms;
             for (auto& h : hands_) h.pending_since_ms.reset();
             tracking_loss_since_ms_.reset();
-            putdown_since_ms_.reset();
+            if (next != ControllerSource::Knuckles && next != ControllerSource::Hand) hand_policy_ = {};
             source_ = next;
         }
         return ArbitrationDecision{source_, reason, prewake};
@@ -48,37 +74,29 @@ ArbitrationDecision ControllerArbiter::Evaluate(const ArbitrationInputs& in) {
     const bool pico_busy = pico_online && in.phys_user_active;
     const bool waiting_in_hands = source_ == ControllerSource::Hand;
     bool available = false, tracked = false, ready_intent = false, prewake = false;
-    bool all_resting = true;
     for (size_t i = 0; i < hands_.size(); ++i) {
         const auto& sample = in.hands[i];
         auto& history = hands_[i];
         if (!sample.available) {
-            if (!history.serial.empty()) putdown_since_ms_.reset();
             history = {};
             continue;
         }
         if (history.serial != sample.serial) {
             history = {std::string(sample.serial)};
-            putdown_since_ms_.reset();
         }
         const bool intent_edge = (sample.intent_mask & ~history.intent_mask) != 0;
-        const bool pickup_edge = (sample.hand_switch.pickup_mask & ~history.pickup_mask) != 0;
-        const bool contact_edge = sample.hand_switch.hand_held && !history.hand_held;
         history.intent_mask = sample.intent_mask;
-        history.pickup_mask = sample.hand_switch.pickup_mask;
-        history.hand_held = sample.hand_switch.hand_held;
         available = true;
         tracked |= sample.tracking_valid;
-        all_resting &= sample.tracking_valid && sample.hand_switch.putdown_ready;
         if (pico_busy) {
             history.pending_since_ms.reset();
-        } else if ((waiting_in_hands && pickup_edge) ||
+        } else if ((waiting_in_hands && sample.hand_switch.pickup_ready) ||
                    (pico_online && source_ == ControllerSource::Pico && in.now_ms > pico_since_ms_ && intent_edge)) {
             history.pending_since_ms = in.now_ms;
             prewake = true;
         }
         // Contact alone wakes optics, but never grants a lease.
-        if (waiting_in_hands && !pico_busy && contact_edge) prewake = true;
+        if (waiting_in_hands && sample.hand_switch.trackpad_touched) prewake = true;
         const auto pending_ms = waiting_in_hands ? kHandPickupPendingMs : kPendingIntentMs;
         if (history.pending_since_ms && in.now_ms - *history.pending_since_ms >= pending_ms)
             history.pending_since_ms.reset();
@@ -87,23 +105,26 @@ ArbitrationDecision ControllerArbiter::Evaluate(const ArbitrationInputs& in) {
 
     if (pico_busy) return choose(ControllerSource::Pico, "phys_user_active");
     if (waiting_in_hands) {
-        if (in.alignment_locked && ready_intent) return choose(ControllerSource::Knuckles, "knuckles_pickup");
+        const auto wanted = hand_policy_.Evaluate(in.now_ms, in.hands, knuckles_putdown_ms_);
+        if (wanted != ControllerSource::Knuckles) {
+            for (auto& hand : hands_) hand.pending_since_ms.reset();
+        } else if (in.alignment_locked && ready_intent) {
+            return choose(ControllerSource::Knuckles, "knuckles_pickup");
+        }
         return choose(ControllerSource::Hand, "knuckles_putdown", prewake);
     }
 
-    if (!available || !all_resting || !in.knuckles_streaming || !in.alignment_locked)
-        putdown_since_ms_.reset();
     const auto fallback = pico_online ? ControllerSource::Pico : ControllerSource::None;
     if (!available) return choose(fallback, "knuckles_offline");
     if (!in.alignment_locked) return choose(fallback, "alignment_unavailable", prewake);
+    if (source_ == ControllerSource::Knuckles && auto_release_for_hand_tracking_) {
+        if (!in.knuckles_streaming) hand_policy_ = {};
+        else if (hand_policy_.Evaluate(in.now_ms, in.hands, knuckles_putdown_ms_) == ControllerSource::Hand)
+            return choose(ControllerSource::Hand, "knuckles_putdown");
+    }
     if (tracked) {
         tracking_loss_since_ms_.reset();
         if (source_ == ControllerSource::Knuckles) {
-            if (auto_release_for_hand_tracking_ && in.knuckles_streaming && all_resting) {
-                if (!putdown_since_ms_) putdown_since_ms_ = in.now_ms;
-                if (in.now_ms - *putdown_since_ms_ >= knuckles_putdown_ms_)
-                    return choose(ControllerSource::Hand, "knuckles_putdown");
-            }
             return choose(source_, "knuckles_tracking");
         }
         if (!pico_online) return choose(ControllerSource::Knuckles, "no_physical_controller");

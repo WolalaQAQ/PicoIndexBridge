@@ -12,7 +12,7 @@ struct SteamVrTakeoverInputs {
     bool focus_known = false, system_ui_focused = false;
     std::optional<LighthouseControllerSample> left, right;
     bool suppress_hand_tracking_cfg = false, auto_release_for_hand_tracking_cfg = false;
-    double knuckles_putdown_sec = 1.5;
+    double knuckles_putdown_sec = 1.0;
 };
 
 struct SteamVrTakeoverDirective {
@@ -38,12 +38,12 @@ private:
     uint64_t since_ = 0, home_down_ms_ = 0;
     bool pad_[2]{}, prev_left_ = false, prev_home_ = false, prev_sticks_ = false;
     ClientEntry client_entry_ = ClientEntry::Menu;
-    bool saw_system_ui_focus_ = false, hands_released_ = false;
+    bool saw_system_ui_focus_ = false;
     std::optional<uint64_t> manual_exit_ms_;
     bool return_to_client_menu_ = false, second_click_ = false;
     bool home_started_in_menu_ = false;
     std::optional<uint64_t> client_left_down_, first_click_up_;
-    std::optional<uint64_t> release_since_, putdown_since_;
-    uint16_t pickup_mask_[2]{};
+    std::optional<uint64_t> release_since_;
+    HandSwitchPolicy hand_policy_;
 };
 }

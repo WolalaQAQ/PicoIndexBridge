@@ -203,6 +203,7 @@ FnRegisterHandTrackingInputDeviceChangeCallback g_orig_RegActiveInputCb = nullpt
 // Registered callbacks in libpxrruntime_service.so
 std::atomic<FnConnectCallback>     g_connect_cb{nullptr};
 std::atomic<FnActiveInputCallback> g_active_input_cb{nullptr};
+std::atomic<bool> g_reassert_active_input{false};
 
 // Virtual input client (libvirtualinputclient.so)
 std::mutex g_vinput_mtx;
@@ -283,12 +284,19 @@ void dispatch_transitions(const pib::StateTransitions& tr) {
         }
     }
 
-    if (tr.active_input_changed) {
+    bool announce_controller = tr.active_input_changed;
+    if (g_reassert_active_input.exchange(false)) {
+        std::lock_guard<std::mutex> lk(g_state_mtx);
+        announce_controller = g_state.IsAnyVirtualActive(now_boottime_ms());
+    }
+    if (announce_controller) {
         FnActiveInputCallback acb = g_active_input_cb.load(std::memory_order_acquire);
         if (acb) {
-            pxrActiveInputDeviceType t = tr.active_input_type;
+            pxrActiveInputDeviceType t = PXR_ACTIVE_INPUT_CONTROLLER;
             LOGI("dispatch active_input_cb type=%d", (int)t);
             acb(&t);
+        } else {
+            g_reassert_active_input.store(true);
         }
     }
 
@@ -792,14 +800,18 @@ SendMessageFn g_orig_send_message = nullptr;
 
 // 5.13.7: runtime +0x69a80 passes the focus owner in x2 and its state in w3.
 void proxy_send_message(const char* action, int code, const char* value1, int state, const char* value3) {
+    bool entering_system_ui = false;
     {
         std::lock_guard<std::mutex> lock(g_focus_mutex);
+        const bool was_system_ui = g_focus_tracker.system_ui_focused();
         if (g_focus_tracker.ObserveAppStateChange(action, value1, state)) {
+            entering_system_ui = !was_system_ui && g_focus_tracker.system_ui_focused();
             LOGI("XR focus: owner=%s system_ui=%d", g_focus_tracker.focus_known() ?
                  g_focus_tracker.focused_pkg() : "(unknown)", g_focus_tracker.system_ui_focused());
         }
     }
     g_orig_send_message(action, code, value1, state, value3);
+    if (entering_system_ui) g_reassert_active_input.store(true);
 }
 
 void send_hmd_pose_to_pc(const struct sockaddr_in& peer, uint64_t now_ms) {

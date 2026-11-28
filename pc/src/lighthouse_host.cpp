@@ -111,32 +111,25 @@ uint16_t ControllerPowerActivity::Update(const LighthouseControllerSample& sampl
     return input;
 }
 
+ArbitrationHand ToArbitrationHand(const std::optional<LighthouseControllerSample>& hand) {
+    return hand ? ArbitrationHand{hand->serial, hand->connected && !hand->charging,
+                                  hand->optical_tracking_valid, hand->user_intent_mask, hand->hand_switch}
+                : ArbitrationHand{};
+}
+
 HandSwitchActivity ControllerPowerActivity::UpdateHandSwitch(const LighthouseControllerSample& sample,
-                                                            double pose_sec, bool optical_tracking) {
+                                                            double /*pose_sec*/, bool optical_tracking) {
     HandSwitchActivity out{};
-    if (!sample.connected || sample.charging || !sample.input_known) {
-        pickup_motion_since_sec_.reset();
-        return out;
-    }
-
-    const bool presses[] = {sample.system_click, sample.a_click, sample.b_click, sample.trigger_click,
-                            sample.thumbstick_click, sample.trigger > 0.10f, sample.grip_force > 0.08f};
-    for (unsigned i = 0; i < 7; ++i) if (presses[i]) out.pickup_mask |= 1u << i;
-    const bool touching = sample.trackpad_touch || sample.system_touch || sample.a_touch || sample.b_touch ||
-                          sample.trigger_touch || sample.thumbstick_touch || sample.grip_touch;
-    const auto& curl = sample.finger_curl;
-    // Match OpenHouse's /input/grip/touch: Index strap/desk contact can pin 1-2
-    // grip channels at rest, while an actual hand wrap engages all three.
-    const float grip_curl = (curl[1] + curl[2] + curl[3]) / 3.0f;
-    out.hand_held = out.pickup_mask != 0 || touching || sample.trackpad_force > 0.10f ||
-                    std::hypot(sample.stick_x, sample.stick_y) > 0.15f ||
-                    grip_curl > 0.70f;
-
-    const double linear = sample.lin_vel.norm(), angular = sample.ang_vel.norm();
-    out.putdown_ready = optical_tracking && !out.hand_held && linear < 0.05 && angular < 0.15;
-    const bool moving_in_hand = optical_tracking && out.hand_held && (linear > 0.08 || angular > 0.25);
-    if (SustainedMotion(moving_in_hand, pose_sec, 0.100, pickup_motion_since_sec_, last_pickup_pose_sec_))
-        out.pickup_mask |= 1u << 7;
+    if (!sample.connected || sample.charging) return out;
+    const auto finite = [](Vec3 v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
+    out.trackpad_known = sample.trackpad_touch_known;
+    out.trackpad_touched = out.trackpad_known && sample.trackpad_touch;
+    out.pose_known = sample.tracking_valid && optical_tracking && finite(sample.lin_vel) && finite(sample.ang_vel);
+    const double v2 = sample.lin_vel.dot(sample.lin_vel), w2 = sample.ang_vel.dot(sample.ang_vel);
+    out.moving = out.pose_known && (v2 > 0.02 * 0.02 || w2 > 0.15 * 0.15);
+    out.stationary = out.pose_known && v2 <= 0.04 * 0.04 && w2 <= 0.40 * 0.40;
+    out.pickup_ready = out.trackpad_touched && out.moving;
+    out.putdown_ready = out.trackpad_known && !out.trackpad_touched && out.stationary;
     return out;
 }
 
@@ -249,6 +242,7 @@ PibControllerHand MapIndexToPicoHand(const LighthouseControllerSample& src,
 
 void CopyIndexInput(const lh::ControllerInput& in, LighthouseControllerSample& out) {
     out.input_known = in.hostTime > 0.0; // The decoder exists before the first real report.
+    out.trackpad_touch_known = out.input_known;
     out.system_click = in.systemClick;
     out.a_click = in.aClick;
     out.b_click = in.bClick;
@@ -373,7 +367,7 @@ LighthouseFrame LighthouseHost::Poll() {
                     const bool fresh_filter = snap.hostTime - d.pose.filterTime <= 0.100;
                     cs.hand_switch = activity.UpdateHandSwitch(
                         cs, d.pose.filterTime, cs.optical_tracking_valid && fresh_filter);
-                    pd.controller_held = cs.hand_switch.hand_held;
+                    pd.controller_held = cs.hand_switch.trackpad_touched;
                 }
                 pd.any_button_or_motion = cs.user_intent_mask != 0;
             }
