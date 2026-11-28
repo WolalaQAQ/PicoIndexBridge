@@ -403,6 +403,14 @@ int main(int argc, char** argv) {
     auto prev_mode = pib::SteamVrTakeoverMode::Idle;
     std::string_view prev_focus = "unknown";
     bool prev_bridge_active = false;
+    bool prev_suppress_only = false;
+    uint64_t last_suppress_only_tx_ms = 0;
+    auto send_off = [&](uint64_t now_ms) {
+        PibControllerFramePacket off{};
+        off.host_time_ns = now_ms * 1000000ull;
+        udp.SendControllerFrame(off);
+        udp.SendControllerFrame(off);
+    };
     pib::ControllerSource prev_source = pib::ControllerSource::None;
     bool prev_headset_reachable = false;
     bool main_hand_right = cfg.default_main_hand_right;
@@ -459,19 +467,15 @@ int main(int argc, char** argv) {
             tracker_origin_epoch.reset();
             last_power_off_sec.clear();
             // Release virtual controllers before handing off to SteamVR.
-            if (udp.HasPeer()) {
-                PibControllerFramePacket off_pkt{};
-                off_pkt.host_time_ns = now_ms * 1000000ull;
-                off_pkt.lease_ms = 0;
-                off_pkt.flags = 0;
-                udp.SendControllerFrame(off_pkt);
-                udp.SendControllerFrame(off_pkt);
-            }
+            if (udp.HasPeer()) send_off(now_ms);
             prev_bridge_active = false;
+            prev_suppress_only = false;
         } else if (!steamvr_any && prev_steamvr) {
             log("[HANDOFF]", "SteamVR exited -> waiting " + std::to_string(cfg.steamvr_handoff_delay_ms) +
                 " ms before reclaiming USB HID. reason=steamvr_handoff");
             steamvr_exit_ms = now_ms;
+            if ((prev_bridge_active || prev_suppress_only) && udp.HasPeer()) send_off(now_ms);
+            prev_bridge_active = prev_suppress_only = false;
             openvr_relay.Stop();
             steamvr_takeover.Reset();
             reset_alignment(cfg.mount);
@@ -526,14 +530,17 @@ int main(int argc, char** argv) {
             if (openvr_relay.Start(&error)) {
                 reset_alignment(identity_mount);
                 last_openvr_error.clear();
-                log("[OPENVR]", "Attached read-only OpenVR relay");
+                log("[OPENVR]", "Attached read-only OpenVR relay observer=0");
             } else if (error != last_openvr_error) {
                 last_openvr_error = error;
                 log("[OPENVR]", error);
             }
         }
         const bool was_attached = openvr_relay.IsRunning();
+        const bool was_observing = openvr_relay.ObserverActive();
         pib::LighthouseFrame lh_frame = steamvr_any ? openvr_relay.Poll(now_sec) : lh_host.Poll();
+        if (was_observing != openvr_relay.ObserverActive())
+            log("[OPENVR]", openvr_relay.ObserverActive() ? "observer=1" : "observer=0");
         if (was_attached && !openvr_relay.IsRunning()) {
             quit_acknowledged = true;
             steamvr_takeover.Reset();
@@ -576,7 +583,7 @@ int main(int argc, char** argv) {
         if (steamvr_any && openvr_relay.IsRunning()) {
             directive = steamvr_takeover.Evaluate({now_ms, headset_reachable, hmd_state.hmd_pose_valid,
                 aligner.IsLocked(), focus_known, system_ui, lh_frame.left, lh_frame.right, cfg.suppress_hand_tracking,
-                cfg.auto_release_for_hand_tracking, cfg.knuckles_putdown_sec});
+                cfg.auto_release_for_hand_tracking, cfg.knuckles_putdown_sec, cfg.steamvr_suppress_hand_tracking});
         }
         const char* mode_name = pib::TakeoverModeName(directive.mode);
         if (prev_mode != directive.mode || prev_focus != focus_name) {
@@ -659,6 +666,7 @@ int main(int argc, char** argv) {
             } else state.Reset();
         }
         if (can_stream) {
+            prev_suppress_only = false;
             PibControllerFramePacket fp{};
             fp.lease_ms = static_cast<uint32_t>(cfg.lease_ms);
             fp.flags = steamvr_any ? PIB_FLAG_ACTIVE | PIB_FLAG_PREFER_VIRTUAL : choice.ControllerFrameFlags();
@@ -682,13 +690,22 @@ int main(int argc, char** argv) {
             }
             active_mask = (fp.hands[0].connected ? 1u : 0u) | (fp.hands[1].connected ? 2u : 0u);
             if (udp.SendControllerFrame(fp)) ++tx_count;
-        } else if (prev_bridge_active && udp.HasPeer()) {
-            PibControllerFramePacket off_pkt{};
-            off_pkt.host_time_ns = now_ms * 1000000ull;
-            off_pkt.lease_ms = 0;
-            off_pkt.flags = 0;
-            udp.SendControllerFrame(off_pkt);
-            udp.SendControllerFrame(off_pkt);
+        } else if (steamvr_any && udp.HasPeer() && headset_reachable && directive.suppress_hand) {
+            if (!prev_suppress_only || now_ms - last_suppress_only_tx_ms >= 250) {
+                PibControllerFramePacket fp{};
+                fp.host_time_ns = now_ms * 1000000ull;
+                fp.flags = PIB_FLAG_SUPPRESS_HAND;
+                fp.lease_ms = cfg.lease_ms;
+                for (auto& hand : fp.hands) hand.pose_q[3] = hand.grip_q[3] = 1;
+                if (udp.SendControllerFrame(fp)) {
+                    ++tx_count;
+                    last_suppress_only_tx_ms = now_ms;
+                    prev_suppress_only = true;
+                }
+            }
+        } else if ((prev_bridge_active || prev_suppress_only) && udp.HasPeer()) {
+            send_off(now_ms);
+            prev_suppress_only = false;
         }
         prev_bridge_active = can_stream;
 
@@ -713,11 +730,12 @@ int main(int argc, char** argv) {
             const int r_valid = (lh_frame.right && lh_frame.right->tracking_valid) ? 1 : 0;
             char message[512];
             std::snprintf(message, sizeof(message),
-                        "steamvr=%d/%d lh=%d openvr_active=%d focus_state=%s steamvr_takeover=%s hmd=%s(%s) phys=(%d,%d) ctl=(L:%d/%d,R:%d/%d) htrk=%d/%d align=%d(%.1fmm/%.2fdeg) pair=%s(%+.1fms) reject=%llu coast=%llu relocal=%llu active=%d bs=%d loop=%.1fHz tx=%.1fHz",
+                        "steamvr=%d/%d lh=%d openvr_active=%d observer=%d hand_sup=%d focus_state=%s steamvr_takeover=%s hmd=%s(%s) phys=(%d,%d) ctl=(L:%d/%d,R:%d/%d) htrk=%d/%d align=%d(%.1fmm/%.2fdeg) pair=%s(%+.1fms) reject=%llu coast=%llu relocal=%llu active=%d bs=%d loop=%.1fHz tx=%.1fHz",
                         svr.vrserver ? 1 : 0,
                         svr.launcher ? 1 : 0,
                         lh_host.IsRunning() ? 1 : 0,
-                        openvr_relay.IsRunning(), focus_name, mode_name,
+                        openvr_relay.IsRunning(), openvr_relay.ObserverActive(),
+                        steamvr_any ? directive.suppress_hand : can_stream && cfg.suppress_hand_tracking, focus_name, mode_name,
                         headset_reachable ? udp.PeerIp().c_str() : "offline",
                         hmd_state.hmd_pose_valid ? "6dof" : "no-pose",
                         hmd_state.phys_left_connected ? 1 : 0,

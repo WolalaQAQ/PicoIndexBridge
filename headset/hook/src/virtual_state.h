@@ -79,6 +79,7 @@ private:
     uint64_t last_frame_rx_boottime_ms_ = 0;
     int64_t last_pose_rx_monotonic_ns_ = 0;
     uint64_t lease_deadline_ms_ = 0;
+    uint64_t suppress_lease_deadline_ms_ = 0;
     uint64_t off_order_guard_until_ms_ = 0;
     uint32_t frame_flags_ = 0;
     PibControllerHand hands_[2]{};

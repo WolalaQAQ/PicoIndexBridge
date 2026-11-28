@@ -68,7 +68,7 @@ bool VirtualControllerState::IsAnyVirtualActive(uint64_t now_ms) const {
 }
 
 bool VirtualControllerState::ShouldSuppressHandTracking(uint64_t now_ms) const {
-    return IsAnyVirtualActive(now_ms) && ((frame_flags_ & PIB_FLAG_SUPPRESS_HAND) != 0);
+    return suppress_lease_deadline_ms_ > 0 && now_ms <= suppress_lease_deadline_ms_;
 }
 
 int VirtualControllerState::PreferredMainHand(uint64_t now_ms) const {
@@ -86,15 +86,19 @@ StateTransitions VirtualControllerState::ApplyFrame(const PibControllerFramePack
                                                      bool diff_home_key) {
     // Reject out-of-order packets within an active stream; allow a fresh sequence when no lease
     // is active (e.g. PC daemon restarted, where Discover uses seq=1 and first frame has seq>=2).
-    if ((IsLeaseValidLocked(now_ms) || now_ms < off_order_guard_until_ms_) && pkt.hdr.seq <= last_seq_) {
+    if ((IsLeaseValidLocked(now_ms) || ShouldSuppressHandTracking(now_ms) || now_ms < off_order_guard_until_ms_) &&
+        pkt.hdr.seq <= last_seq_) {
         return {};
     }
     // Do not let an in-flight virtual frame undo a just-accepted pure-PICO OFF.
     // Keep the fence short so a restarted daemon can begin a fresh sequence.
-    if (!(pkt.flags & PIB_FLAG_ACTIVE) && PrefersVirtual(now_ms)) off_order_guard_until_ms_ = now_ms + 100;
+    if (!(pkt.flags & PIB_FLAG_ACTIVE) && (PrefersVirtual(now_ms) || ShouldSuppressHandTracking(now_ms)))
+        off_order_guard_until_ms_ = now_ms + 100;
     last_seq_ = pkt.hdr.seq;
     last_frame_rx_boottime_ms_ = now_ms;
     frame_flags_ = pkt.flags;
+    suppress_lease_deadline_ms_ = (pkt.flags & PIB_FLAG_SUPPRESS_HAND) &&
+        ((pkt.flags & PIB_FLAG_ACTIVE) || pkt.lease_ms) ? now_ms + ClampLease(pkt.lease_ms) : 0;
     if ((pkt.flags & PIB_FLAG_ACTIVE) != 0) {
         last_pose_rx_monotonic_ns_ = recv_monotonic_ns;
         lease_deadline_ms_ = now_ms + ClampLease(pkt.lease_ms);
@@ -118,7 +122,8 @@ StateTransitions VirtualControllerState::Tick(uint64_t now_ms, bool diff_home_ke
 }
 
 void VirtualControllerState::YieldToPhysical(uint64_t now_ms) {
-    if (IsLeaseValidLocked(now_ms)) off_order_guard_until_ms_ = now_ms + 100;
+    if (IsLeaseValidLocked(now_ms) || ShouldSuppressHandTracking(now_ms)) off_order_guard_until_ms_ = now_ms + 100;
+    suppress_lease_deadline_ms_ = 0;
     frame_flags_ = 0;
     lease_deadline_ms_ = 0;
 }

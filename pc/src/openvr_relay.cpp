@@ -1,6 +1,7 @@
 #include "pib/openvr_relay.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #ifdef PIB_WITH_OPENVR
 #include <windows.h>
 #include <openvr_capi.h>
@@ -10,6 +11,46 @@
 #endif
 
 namespace pib {
+bool ApplySteamVrObserverInput(const PibSteamVrInputSnapshot& snap, uint64_t now, LighthouseControllerSample& s) {
+    if (snap.magic != PIB_SVR_INPUT_MAGIC || snap.version != PIB_SVR_INPUT_VERSION ||
+        !snap.heartbeat_ms || now < snap.heartbeat_ms || now - snap.heartbeat_ms > 2000 ||
+        snap.controller_count > PIB_SVR_MAX_CONTROLLERS || s.serial.empty()) return false;
+    for (unsigned i = 0; i < snap.controller_count; ++i) {
+        const auto& c = snap.controllers[i];
+        if (!c.connected || s.serial.size() >= sizeof(c.serial) || c.serial[s.serial.size()] ||
+            std::memcmp(s.serial.data(), c.serial, s.serial.size())) continue;
+        if (!c.bool_known && !c.scalar_known) return false;
+        const auto pressed = [&](unsigned bit) { return (c.bool_values & c.bool_known & (1u << bit)) != 0; };
+        const auto scalar = [&](unsigned index) { return c.scalar_known & (1u << index) ? c.scalars[index] : 0.f; };
+        s.a_click = pressed(PIB_SVR_A_CLICK);
+        s.a_touch = pressed(PIB_SVR_A_TOUCH);
+        s.b_click = pressed(PIB_SVR_B_CLICK);
+        s.b_touch = pressed(PIB_SVR_B_TOUCH);
+        s.system_click = pressed(PIB_SVR_SYSTEM_CLICK);
+        s.system_touch = pressed(PIB_SVR_SYSTEM_TOUCH);
+        s.trigger_click = pressed(PIB_SVR_TRIGGER_CLICK);
+        s.trigger_touch = pressed(PIB_SVR_TRIGGER_TOUCH);
+        s.thumbstick_click = pressed(PIB_SVR_THUMBSTICK_CLICK);
+        s.thumbstick_touch = pressed(PIB_SVR_THUMBSTICK_TOUCH);
+        s.trackpad_touch = pressed(PIB_SVR_TRACKPAD_TOUCH);
+        s.trackpad_touch_known = (c.bool_known & (1u << PIB_SVR_TRACKPAD_TOUCH)) != 0;
+        s.trackpad_click = pressed(PIB_SVR_TRACKPAD_CLICK);
+        s.grip_touch = pressed(PIB_SVR_GRIP_TOUCH);
+        s.trigger = scalar(PIB_SVR_TRIGGER);
+        s.trackpad_force = scalar(PIB_SVR_TRACKPAD_FORCE);
+        s.pad_x = scalar(PIB_SVR_TRACKPAD_X);
+        s.pad_y = scalar(PIB_SVR_TRACKPAD_Y);
+        s.stick_x = scalar(PIB_SVR_THUMBSTICK_X);
+        s.stick_y = scalar(PIB_SVR_THUMBSTICK_Y);
+        s.grip_value = scalar(PIB_SVR_GRIP_VALUE);
+        s.grip_force = scalar(PIB_SVR_GRIP_FORCE);
+        for (unsigned j = 0; j < s.finger_curl.size(); ++j) s.finger_curl[j] = scalar(PIB_SVR_FINGER_INDEX + j);
+        s.input_known = true;
+        return true;
+    }
+    return false;
+}
+
 bool SteamVrHmdFreshness::PushReference(FollowSlamAligner& aligner, uint64_t now_ms,
                                         const std::optional<OpenVrHmdSample>& hmd, const Pose3& slam,
                                         bool slam_valid, bool system_ui) {
@@ -162,9 +203,29 @@ struct OpenVrRelay::Runtime {
     VRActionHandle_t haptic{};
     std::map<std::string,VRActionHandle_t,std::less<>> actions;
     std::map<std::string,ControllerPowerActivity> activity;
+    const PibSteamVrInputSnapshot* shared = nullptr;
+    PibSteamVrInputSnapshot last_observation{};
+    uint64_t next_map_attempt = 0;
+    bool observer_active = false;
     ~Runtime() {
+        if (shared) UnmapViewOfFile(shared);
         if (initialized) shutdown();
         if (lib) FreeLibrary(lib);
+    }
+
+    const PibSteamVrInputSnapshot& ReadObserver(uint64_t now) {
+        if (!shared && now >= next_map_attempt) {
+            next_map_attempt = now + 1000;
+            if (auto mapping = OpenFileMappingW(FILE_MAP_READ, FALSE, PIB_SVR_INPUT_SECTION)) {
+                shared = static_cast<const PibSteamVrInputSnapshot*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, sizeof(last_observation)));
+                CloseHandle(mapping); // The view keeps the mapping alive.
+            }
+        }
+        // A busy writer is not a button release. Retain the last coherent
+        // sample across contention; its heartbeat still expires after 2 s.
+        PibSteamVrInputSnapshot snap;
+        if (shared && ReadSteamVrSnapshot(*shared, snap)) last_observation = snap;
+        return last_observation;
     }
 
     void ReadInputs(LighthouseControllerSample& s, int hand) {
@@ -268,6 +329,9 @@ LighthouseFrame OpenVrRelay::Poll(double now_sec) {
         }
     }
     const bool have_actions = r.input->UpdateActionState(&r.set, sizeof(r.set), 1) == 0;
+    const auto& snap = r.ReadObserver(GetTickCount64());
+    const auto observer_tick = GetTickCount64();
+    r.observer_active = false;
     TrackedDevicePose_t poses[k_unMaxTrackedDeviceCount]{};
     r.sys->GetDeviceToAbsoluteTrackingPose(ETrackingUniverseOrigin_TrackingUniverseStanding, 0, poses,
                                           k_unMaxTrackedDeviceCount);
@@ -322,7 +386,8 @@ LighthouseFrame OpenVrRelay::Poll(double now_sec) {
         s.world_from_head = pose;
         s.imu_to_head_world = {}; // OpenVR reports velocity at the device anchor.
         s.lin_vel = Vector(p.vVelocity); s.ang_vel = Vector(p.vAngularVelocity);
-        if (have_actions) r.ReadInputs(s, hand);
+        if (ApplySteamVrObserverInput(snap, observer_tick, s)) r.observer_active = true;
+        else if (have_actions) r.ReadInputs(s, hand);
         auto& activity = r.activity[s.serial];
         s.user_intent_mask = activity.Update(s,now_sec,s.optical_tracking_valid);
         s.hand_switch = activity.UpdateHandSwitch(s,now_sec,s.optical_tracking_valid);
@@ -330,6 +395,7 @@ LighthouseFrame OpenVrRelay::Poll(double now_sec) {
     return f;
 }
 
+bool OpenVrRelay::ObserverActive() const { return runtime_ && runtime_->observer_active; }
 bool OpenVrRelay::SendHaptic(bool right, float amplitude, float frequency_hz, uint32_t duration_ms) {
     if (!runtime_) return false;
     auto& r = *runtime_;
@@ -348,6 +414,7 @@ bool OpenVrRelay::SendHaptic(bool right, float amplitude, float frequency_hz, ui
 }
 #else
 struct OpenVrRelay::Runtime {};
+bool OpenVrRelay::ObserverActive() const { return false; }
 bool OpenVrRelay::Start(std::string* err) {
     if (err) *err = "built without PIB_WITH_OPENVR";
     return false;

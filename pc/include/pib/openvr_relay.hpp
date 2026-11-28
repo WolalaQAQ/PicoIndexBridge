@@ -1,7 +1,10 @@
 #pragma once
 #include "pib/lighthouse_host.hpp"
+#include "pib_steamvr_input.h"
 
 namespace pib {
+bool ApplySteamVrObserverInput(const PibSteamVrInputSnapshot& snap, uint64_t now_tick_ms,
+                               LighthouseControllerSample& sample);
 Pose3 Pose3FromOpenVrMatrix34(const float m[3][4]);
 
 class SteamVrHmdFreshness {
@@ -22,6 +25,7 @@ public:
     ~OpenVrRelay();
     bool Start(std::string* err = nullptr);
     bool IsRunning() const;
+    bool ObserverActive() const;
     void Stop();
     LighthouseFrame Poll(double now_sec);
     bool SendHaptic(bool is_right, float amplitude, float frequency_hz, uint32_t duration_ms);

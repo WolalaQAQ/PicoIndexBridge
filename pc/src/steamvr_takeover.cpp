@@ -201,6 +201,17 @@ SteamVrTakeoverDirective SteamVrTakeoverController::Evaluate(const SteamVrTakeov
     }
 
     d.mode = mode_;
+    const std::array hands{ToArbitrationHand(in.left), ToArbitrationHand(in.right)};
+    const auto putdown_ms = in.knuckles_putdown_sec * 1000;
+    if (!in.steamvr_suppress_hand_tracking_cfg || !any) {
+        steamvr_hand_policy_ = {};
+        steamvr_suppress_active_ = false;
+    } else if (mode_ == Mode::Idle || mode_ == Mode::ClientMenu) {
+        const auto source = steamvr_hand_policy_.Evaluate(now, hands, putdown_ms);
+        if (source == ControllerSource::Knuckles) steamvr_suppress_active_ = true;
+        else if (mode_ == Mode::Idle && source == ControllerSource::Hand) steamvr_suppress_active_ = false;
+    }
+    d.suppress_hand = steamvr_suppress_active_;
     if (mode_ == Mode::Idle) return d;
     d.reason = TakeoverModeName(mode_);
     d.stream_active = true;
@@ -210,15 +221,16 @@ SteamVrTakeoverDirective SteamVrTakeoverController::Evaluate(const SteamVrTakeov
     }
     // The mapper additionally gates each pose on alignment and device tracking.
     d.pose_valid = d.pass_through_inputs = true;
-    d.suppress_hand = in.suppress_hand_tracking_cfg;
+    if (mode_ == Mode::ClientMenu) d.suppress_hand |= in.suppress_hand_tracking_cfg && any;
     d.stream_active = any;
     d.neutral_buttons = release_since_.has_value();
     if (mode_ == Mode::ClientMenu && in.auto_release_for_hand_tracking_cfg) {
         if (home_edge || left_edge || sticks_edge) hand_policy_ = {};
-        else if (hand_policy_.Evaluate(now, {ToArbitrationHand(in.left), ToArbitrationHand(in.right)},
-                                       in.knuckles_putdown_sec * 1000) == ControllerSource::Hand) {
+        else if (hand_policy_.Evaluate(now, hands, putdown_ms) == ControllerSource::Hand) {
             d.stream_active = false;
             d.suppress_hand = false;
+            steamvr_suppress_active_ = false;
+            steamvr_hand_policy_ = hand_policy_;
             d.reason = "knuckles_putdown";
         }
     }

@@ -1,15 +1,22 @@
 @echo off
 setlocal
-call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul
+if defined VSCMD_VER goto compiler_ready
+set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS_INSTALL=%%i"
+if not defined VS_INSTALL exit /b 1
+call "%VS_INSTALL%\VC\Auxiliary\Build\vcvars64.bat" >nul
 if errorlevel 1 exit /b %errorlevel%
+:compiler_ready
 
 set "SCRIPT_DIR=%~dp0"
 set "BUILD_DIR=%SCRIPT_DIR%build"
 if not "%~1"=="" set "BUILD_DIR=%~f1"
 set "CMAKE_BIN=%USERPROFILE%\.cache\pico-android\sdk\cmake\3.22.1\bin\cmake.exe"
 set "NINJA_BIN=%USERPROFILE%\.cache\pico-android\sdk\cmake\3.22.1\bin\ninja.exe"
-set "VCPKG_ROOT=%USERPROFILE%\.cache\openhouse-vcpkg"
-set "OPENHOUSE_DIR=%USERPROFILE%\Documents\openhouse"
+if not exist "%CMAKE_BIN%" set "CMAKE_BIN=cmake"
+if not exist "%NINJA_BIN%" set "NINJA_BIN=ninja"
+if not defined VCPKG_ROOT set "VCPKG_ROOT=%USERPROFILE%\.cache\openhouse-vcpkg"
+if not defined OPENHOUSE_DIR set "OPENHOUSE_DIR=%USERPROFILE%\Documents\openhouse"
 
 echo === Configuring PicoIndexBridge PC (MSVC x64 + OpenHouse liblh + WinRT BLE) ===
 "%CMAKE_BIN%" -S "%SCRIPT_DIR%." -B "%BUILD_DIR%" -G Ninja ^
@@ -18,7 +25,8 @@ echo === Configuring PicoIndexBridge PC (MSVC x64 + OpenHouse liblh + WinRT BLE)
   -DCMAKE_TOOLCHAIN_FILE="%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake" ^
   -DVCPKG_TARGET_TRIPLET=x64-windows-static-avx2 ^
   -DVCPKG_OVERLAY_TRIPLETS="%OPENHOUSE_DIR%\triplets" ^
-  -DPIB_OPENHOUSE_DIR="%OPENHOUSE_DIR%"
+  -DPIB_OPENHOUSE_DIR="%OPENHOUSE_DIR%" ^
+  -DPIB_OPENVR_DIR="%PIB_OPENVR_DIR%"
 if errorlevel 1 exit /b %errorlevel%
 
 echo === Building pib_daemon and pib_tests ===

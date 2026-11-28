@@ -1039,7 +1039,7 @@ void* worker_thread(void*) {
                         std::lock_guard<std::mutex> lk(g_state_mtx);
                         g_state.UpdatePhysicalState(pl, pr);
                         if ((pl || pr) && recv_boot_ms < g_phys_user_until_ms) {
-                            frame.flags &= ~PIB_FLAG_ACTIVE;
+                            frame.flags &= ~(PIB_FLAG_ACTIVE | PIB_FLAG_SUPPRESS_HAND);
                         }
                         tr = g_state.ApplyFrame(frame, recv_boot_ms, recv_mono_ns, diff_home);
                     }
@@ -1073,7 +1073,7 @@ void* worker_thread(void*) {
         const bool refresh_held = active_mask &&
             now - g_last_frame_rx_ms >= pib::kControllerShmMotionMaxAgeMs &&
             now - g_last_pose_publish_ms >= 20ull;
-        if (got_ctrl_frame || route_changed || refresh_held) {
+        if ((got_ctrl_frame && active_mask) || route_changed || refresh_held) {
             publish_controller_poses(now);
         }
         if (got_ctrl_frame || route_changed || now - g_last_live_publish_ms >= 200ull) {

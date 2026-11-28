@@ -39,6 +39,10 @@
 #include "pib/lighthouse_host.hpp"
 #include "pib/openvr_relay.hpp"
 #include "pib/steamvr_takeover.hpp"
+#ifdef PIB_TEST_OBSERVER
+#include "input_capture.hpp"
+#include "hand_preference.hpp"
+#endif
 #include "focus_tracker.h"
 #include "pib/power_manager.hpp"
 #include "pib/process_monitor.hpp"
@@ -1517,6 +1521,9 @@ void TestIndexToPicoMappingAndConfigRoundTrip() {
     cfg.token_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     cfg.bs_sleep_grace_sec = 90;
     cfg.no_pose_grace_sec = 18;
+    EXPECT_TRUE(!cfg.suppress_hand_tracking && cfg.steamvr_suppress_hand_tracking);
+    cfg.suppress_hand_tracking = true;
+    cfg.steamvr_suppress_hand_tracking = false;
     cfg.auto_release_for_hand_tracking = false;
     cfg.knuckles_putdown_sec = 2.25;
     EXPECT_TRUE(cfg.status_port == 29756);
@@ -1531,6 +1538,7 @@ void TestIndexToPicoMappingAndConfigRoundTrip() {
     EXPECT_TRUE(loaded.headset_ip == "192.0.2.88");
     EXPECT_TRUE(loaded.token_hex == cfg.token_hex);
     EXPECT_TRUE(loaded.bs_sleep_grace_sec == 90);
+    EXPECT_TRUE(loaded.suppress_hand_tracking && !loaded.steamvr_suppress_hand_tracking);
     EXPECT_TRUE(loaded.no_pose_grace_sec == 18);
     EXPECT_TRUE(!loaded.auto_release_for_hand_tracking && loaded.knuckles_putdown_sec == 2.25);
     EXPECT_TRUE(loaded.status_port == 0);
@@ -1540,6 +1548,7 @@ void TestIndexToPicoMappingAndConfigRoundTrip() {
     EXPECT_TRUE(pib::LoadBridgeConfig(tmp_path, loaded, &err));
     EXPECT_TRUE(loaded.no_pose_grace_sec == 60 && loaded.bs_sleep_grace_sec == 180 && loaded.status_port == 29756);
     EXPECT_TRUE(loaded.auto_release_for_hand_tracking && loaded.knuckles_putdown_sec == 1.0);
+    EXPECT_TRUE(!loaded.suppress_hand_tracking && loaded.steamvr_suppress_hand_tracking);
     std::ofstream(tmp_path) << R"({"hmd_no_pose_grace_sec":15,"no_pose_grace_sec":60,"bs_sleep_grace_sec":180})";
     EXPECT_TRUE(pib::LoadBridgeConfig(tmp_path, loaded, &err));
     EXPECT_TRUE(loaded.no_pose_grace_sec == 60 && loaded.bs_sleep_grace_sec == 180);
@@ -2162,7 +2171,7 @@ void TestSteamVrTakeover() {
     home(false);
     auto menu = tick(10699);
     EXPECT_TRUE(menu.mode == Mode::PicoMenu && menu.pose_valid && menu.pass_through_inputs &&
-                menu.suppress_hand && !menu.force_right_home);
+                !menu.suppress_hand && !menu.force_right_home);
     home(true);
     EXPECT_TRUE(tick(11000).pass_through_inputs);
     home(false);
@@ -2241,6 +2250,328 @@ void TestSteamVrTakeover() {
     in.focus_known = true;
     EXPECT_TRUE(client(tick(18600))); // A late system sample cannot immediately undo manual release.
     EXPECT_TRUE(tick(19790).mode == Mode::PicoMenu);
+}
+
+void TestObserverSnapshot() {
+    PibSteamVrInputSnapshot shared{}, frame{}, received{};
+    shared.seq = 5;
+    EXPECT_TRUE(!pib::ReadSteamVrSnapshot(shared, received));
+    frame.magic = PIB_SVR_INPUT_MAGIC;
+    frame.version = PIB_SVR_INPUT_VERSION;
+    frame.heartbeat_ms = 1000;
+    frame.vrserver_pid = 1;
+    frame.controller_count = 2;
+    auto& c = frame.controllers[1];
+    std::strcpy(c.serial, "test-right");
+    c.connected = 1;
+    c.bool_values = c.bool_known = (1u << PIB_SVR_BOOL_COUNT) - 1;
+    c.scalar_known = (1u << PIB_SVR_SCALAR_COUNT) - 1;
+    for (unsigned i = 0; i < PIB_SVR_SCALAR_COUNT; ++i) c.scalars[i] = .5f + i;
+    pib::WriteSteamVrSnapshot(shared, frame);
+    EXPECT_TRUE(pib::ReadSteamVrSnapshot(shared, received) && received.seq == 6 && received.vrserver_pid == 1);
+    pib::LighthouseControllerSample s;
+    s.serial = "test-right";
+    EXPECT_TRUE(pib::ApplySteamVrObserverInput(received, 3000, s));
+    EXPECT_TRUE(s.input_known && s.trackpad_touch_known && s.trackpad_touch && s.trackpad_click);
+    EXPECT_TRUE(s.trigger_click && s.trigger_touch && s.system_click && s.system_touch);
+    EXPECT_TRUE(s.a_click && s.a_touch && s.b_click && s.b_touch && s.thumbstick_click && s.thumbstick_touch && s.grip_touch);
+    EXPECT_TRUE(s.trigger == .5f && s.trackpad_force == 1.5f && s.pad_x == 2.5f && s.pad_y == 3.5f);
+    EXPECT_TRUE(s.stick_x == 4.5f && s.stick_y == 5.5f && s.grip_value == 6.5f && s.grip_force == 7.5f);
+    for (unsigned i = 0; i < 4; ++i) EXPECT_TRUE(s.finger_curl[i] == 8.5f + i);
+    pib::SteamVrTakeoverInputs in;
+    in.headset_reachable = s.connected = true;
+    in.right = s;
+    EXPECT_TRUE(pib::SteamVrTakeoverController{}.Evaluate(in).force_right_home);
+    auto& next = received.controllers[1];
+    next.bool_known &= ~(1u << PIB_SVR_TRACKPAD_TOUCH);
+    next.scalar_known &= ~(1u << PIB_SVR_GRIP_FORCE);
+    EXPECT_TRUE(pib::ApplySteamVrObserverInput(received, 1000, s) && !s.trackpad_touch_known && !s.trackpad_touch && !s.grip_force);
+    next.bool_known |= 1u << PIB_SVR_TRACKPAD_TOUCH;
+    next.bool_values = 0;
+    EXPECT_TRUE(pib::ApplySteamVrObserverInput(received, 1001, s) && s.trackpad_touch_known && !s.trackpad_touch);
+    EXPECT_TRUE(!pib::ApplySteamVrObserverInput(received, 3001, s));
+    EXPECT_TRUE(!pib::ApplySteamVrObserverInput(received, 999, s));
+    s.serial = "test";
+    EXPECT_TRUE(!pib::ApplySteamVrObserverInput(received, 1000, s));
+    s.serial = "test-right";
+    next.connected = 0;
+    EXPECT_TRUE(!pib::ApplySteamVrObserverInput(received, 1000, s));
+    next.connected = 1;
+    ++received.version;
+    EXPECT_TRUE(!pib::ApplySteamVrObserverInput(received, 1000, s));
+    --received.version;
+    received.magic = 0;
+    EXPECT_TRUE(!pib::ApplySteamVrObserverInput(received, 1000, s));
+
+    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(frame), nullptr);
+    EXPECT_TRUE(section != nullptr);
+    if (!section) return;
+    auto writer = static_cast<PibSteamVrInputSnapshot*>(MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, sizeof(frame)));
+    auto reader = static_cast<const PibSteamVrInputSnapshot*>(MapViewOfFile(section, FILE_MAP_READ, 0, 0, sizeof(frame)));
+    EXPECT_TRUE(writer && reader);
+    if (writer && reader) {
+        pib::WriteSteamVrSnapshot(*writer, frame);
+        EXPECT_TRUE(pib::ReadSteamVrSnapshot(*reader, received) && received.seq == 2);
+        EXPECT_TRUE(pib::ApplySteamVrObserverInput(received, 1000, s));
+        pib::WriteSteamVrSnapshot(*writer, {});
+        EXPECT_TRUE(pib::ReadSteamVrSnapshot(*reader, received) && !received.vrserver_pid && !received.heartbeat_ms);
+        EXPECT_TRUE(!pib::ApplySteamVrObserverInput(received, 1001, s));
+    }
+    if (reader) UnmapViewOfFile(reader);
+    if (writer) UnmapViewOfFile(writer);
+    CloseHandle(section);
+}
+
+#ifdef PIB_TEST_OBSERVER
+void TestCaptureStore() {
+    pib::InputCapture capture;
+    constexpr const char* booleans[] = {"a/click","a/touch","b/click","b/touch","system/click","system/touch",
+        "trigger/click","trigger/touch","thumbstick/click","thumbstick/touch","trackpad/touch","trackpad/click","grip/touch"};
+    constexpr const char* scalars[] = {"trigger/value","trackpad/force","trackpad/x","trackpad/y","thumbstick/x",
+        "thumbstick/y","grip/value","grip/force","finger/index","finger/middle","finger/ring","finger/pinky"};
+    PibSteamVrControllerInput state{};
+    capture.RegisterBooleanComponent(3, "/input/test/click", 700);
+    capture.RegisterScalarComponent(3, "/input/test/value", 701);
+    capture.RecordBooleanUpdate(700, true, 1);
+    capture.RecordScalarUpdate(701, 1.f, 1);
+    EXPECT_TRUE(!capture.ReadContainerState(3, state));
+    for (unsigned i = 0; i < std::size(booleans); ++i) {
+        capture.RegisterBooleanComponent(1, (std::string("/input/") + booleans[i]).c_str(), i + 1);
+        capture.RecordBooleanUpdate(i + 1, true, 10 + i);
+        EXPECT_TRUE(capture.ReadContainerState(1, state));
+        EXPECT_TRUE(state.bool_known == (2u << i) - 1 && state.bool_values == (1u << i));
+        capture.RecordBooleanUpdate(i + 1, false, 20 + i);
+    }
+    for (unsigned i = 0; i < std::size(scalars); ++i) {
+        capture.RegisterScalarComponent(1, (std::string("/input/") + scalars[i]).c_str(), 100 + i);
+        capture.RecordScalarUpdate(100 + i, float(i) + .25f, 50 + i);
+        EXPECT_TRUE(capture.ReadContainerState(1, state));
+        EXPECT_TRUE(state.scalar_known == (2u << i) - 1 && state.scalars[i] == float(i) + .25f && state.last_input_ms == 50 + i);
+    }
+    capture.RegisterBooleanComponent(2, "/input/trackpad/touch", 300);
+    capture.RecordBooleanUpdate(300, true, 99);
+    EXPECT_TRUE(capture.ReadContainerState(2, state) && state.bool_values == (1u << PIB_SVR_TRACKPAD_TOUCH) && !state.scalar_known);
+    EXPECT_TRUE(capture.ReadContainerState(1, state) && !state.bool_values && state.last_input_ms == 61);
+    capture.RegisterBooleanComponent(2, "/input/trackpad/touch", 301);
+    capture.RecordBooleanUpdate(300, true, 100);
+    EXPECT_TRUE(capture.ReadContainerState(2, state) && !state.bool_values && !state.bool_known);
+    capture.RecordBooleanUpdate(301, true, 102);
+    capture.ClearContainerState(2);
+    EXPECT_TRUE(capture.ReadContainerState(2, state) && !state.bool_values && !state.last_input_ms);
+    capture.RecordBooleanUpdate(301, false, 103);
+    EXPECT_TRUE(capture.ReadContainerState(2, state) && state.bool_known && !state.bool_values && state.last_input_ms == 103);
+}
+
+// Exercise the four public ABI slots in this process, without starting a VR runtime.
+struct MockDriverInput {
+    unsigned updates = 0;
+    virtual vr::EVRInputError CreateBoolean(uint64_t, const char*, uint64_t* out) {
+        *out = 21;
+        return vr::VRInputError_None;
+    }
+    virtual vr::EVRInputError UpdateBoolean(uint64_t, bool, double) {
+        ++updates;
+        SetLastError(43);
+        return vr::VRInputError_None;
+    }
+    virtual vr::EVRInputError CreateScalar(uint64_t, const char*, uint64_t* out, vr::EVRScalarType, vr::EVRScalarUnits) {
+        *out = 22;
+        return vr::VRInputError_None;
+    }
+    virtual vr::EVRInputError UpdateScalar(uint64_t, float, double) {
+        ++updates;
+        return vr::VRInputError_None;
+    }
+};
+class MockCaptureContext final : public vr::IVRDriverContext {
+public:
+    MockDriverInput input;
+    int requests = 0;
+    void* GetGenericInterface(const char* version, vr::EVRInitError* error) override {
+        if (!std::strcmp(version, "IVRDriverInput_005") || !std::strcmp(version, "IVRDriverInput_004") ||
+            !std::strcmp(version, "IVRDriverInput_003")) {
+            ++requests;
+            *error = vr::VRInitError_None;
+            return &input; // SteamVR versions can share the same table.
+        }
+        *error = vr::VRInitError_Init_InterfaceNotFound;
+        return nullptr;
+    }
+    vr::DriverHandle_t GetDriverHandle() override { return 1; }
+};
+void TestCaptureWrappers() {
+    MockCaptureContext context;
+    pib::InputCapture capture;
+    bool started = capture.Start(&context);
+    EXPECT_TRUE(started && context.requests == 3);
+    if (!started) return;
+    auto table = *reinterpret_cast<void* volatile**>(&context.input);
+    using CreateBool = vr::EVRInputError(*)(void*, uint64_t, const char*, uint64_t*);
+    using UpdateBool = vr::EVRInputError(*)(void*, uint64_t, bool, double);
+    using CreateScalar = vr::EVRInputError(*)(void*, uint64_t, const char*, uint64_t*, vr::EVRScalarType, vr::EVRScalarUnits);
+    using UpdateScalar = vr::EVRInputError(*)(void*, uint64_t, float, double);
+    const auto cached = reinterpret_cast<UpdateBool>(table[1]);
+    uint64_t button = 0, scalar = 0;
+    EXPECT_TRUE(!reinterpret_cast<CreateBool>(table[0])(&context.input, 1, "/input/b/click", &button) && button == 21);
+    EXPECT_TRUE(!cached(&context.input, button, true, 0) && GetLastError() == 43);
+    EXPECT_TRUE(!reinterpret_cast<CreateScalar>(table[2])(&context.input, 1, "/input/grip/value", &scalar,
+                vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided) && scalar == 22);
+    EXPECT_TRUE(!reinterpret_cast<UpdateScalar>(table[3])(&context.input, scalar, .75f, 0));
+    capture.Stop();
+    EXPECT_TRUE(!cached(&context.input, button, false, 0) && context.input.updates == 3);
+    PibSteamVrControllerInput state{};
+    EXPECT_TRUE(capture.ReadContainerState(1, state) && state.bool_values == (1u << PIB_SVR_B_CLICK) &&
+                state.scalars[PIB_SVR_GRIP_VALUE] == .75f);
+}
+
+class MockHandProperties final : public vr::IVRProperties {
+public:
+    std::optional<int32_t> priorities[3]{-7, std::nullopt, 42};
+    unsigned writes[3]{};
+    vr::PropertyContainerHandle_t TrackedDeviceToPropertyContainer(vr::TrackedDeviceIndex_t i) override {
+        return i < 3 ? i + 1 : 0;
+    }
+    const char* GetPropErrorNameFromEnum(vr::ETrackedPropertyError) override { return ""; }
+    vr::ETrackedPropertyError ReadPropertyBatch(uint64_t c, vr::PropertyRead_t* batch, uint32_t count) override {
+        for (unsigned i = 0; i < count; ++i) {
+            auto& r = batch[i];
+            auto read = [&](const void* value, uint32_t size, vr::PropertyTypeTag_t tag) {
+                r.unRequiredBufferSize = size;
+                r.unTag = tag;
+                r.eError = size <= r.unBufferSize ? vr::TrackedProp_Success : vr::TrackedProp_BufferTooSmall;
+                if (!r.eError) std::memcpy(r.pvBuffer, value, size);
+            };
+            const char* text = nullptr;
+            const int32_t device_class = vr::TrackedDeviceClass_Controller;
+            switch (r.prop) {
+            case vr::Prop_DeviceClass_Int32: read(&device_class, 4, vr::k_unInt32PropertyTag); break;
+            case vr::Prop_ActualTrackingSystemName_String: text = c == 3 ? "other" : "VirtualDesktop"; break;
+            case vr::Prop_ControllerType_String: text = "vd_hand_controller"; break;
+            case vr::Prop_SerialNumber_String: text = c == 2 ? "HANDR" : "HANDL"; break;
+            case vr::Prop_ControllerHandSelectionPriority_Int32:
+                if (priorities[c-1]) read(&*priorities[c-1], 4, vr::k_unInt32PropertyTag);
+                else { r.eError = vr::TrackedProp_UnknownProperty; r.unTag = r.unRequiredBufferSize = 0; }
+                break;
+            default: return vr::TrackedProp_InvalidOperation;
+            }
+            if (text) read(text, uint32_t(std::strlen(text) + 1), vr::k_unStringPropertyTag);
+        }
+        return vr::TrackedProp_Success;
+    }
+    vr::ETrackedPropertyError WritePropertyBatch(uint64_t c, vr::PropertyWrite_t* w, uint32_t count) override {
+        if (count != 1 || w->prop != vr::Prop_ControllerHandSelectionPriority_Int32) return vr::TrackedProp_InvalidOperation;
+        ++writes[c-1];
+        if (w->writeType == vr::PropertyWrite_Erase) priorities[c-1].reset();
+        else priorities[c-1] = *static_cast<int32_t*>(w->pvBuffer);
+        return w->eError = vr::TrackedProp_Success;
+    }
+};
+
+void TestHandPreference() {
+    MockHandProperties props;
+    pib::HandPreference pref;
+    for (int cycle = 1; cycle <= 2; ++cycle) {
+        pref.Update(props, true);
+        pref.Update(props, true);
+        EXPECT_TRUE(props.priorities[0] == 100 && props.priorities[1] == 100);
+        pref.Update(props, false);
+        pref.Update(props, false);
+        EXPECT_TRUE(props.priorities[0] == -7 && !props.priorities[1]);
+        EXPECT_TRUE(props.writes[0] == 2 * cycle && props.writes[1] == 2 * cycle);
+        EXPECT_TRUE(props.writes[2] == 0 && props.priorities[2] == 42);
+    }
+}
+#endif
+
+void TestSuppressionOnlyLease() {
+    pib::VirtualControllerState state;
+    PibControllerFramePacket frame{};
+    frame.flags = PIB_FLAG_SUPPRESS_HAND;
+    frame.lease_ms = 2000;
+    frame.hands[0].connected = frame.hands[0].system_button = 1; // Ignored on non-active packets.
+    auto apply = [&](uint64_t seq, uint64_t t) {
+        frame.hdr.seq = seq;
+        return state.ApplyFrame(frame, t, t * kNsPerMs, false);
+    };
+    auto tr = apply(2, 100);
+    EXPECT_TRUE(tr.frame_applied && !tr.connect_changed[0] && !tr.connect_changed[1] && !tr.active_input_changed &&
+                !tr.active_input_restore && !tr.key_event_count);
+    EXPECT_TRUE(!state.IsAnyVirtualActive(101) && state.ShouldSuppressHandTracking(101));
+    EXPECT_TRUE(!state.SnapshotLiveState(101).active_mask && !state.lease_deadline_ms());
+    EXPECT_TRUE(!apply(1, 102).frame_applied);
+    EXPECT_TRUE(state.ShouldSuppressHandTracking(2100) && !state.ShouldSuppressHandTracking(2101));
+    EXPECT_TRUE(apply(1, 2200).frame_applied);
+    frame.flags = frame.lease_ms = 0;
+    EXPECT_TRUE(apply(2, 2201).frame_applied && !state.ShouldSuppressHandTracking(2201));
+    frame.flags = PIB_FLAG_SUPPRESS_HAND;
+    EXPECT_TRUE(!apply(1, 2202).frame_applied);
+    EXPECT_TRUE(apply(3, 2202).frame_applied && !state.ShouldSuppressHandTracking(2202));
+    frame.flags |= PIB_FLAG_ACTIVE;
+    frame.lease_ms = 2000;
+    EXPECT_TRUE(apply(4, 2300).active_input_changed && state.ShouldSuppressHandTracking(2300));
+    frame.flags = PIB_FLAG_SUPPRESS_HAND;
+    EXPECT_TRUE(apply(5, 2301).active_input_restore && state.ShouldSuppressHandTracking(2301));
+    EXPECT_TRUE(!state.IsAnyVirtualActive(2301));
+    state.YieldToPhysical(2302);
+    EXPECT_TRUE(!state.ShouldSuppressHandTracking(2302) && !apply(4, 2303).frame_applied);
+}
+
+void TestSteamVrGameplaySuppression() {
+    using Mode = pib::SteamVrTakeoverMode;
+    pib::SteamVrTakeoverController controller;
+    pib::SteamVrTakeoverInputs in;
+    in.headset_reachable = in.right.emplace().connected = true;
+    in.right->serial = "test-right";
+    auto tick = [&](uint64_t now) { in.now_ms = now; return controller.Evaluate(in); };
+    EXPECT_TRUE(!tick(1).suppress_hand);
+    in.right->hand_switch.pickup_ready = true;
+    const auto pickup = tick(2);
+    EXPECT_TRUE(pickup.mode == Mode::Idle && pickup.suppress_hand && !pickup.stream_active);
+    in.right->hand_switch.pickup_ready = false;
+    in.right->hand_switch.putdown_ready = true;
+    EXPECT_TRUE(tick(100).suppress_hand && tick(1099).suppress_hand && !tick(1100).suppress_hand);
+    in.right->hand_switch.pickup_ready = true;
+    in.right->hand_switch.putdown_ready = false;
+    EXPECT_TRUE(tick(1110).suppress_hand);
+    in.right->trigger_click = true;
+    in.right->trackpad_force = .3f;
+    in.right->hand_switch.pickup_ready = false;
+    in.right->hand_switch.putdown_ready = true;
+    for (uint64_t t : {1120, 1121, 1800, 2400}) {
+        const auto hold = tick(t);
+        EXPECT_TRUE(hold.mode == Mode::HomeHold && hold.force_right_home && hold.suppress_hand);
+    }
+    in.right->trigger_click = false;
+    EXPECT_TRUE(tick(2410).suppress_hand && tick(2489).suppress_hand && tick(2490).suppress_hand);
+    in.right->connected = false;
+    EXPECT_TRUE(!tick(2491).suppress_hand);
+    in.right->connected = in.right->hand_switch.pickup_ready = true;
+    in.steamvr_suppress_hand_tracking_cfg = false;
+    EXPECT_TRUE(!tick(2500).suppress_hand);
+
+    controller.Reset();
+    in.steamvr_suppress_hand_tracking_cfg = in.auto_release_for_hand_tracking_cfg = true;
+    in.right->hand_switch.putdown_ready = false;
+    EXPECT_TRUE(tick(3000).suppress_hand);
+    in.left.emplace().connected = true;
+    in.left->serial = "test-left";
+    in.left->trigger_click = true;
+    in.left->trackpad_force = .3f;
+    EXPECT_TRUE(tick(3001).suppress_hand);
+    in.left->trigger_click = false;
+    const auto client = tick(4101);
+    EXPECT_TRUE(client.mode == Mode::ClientMenu && client.stream_active && client.suppress_hand);
+    in.right->hand_switch.pickup_ready = false;
+    in.right->hand_switch.putdown_ready = in.left->hand_switch.putdown_ready = true;
+    EXPECT_TRUE(tick(4102).suppress_hand && tick(5101).suppress_hand);
+    const auto released = tick(5102);
+    EXPECT_TRUE(!released.stream_active && !released.suppress_hand);
+    in.left->trigger_click = in.right->trigger_click = true;
+    in.left->hand_switch.putdown_ready = in.right->hand_switch.putdown_ready = false;
+    const auto back = tick(5103);
+    EXPECT_TRUE(back.mode == Mode::Idle && !back.suppress_hand && !back.stream_active);
+    in.right->hand_switch.pickup_ready = true;
+    EXPECT_TRUE(tick(5104).suppress_hand);
 }
 
 void TestControllerShmEncoderAndRingBuffer() {
@@ -2681,6 +3012,14 @@ void TestStatusHttpLoopback() {
 } // namespace
 
 int main(int argc, char** argv) {
+    TestObserverSnapshot();
+    TestSuppressionOnlyLease();
+    TestSteamVrGameplaySuppression();
+#ifdef PIB_TEST_OBSERVER
+    TestCaptureStore();
+    TestCaptureWrappers();
+    TestHandPreference();
+#endif
     TestSystemFocusTracker();
     TestOpenVrPose();
     TestSteamVrHmdCoast();

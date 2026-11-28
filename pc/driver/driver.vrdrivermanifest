@@ -1,0 +1,8 @@
+{
+  "alwaysActivate": true,
+  "name": "pib_observer",
+  "directory": "",
+  "resourceOnly": false,
+  "hmd_presence": [],
+  "loadPriority": 1000
+}

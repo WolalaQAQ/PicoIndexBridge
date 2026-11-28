@@ -20,6 +20,13 @@ set(PIB_OPENHOUSE_DIR "$ENV{USERPROFILE}/Documents/openhouse" CACHE PATH "Path t
 find_package(nlohmann_json REQUIRED)
 option(PIB_BUILD_WITH_OPENVR "Enable read-only SteamVR OpenVR relay in pib_daemon" ON)
 set(PIB_OPENVR_DIR "" CACHE PATH "Path to ValveSoftware/openvr SDK checkout")
+if(NOT PIB_OPENVR_DIR)
+    if(DEFINED ENV{PIB_OPENVR_DIR} AND NOT "$ENV{PIB_OPENVR_DIR}" STREQUAL "")
+        set(PIB_OPENVR_DIR "$ENV{PIB_OPENVR_DIR}")
+    elseif(DEFINED ENV{OPENVR_ROOT} AND NOT "$ENV{OPENVR_ROOT}" STREQUAL "")
+        set(PIB_OPENVR_DIR "$ENV{OPENVR_ROOT}")
+    endif()
+endif()
 
 if(PIB_BUILD_WITH_OPENHOUSE AND EXISTS "${PIB_OPENHOUSE_DIR}/CMakeLists.txt")
     # Build ONLY liblh + its tracking/usb libraries (skip tests/viewer/tools/driver)
@@ -82,6 +89,21 @@ add_executable(pib_tests
 target_include_directories(pib_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../headset/hook/src)
 target_link_libraries(pib_tests PRIVATE pib_core)
+if(PIB_BUILD_WITH_OPENVR AND EXISTS "${PIB_OPENVR_DIR}/headers/openvr_driver.h")
+    add_library(pib_capture STATIC driver/input_capture.cpp driver/hand_preference.cpp)
+    target_include_directories(pib_capture PUBLIC driver ../protocol "${PIB_OPENVR_DIR}/headers")
+    target_compile_definitions(pib_tests PRIVATE PIB_TEST_OBSERVER=1)
+    target_link_libraries(pib_tests PRIVATE pib_capture)
+    add_library(driver_pib_observer SHARED driver/observer_driver.cpp)
+    target_link_libraries(driver_pib_observer PRIVATE pib_capture)
+    set(driver_root "${CMAKE_BINARY_DIR}/driver_pib_observer")
+    set_target_properties(driver_pib_observer PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "$<1:${driver_root}/bin/win64>")
+    add_custom_command(TARGET driver_pib_observer POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/driver/driver.vrdrivermanifest" "${driver_root}"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${PIB_OPENVR_DIR}/LICENSE" "${driver_root}/OPENVR-LICENSE.txt"
+        VERBATIM)
+endif()
 if(PIB_HAS_LIBLH AND WIN32)
     add_custom_command(TARGET pib_tests POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different

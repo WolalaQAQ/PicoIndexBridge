@@ -39,6 +39,7 @@ struct LighthouseControllerSample {
     bool  trigger_click = false;
     bool  thumbstick_click = false;
     bool  trackpad_touch = false;
+    bool  trackpad_click = false;
     bool  trackpad_touch_known = false;
     bool  grip_touch = false;
     bool  a_touch = false;

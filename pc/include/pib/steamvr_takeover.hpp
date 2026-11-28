@@ -13,6 +13,7 @@ struct SteamVrTakeoverInputs {
     std::optional<LighthouseControllerSample> left, right;
     bool suppress_hand_tracking_cfg = false, auto_release_for_hand_tracking_cfg = false;
     double knuckles_putdown_sec = 1.0;
+    bool steamvr_suppress_hand_tracking_cfg = true;
 };
 
 struct SteamVrTakeoverDirective {
@@ -45,5 +46,7 @@ private:
     std::optional<uint64_t> client_left_down_, first_click_up_;
     std::optional<uint64_t> release_since_;
     HandSwitchPolicy hand_policy_;
+    HandSwitchPolicy steamvr_hand_policy_;
+    bool steamvr_suppress_active_ = false;
 };
 }
