@@ -165,6 +165,7 @@ jobs:
         run: |
           tag="${GITHUB_REF_NAME}"
           gh release create "$tag" \
+            --repo "${{ github.repository }}" \
             "release-assets/PicoIndexBridge-${tag}.zip" \
             "release-assets/SHA256SUMS.txt" \
             --title "PicoIndexBridge ${tag}" \
