@@ -1,5 +1,7 @@
 @echo off
 setlocal
+set "SAVED_VCPKG_ROOT=%VCPKG_ROOT%"
+if defined PIB_VCPKG_ROOT set "SAVED_VCPKG_ROOT=%PIB_VCPKG_ROOT%"
 if defined VSCMD_VER goto compiler_ready
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
 for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS_INSTALL=%%i"
@@ -7,6 +9,7 @@ if not defined VS_INSTALL exit /b 1
 call "%VS_INSTALL%\VC\Auxiliary\Build\vcvars64.bat" >nul
 if errorlevel 1 exit /b %errorlevel%
 :compiler_ready
+if defined SAVED_VCPKG_ROOT set "VCPKG_ROOT=%SAVED_VCPKG_ROOT%"
 
 set "SCRIPT_DIR=%~dp0"
 set "BUILD_DIR=%SCRIPT_DIR%build"
