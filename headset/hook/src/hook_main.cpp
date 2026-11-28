@@ -287,7 +287,7 @@ void dispatch_transitions(const pib::StateTransitions& tr) {
     bool announce_controller = tr.active_input_changed;
     if (g_reassert_active_input.exchange(false)) {
         std::lock_guard<std::mutex> lk(g_state_mtx);
-        announce_controller = g_state.IsAnyVirtualActive(now_boottime_ms());
+        announce_controller |= g_state.IsAnyVirtualActive(now_boottime_ms());
     }
     if (announce_controller) {
         FnActiveInputCallback acb = g_active_input_cb.load(std::memory_order_acquire);
@@ -297,6 +297,16 @@ void dispatch_transitions(const pib::StateTransitions& tr) {
             acb(&t);
         } else {
             g_reassert_active_input.store(true);
+        }
+    } else if (tr.active_input_restore) {
+        pxrActiveInputDeviceType orig_type = PXR_ACTIVE_INPUT_CONTROLLER;
+        if (g_orig_GetActiveInput && g_orig_GetActiveInput(&orig_type) == 0 &&
+            orig_type != PXR_ACTIVE_INPUT_CONTROLLER) {
+            FnActiveInputCallback acb = g_active_input_cb.load(std::memory_order_acquire);
+            if (acb) {
+                LOGI("restore active_input_cb type=%d", (int)orig_type);
+                acb(&orig_type);
+            }
         }
     }
 

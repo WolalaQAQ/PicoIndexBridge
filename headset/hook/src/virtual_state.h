@@ -24,6 +24,7 @@ struct StateTransitions {
     bool connect_changed[2] = {false, false};
     int  connect_state[2]   = {0, 0};
     bool active_input_changed = false;
+    bool active_input_restore = false;
     pxrActiveInputDeviceType active_input_type = PXR_ACTIVE_INPUT_CONTROLLER;
     int  key_event_count = 0;
     VirtualKeyEvent key_events[4] = {};

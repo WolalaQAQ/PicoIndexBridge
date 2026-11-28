@@ -1994,6 +1994,28 @@ void TestVirtualTrackingAcquisition() {
     EXPECT_TRUE(next().active_input_changed && !next().active_input_changed);
 }
 
+void TestVirtualActiveInputRestore() {
+    for (bool explicit_off : {true, false}) {
+        pib::VirtualControllerState state;
+        state.UpdatePhysicalState(true, true);
+        PibControllerFramePacket frame{};
+        frame.hdr.seq = 1;
+        frame.flags = PIB_FLAG_ACTIVE | PIB_FLAG_PREFER_VIRTUAL;
+        frame.lease_ms = PIB_DEFAULT_LEASE_MS;
+        frame.hands[1].connected = 1;
+        const auto active = state.ApplyFrame(frame, 1, kNsPerMs, false);
+        EXPECT_TRUE(active.active_input_changed && !active.active_input_restore);
+
+        ++frame.hdr.seq;
+        frame.flags = 0;
+        const auto release_ms = explicit_off ? 2 : state.lease_deadline_ms() + 1;
+        const auto released = explicit_off ? state.ApplyFrame(frame, release_ms, release_ms * kNsPerMs, false)
+                                           : state.Tick(release_ms, false);
+        EXPECT_TRUE(released.active_input_restore && !released.active_input_changed);
+        EXPECT_TRUE(!state.Tick(release_ms + 1, false).active_input_restore);
+    }
+}
+
 void TestSteamVrTakeover() {
     using Mode = pib::SteamVrTakeoverMode;
     pib::SteamVrTakeoverController ctrl;
@@ -2663,6 +2685,7 @@ int main(int argc, char** argv) {
     TestOpenVrPose();
     TestSteamVrHmdCoast();
     TestVirtualTrackingAcquisition();
+    TestVirtualActiveInputRestore();
     TestSteamVrTakeover();
     TestCryptoAndProtocol();
     TestConfigParsersAndLiveDiscovery();

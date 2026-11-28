@@ -176,6 +176,7 @@ StateTransitions VirtualControllerState::ReconcileEdges(uint64_t now_ms, bool di
         tr.active_input_type = PXR_ACTIVE_INPUT_CONTROLLER;
     } else if (!any_virtual && announced_active_controller_) {
         announced_active_controller_ = false;
+        tr.active_input_restore = true;
     }
 
     return tr;
