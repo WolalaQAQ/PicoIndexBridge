@@ -1,0 +1,324 @@
+#include "pib/openvr_relay.hpp"
+#include <algorithm>
+#include <cmath>
+#ifdef PIB_WITH_OPENVR
+#include <windows.h>
+#include <openvr_capi.h>
+#include <nlohmann/json.hpp>
+#include <filesystem>
+#include <fstream>
+#endif
+
+namespace pib {
+Pose3 Pose3FromOpenVrMatrix34(const float m[3][4]) {
+    Quat q;
+    const double trace = m[0][0] + m[1][1] + m[2][2];
+    if (trace > 0) {
+        const double s = 2 * std::sqrt(1 + trace);
+        q = {s / 4, (m[2][1]-m[1][2])/s, (m[0][2]-m[2][0])/s, (m[1][0]-m[0][1])/s};
+    } else {
+        // Start with the largest diagonal component; stable even at 180 degrees.
+        int i = m[1][1] > m[0][0] ? 1 : 0;
+        if (m[2][2] > m[i][i]) i = 2;
+        const int j = (i+1)%3, k = (i+2)%3;
+        const double s = 2 * std::sqrt(1.0 + m[i][i] - m[j][j] - m[k][k]);
+        double xyz[3];
+        xyz[i] = s/4;
+        xyz[j] = (m[i][j]+m[j][i])/s;
+        xyz[k] = (m[i][k]+m[k][i])/s;
+        q = {(m[k][j]-m[j][k])/s, xyz[0], xyz[1], xyz[2]};
+    }
+    return {q.normalized(), {m[0][3], m[1][3], m[2][3]}};
+}
+
+#ifdef PIB_WITH_OPENVR
+namespace {
+namespace fs = std::filesystem;
+using json = nlohmann::json;
+constexpr char kSet[] = "/actions/pib";
+constexpr const char* kHands[] = {"/user/hand/left", "/user/hand/right"};
+struct Binding { const char *name, *type, *source, *mode, *slot; };
+constexpr Binding kBindings[] = {
+    {"a_click","boolean","a","button","click"}, {"a_touch","boolean","a","button","touch"},
+    {"b_click","boolean","b","button","click"}, {"b_touch","boolean","b","button","touch"},
+    {"trigger_click","boolean","trigger","trigger","click"}, {"trigger_touch","boolean","trigger","trigger","touch"},
+    {"trigger","vector1","trigger","trigger","pull"},
+    {"thumbstick_click","boolean","thumbstick","joystick","click"},
+    {"thumbstick_touch","boolean","thumbstick","joystick","touch"},
+    {"thumbstick","vector2","thumbstick","joystick","position"},
+    {"trackpad_touch","boolean","trackpad","trackpad","touch"},
+    {"trackpad","vector2","trackpad","trackpad","position"},
+    {"trackpad_force","vector1","trackpad","force_sensor","force"},
+    {"grip_touch","boolean","grip","trigger","touch"}, {"grip_value","vector1","grip","trigger","pull"},
+    {"grip_force","vector1","grip","force_sensor","force"},
+    {"finger_index","vector1","finger/index","trigger","pull"},
+    {"finger_middle","vector1","finger/middle","trigger","pull"},
+    {"finger_ring","vector1","finger/ring","trigger","pull"},
+    {"finger_pinky","vector1","finger/pinky","trigger","pull"},
+};
+
+HMODULE LoadRuntime(const fs::path& local) {
+    std::ifstream file(local / "openvr/openvrpaths.vrpath");
+    const auto paths = json::parse(file, nullptr, false);
+    if (paths.contains("runtime") && paths["runtime"].is_array() && !paths["runtime"].empty() &&
+        paths["runtime"][0].is_string()) {
+        const auto& runtime = paths["runtime"][0].get_ref<const std::string&>();
+        const fs::path dll = fs::path(std::u8string(runtime.begin(), runtime.end())) / "bin/win64/openvr_api.dll";
+        if (dll.is_absolute()) {
+            if (auto lib = LoadLibraryW(dll.c_str())) return lib;
+        }
+    }
+    wchar_t exe[32768];
+    const auto len = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
+    if (len && len < std::size(exe)) {
+        auto dll = fs::path(exe).parent_path() / "openvr_api.dll";
+        if (auto lib = LoadLibraryW(dll.c_str())) return lib;
+    }
+    return LoadLibraryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\SteamVR\\bin\\win64\\openvr_api.dll");
+}
+
+std::string WriteManifest(const fs::path& dir) {
+    json manifest = {{"action_sets", {{{"name", kSet}, {"usage", "leftright"}}}},
+                     {"default_bindings", {{{"controller_type","knuckles"}, {"binding_url","binding_knuckles.json"}}}}};
+    json binding = {{"controller_type","knuckles"}, {"name","PicoIndexBridge Index controls"},
+                    {"description","PicoIndexBridge Index controls"}};
+    auto& set = binding["bindings"][kSet];
+    const std::string prefix = std::string(kSet) + "/in/";
+    for (auto& b : kBindings)
+        manifest["actions"].push_back({{"name", prefix + b.name}, {"type", b.type}});
+    const auto haptic = std::string(kSet) + "/out/haptic";
+    manifest["actions"].push_back({{"name", haptic}, {"type", "vibration"}});
+    for (std::string hand : kHands) {
+        std::map<std::pair<std::string,std::string>, json> sources;
+        for (auto& b : kBindings)
+            sources[{hand + "/input/" + b.source, b.mode}][b.slot] = {{"output", prefix + b.name}};
+        for (auto& [key, inputs] : sources)
+            set["sources"].push_back({{"path",key.first}, {"mode",key.second}, {"inputs",inputs}});
+        set["haptics"].push_back({{"path",hand + "/output/haptic"}, {"output",haptic}});
+    }
+    fs::create_directories(dir);
+    auto write = [&](const char* name, const json& body) {
+        std::ofstream file;
+        file.exceptions(std::ios::badbit | std::ios::failbit);
+        file.open(dir / name);
+        file << body.dump(2);
+        file.close();
+    };
+    write("binding_knuckles.json", binding);
+    write("actions.json", manifest);
+    auto utf8 = (dir / "actions.json").u8string();
+    return {utf8.begin(), utf8.end()};
+}
+
+std::string Property(VR_IVRSystem_FnTable* sys, uint32_t index, ETrackedDeviceProperty key) {
+    char value[1024]{};
+    ETrackedPropertyError error{};
+    sys->GetStringTrackedDeviceProperty(index, key, value, sizeof(value), &error);
+    return error == ETrackedPropertyError_TrackedProp_Success ? value : "";
+}
+Vec3 Vector(const HmdVector3_t& v) { return {v.v[0],v.v[1],v.v[2]}; }
+}
+
+struct OpenVrRelay::Runtime {
+    HMODULE lib = nullptr;
+    void (*shutdown)() = nullptr;
+    bool initialized = false;
+    VR_IVRSystem_FnTable* sys = nullptr;
+    VR_IVRInput_FnTable* input = nullptr;
+    VRActiveActionSet_t set{};
+    VRInputValueHandle_t hands[2]{};
+    TrackedDeviceIndex_t selected[2]{k_unTrackedDeviceIndexInvalid,k_unTrackedDeviceIndexInvalid};
+    VRActionHandle_t haptic{};
+    std::map<std::string,VRActionHandle_t,std::less<>> actions;
+    std::map<std::string,ControllerPowerActivity> activity;
+    ~Runtime() {
+        if (initialized) shutdown();
+        if (lib) FreeLibrary(lib);
+    }
+
+    void ReadInputs(LighthouseControllerSample& s, int hand) {
+        // A mixed-driver installation can assign /user/hand to a different controller.
+        // Never attach that controller's actions to a lighthouse pose.
+        std::map<VRInputValueHandle_t,bool> origins;
+        auto matches = [&](VRInputValueHandle_t origin) {
+            auto [it, inserted] = origins.try_emplace(origin, false);
+            if (inserted) {
+                InputOriginInfo_t info{};
+                it->second = input->GetOriginTrackedDeviceInfo(origin, &info, sizeof(info)) == 0 &&
+                             info.trackedDeviceIndex == selected[hand];
+            }
+            s.input_known |= it->second;
+            return it->second;
+        };
+        auto digital = [&](const char* name) {
+            InputDigitalActionData_t data{};
+            return input->GetDigitalActionData(actions.find(name)->second, &data, sizeof(data), hands[hand]) == 0 &&
+                   data.bActive && matches(data.activeOrigin) && data.bState;
+        };
+        auto analog = [&](const char* name) {
+            InputAnalogActionData_t data{};
+            if (input->GetAnalogActionData(actions.find(name)->second, &data, sizeof(data), hands[hand]) == 0 &&
+                data.bActive && matches(data.activeOrigin)) return data;
+            return InputAnalogActionData_t{};
+        };
+        s.a_click = digital("a_click"); s.a_touch = digital("a_touch");
+        s.b_click = digital("b_click"); s.b_touch = digital("b_touch");
+        s.trigger_click = digital("trigger_click"); s.trigger_touch = digital("trigger_touch");
+        s.thumbstick_click = digital("thumbstick_click"); s.thumbstick_touch = digital("thumbstick_touch");
+        s.trackpad_touch = digital("trackpad_touch"); s.grip_touch = digital("grip_touch");
+        s.trigger = analog("trigger").x;
+        s.grip_value = analog("grip_value").x; s.grip_force = analog("grip_force").x;
+        s.trackpad_force = analog("trackpad_force").x;
+        s.finger_curl = {analog("finger_index").x, analog("finger_middle").x,
+                         analog("finger_ring").x, analog("finger_pinky").x};
+        auto stick = analog("thumbstick"), pad = analog("trackpad");
+        s.stick_x = stick.x; s.stick_y = stick.y;
+        s.pad_x = pad.x; s.pad_y = pad.y;
+    }
+};
+
+bool OpenVrRelay::Start(std::string* err) {
+    if (IsRunning()) return true;
+    auto fail = [&](std::string message) { if (err) *err = std::move(message); return false; };
+    auto r = std::make_unique<Runtime>();
+    const wchar_t* local = _wgetenv(L"LOCALAPPDATA");
+    if (!local) return fail("LOCALAPPDATA is unavailable");
+    r->lib = LoadRuntime(local);
+    if (!r->lib) return fail("openvr_api.dll not found");
+    auto init = reinterpret_cast<uint32_t(*)(EVRInitError*,EVRApplicationType,const char*)>(
+        GetProcAddress(r->lib,"VR_InitInternal2"));
+    auto get = reinterpret_cast<void*(*)(const char*, EVRInitError*)>(GetProcAddress(r->lib,"VR_GetGenericInterface"));
+    auto describe = reinterpret_cast<const char*(*)(EVRInitError)>(GetProcAddress(r->lib,"VR_GetVRInitErrorAsEnglishDescription"));
+    r->shutdown = reinterpret_cast<void(*)()>(GetProcAddress(r->lib,"VR_ShutdownInternal"));
+    if (!init || !r->shutdown || !get || !describe) return fail("incomplete OpenVR exports");
+    EVRInitError e{};
+    init(&e, EVRApplicationType_VRApplication_Background, nullptr);
+    if (e) return fail(describe(e));
+    r->initialized = true;
+    const std::string fn = "FnTable:";
+    r->sys = static_cast<VR_IVRSystem_FnTable*>(get((fn + IVRSystem_Version).c_str(), &e));
+    if (!r->sys || e) return fail(describe(e));
+    r->input = static_cast<VR_IVRInput_FnTable*>(get((fn + IVRInput_Version).c_str(), &e));
+    if (!r->input || e) return fail(describe(e));
+    try {
+        auto path = WriteManifest(fs::path(local) / "PicoIndexBridge/openvr");
+        if (auto error = r->input->SetActionManifestPath(path.data()))
+            return fail("SetActionManifestPath: " + std::to_string(error));
+    } catch (const std::exception& ex) { return fail(ex.what()); }
+    std::string set = kSet, haptic = set + "/out/haptic";
+    if (r->input->GetActionSetHandle(set.data(), &r->set.ulActionSet) ||
+        r->input->GetActionHandle(haptic.data(), &r->haptic)) return fail("missing PIB action set/haptic");
+    r->set.nPriority = 0;
+    for (int i = 0; i < 2; ++i) {
+        std::string hand = kHands[i];
+        if (r->input->GetInputSourceHandle(hand.data(), &r->hands[i])) return fail(hand);
+    }
+    for (auto& b : kBindings) {
+        auto path = set + "/in/" + b.name;
+        if (r->input->GetActionHandle(path.data(), &r->actions[b.name])) return fail(path);
+    }
+    runtime_ = std::move(r);
+    return true;
+}
+
+LighthouseFrame OpenVrRelay::Poll(double now_sec) {
+    LighthouseFrame f;
+    if (!runtime_) return f;
+    auto& r = *runtime_;
+    VREvent_t event{};
+    while (r.sys->PollNextEvent(&event, sizeof(event))) {
+        if (event.eventType == EVREventType_VREvent_Quit) {
+            r.sys->AcknowledgeQuit_Exiting();
+            Stop();
+            return {};
+        }
+    }
+    const bool have_actions = r.input->UpdateActionState(&r.set, sizeof(r.set), 1) == 0;
+    TrackedDevicePose_t poses[k_unMaxTrackedDeviceCount]{};
+    r.sys->GetDeviceToAbsoluteTrackingPose(ETrackingUniverseOrigin_TrackingUniverseRawAndUncalibrated, 0, poses,
+                                          k_unMaxTrackedDeviceCount);
+    f.host_time_sec = now_sec;
+    std::fill(std::begin(r.selected), std::end(r.selected), k_unTrackedDeviceIndexInvalid);
+    for (uint32_t i = 0; i < k_unMaxTrackedDeviceCount; ++i) {
+        const auto& p = poses[i];
+        if (!p.bDeviceIsConnected || Property(r.sys,i,ETrackedDeviceProperty_Prop_TrackingSystemName_String) != "lighthouse") continue;
+        const auto cls = r.sys->GetTrackedDeviceClass(i);
+        PowerDeviceSnapshot pd;
+        pd.is_tracker = cls == ETrackedDeviceClass_TrackedDeviceClass_GenericTracker;
+        pd.is_controller = cls == ETrackedDeviceClass_TrackedDeviceClass_Controller;
+        if (!pd.is_controller && !pd.is_tracker) continue;
+        pd.serial = Property(r.sys,i,ETrackedDeviceProperty_Prop_SerialNumber_String);
+        if (pd.serial.empty()) continue;
+        pd.connected = true;
+        pd.tracking_valid = p.bPoseIsValid;
+        ETrackedPropertyError e{};
+        float battery = r.sys->GetFloatTrackedDeviceProperty(i,ETrackedDeviceProperty_Prop_DeviceBatteryPercentage_Float,&e);
+        pd.battery_pct = !e && std::isfinite(battery) ? int(std::lround(std::clamp(battery,0.f,1.f)*100)) : 100;
+        pd.charging = r.sys->GetBoolTrackedDeviceProperty(i,ETrackedDeviceProperty_Prop_DeviceIsCharging_Bool,&e) && !e;
+        f.power_devices.push_back(pd);
+        auto pose = p.bPoseIsValid ? Pose3FromOpenVrMatrix34(p.mDeviceToAbsoluteTracking.m) : Pose3{};
+        if (pd.is_tracker) {
+            if (f.trackers.empty() && (cfg_.head_tracker_serial.empty() || pd.serial == cfg_.head_tracker_serial))
+                f.trackers.push_back({pd.serial,true,pd.charging,p.bPoseIsValid,now_sec,pose,Vector(p.vAngularVelocity)});
+            continue;
+        }
+        int hand;
+        if (pd.serial == cfg_.left_controller_serial) hand = 0;
+        else if (pd.serial == cfg_.right_controller_serial) hand = 1;
+        else {
+            if (Property(r.sys,i,ETrackedDeviceProperty_Prop_ControllerType_String) != "knuckles") continue;
+            auto role = r.sys->GetControllerRoleForTrackedDeviceIndex(i);
+            if (role != ETrackedControllerRole_TrackedControllerRole_LeftHand && role != ETrackedControllerRole_TrackedControllerRole_RightHand)
+                role = static_cast<ETrackedControllerRole>(r.sys->GetInt32TrackedDeviceProperty(i,ETrackedDeviceProperty_Prop_ControllerRoleHint_Int32,&e));
+            if (role == ETrackedControllerRole_TrackedControllerRole_LeftHand) hand = 0;
+            else if (role == ETrackedControllerRole_TrackedControllerRole_RightHand) hand = 1;
+            else continue;
+            if (r.selected[hand] != k_unTrackedDeviceIndexInvalid) continue;
+        }
+        r.selected[hand] = i;
+        auto& s = (hand ? f.right : f.left).emplace();
+        s.serial = pd.serial; s.connected = true; s.charging = pd.charging; s.battery_percent = pd.battery_pct;
+        s.tracking_valid = pd.tracking_valid;
+        s.optical_tracking_valid = s.tracking_valid && p.eTrackingResult == ETrackingResult_TrackingResult_Running_OK;
+        s.world_from_head = pose;
+        s.imu_to_head_world = {}; // OpenVR reports velocity at the device anchor.
+        s.lin_vel = Vector(p.vVelocity); s.ang_vel = Vector(p.vAngularVelocity);
+        if (have_actions) r.ReadInputs(s, hand);
+        auto& activity = r.activity[s.serial];
+        s.user_intent_mask = activity.Update(s,now_sec,s.optical_tracking_valid);
+        s.hand_switch = activity.UpdateHandSwitch(s,now_sec,s.optical_tracking_valid);
+    }
+    return f;
+}
+
+bool OpenVrRelay::SendHaptic(bool right, float amplitude, float frequency_hz, uint32_t duration_ms) {
+    if (!runtime_) return false;
+    auto& r = *runtime_;
+    if (r.selected[right] == k_unTrackedDeviceIndexInvalid) return false;
+    VRInputValueHandle_t origins[k_unMaxActionOriginCount]{};
+    if (r.input->GetActionOrigins(r.set.ulActionSet, r.haptic, origins, k_unMaxActionOriginCount)) return false;
+    for (auto origin : origins) {
+        if (!origin) break;
+        InputOriginInfo_t info{};
+        if (!r.input->GetOriginTrackedDeviceInfo(origin,&info,sizeof(info)) &&
+            info.trackedDeviceIndex == r.selected[right] && info.devicePath == r.hands[right])
+            return !r.input->TriggerHapticVibrationAction(r.haptic,0,std::clamp(duration_ms*.001f,.002f,2.f),
+                frequency_hz > 0 ? frequency_hz : 160.f,std::clamp(amplitude,0.f,1.f),info.devicePath);
+    }
+    return false;
+}
+#else
+struct OpenVrRelay::Runtime {};
+bool OpenVrRelay::Start(std::string* err) {
+    if (err) *err = "built without PIB_WITH_OPENVR";
+    return false;
+}
+LighthouseFrame OpenVrRelay::Poll(double) { return {}; }
+bool OpenVrRelay::SendHaptic(bool, float, float, uint32_t) { return false; }
+#endif
+
+OpenVrRelay::OpenVrRelay(const BridgeConfig& cfg) : cfg_(cfg) {}
+OpenVrRelay::~OpenVrRelay() = default;
+bool OpenVrRelay::IsRunning() const { return runtime_ != nullptr; }
+void OpenVrRelay::Stop() { runtime_.reset(); }
+}

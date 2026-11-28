@@ -18,6 +18,8 @@ option(PIB_BUILD_WITH_OPENHOUSE "Embed openhouse liblh runtime in pib_daemon" ON
 set(PIB_OPENHOUSE_DIR "$ENV{USERPROFILE}/Documents/openhouse" CACHE PATH "Path to YusufOzmen01/openhouse checkout")
 
 find_package(nlohmann_json REQUIRED)
+option(PIB_BUILD_WITH_OPENVR "Enable read-only SteamVR OpenVR relay in pib_daemon" ON)
+set(PIB_OPENVR_DIR "" CACHE PATH "Path to ValveSoftware/openvr SDK checkout")
 
 if(PIB_BUILD_WITH_OPENHOUSE AND EXISTS "${PIB_OPENHOUSE_DIR}/CMakeLists.txt")
     # Build ONLY liblh + its tracking/usb libraries (skip tests/viewer/tools/driver)
@@ -41,6 +43,8 @@ add_library(pib_core STATIC
     src/process_monitor.cpp
     src/status_api.cpp
     src/udp_bridge.cpp
+    src/openvr_relay.cpp
+    src/steamvr_takeover.cpp
     src/lighthouse_host.cpp)
 target_include_directories(pib_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -50,6 +54,10 @@ target_link_libraries(pib_core PUBLIC
     ws2_32
     advapi32
     windowsapp)
+if(PIB_BUILD_WITH_OPENVR AND EXISTS "${PIB_OPENVR_DIR}/headers/openvr_capi.h")
+    target_compile_definitions(pib_core PUBLIC PIB_WITH_OPENVR=1)
+    target_include_directories(pib_core PRIVATE "${PIB_OPENVR_DIR}/headers")
+endif()
 if(PIB_HAS_LIBLH)
     target_compile_definitions(pib_core PUBLIC PIB_WITH_LIBLH=1)
     target_link_libraries(pib_core PUBLIC lh::lh)
@@ -68,6 +76,7 @@ endif()
 # Host unit + loopback integration test (also compiles headset/hook/src/virtual_state.cpp!)
 add_executable(pib_tests
     tests/test_pib_pc.cpp
+    ../headset/hook/src/focus_tracker.cpp
     ../headset/hook/src/virtual_state.cpp
     ../headset/hook/src/controller_shm.cpp)
 target_include_directories(pib_tests PRIVATE

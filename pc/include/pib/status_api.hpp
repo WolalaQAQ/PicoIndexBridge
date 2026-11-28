@@ -26,6 +26,8 @@ struct StatusSnapshot {
     uint32_t pid = 0;
     double uptime_sec = 0, loop_hz = 0, tx_hz = 0;
     SteamVrProcessState steamvr;
+    bool openvr_active = false;
+    std::string focus_state = "unknown", steamvr_takeover = "Idle";
     bool lh_active = false, hmd_reachable = false, hmd_6dof = false, virtual_active = false;
     std::string headset_ip;
     unsigned active_mask = 0, phys_pico_mask = 0;

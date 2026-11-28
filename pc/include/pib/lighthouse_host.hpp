@@ -39,6 +39,7 @@ struct LighthouseControllerSample {
     bool  trigger_click = false;
     bool  thumbstick_click = false;
     bool  trackpad_touch = false;
+    bool  grip_touch = false;
     bool  a_touch = false;
     bool  b_touch = false;
     bool  trigger_touch = false;
@@ -48,6 +49,7 @@ struct LighthouseControllerSample {
     std::array<float, 4> finger_curl{};
     float trigger = 0.0f;
     float grip_force = 0.0f;
+    float grip_value = 0.0f;
     float trackpad_force = 0.0f;
     float stick_x = 0.0f;
     float stick_y = 0.0f;
@@ -66,7 +68,6 @@ struct IndexHandInputState {
     uint64_t home_until_ms = 0;
     bool grip_pressed = false;
     bool trackpad_pressed = false;
-    std::optional<uint64_t> recenter_since_ms;
 
     void Reset() { *this = {}; }
 };
@@ -108,13 +109,15 @@ struct LighthouseFrame {
 };
 
 // Keep one input state per streamed hand; Reset it when not streaming that hand.
+struct MapIndexOptions { bool steamvr_mode = false; };
+
 PibControllerHand MapIndexToPicoHand(const LighthouseControllerSample& src,
                                      bool is_right,
                                      const FollowSlamAligner& aligner,
                                      const HandOffsetConfig& aim_off,
                                      const HandOffsetConfig& grip_off,
                                       IndexHandInputState& input_state,
-                                      uint64_t now_ms);
+                                      uint64_t now_ms, MapIndexOptions opts = {});
 
 // Live liblh session host (compiled with PIB_WITH_LIBLH=1 when openhouse liblh is linked)
 class LighthouseHost {
@@ -132,7 +135,9 @@ public:
 
 private:
     BridgeConfig cfg_;
+#ifdef PIB_WITH_LIBLH
     std::unique_ptr<lh::Session> session_;
+#endif
     std::string left_serial_;
     std::string right_serial_;
     std::map<std::string, ControllerPowerActivity> controller_power_activity_;

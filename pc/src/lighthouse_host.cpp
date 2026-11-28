@@ -30,7 +30,6 @@ constexpr uint64_t kSinglePressMs = 400;
 constexpr uint64_t kLongPressMs = 450;
 constexpr uint64_t kDoubleClickGapMs = 320;
 constexpr uint64_t kButtonPulseMs = 100;
-constexpr uint64_t kRecenterDebounceMs = 200;
 
 bool PressureDown(bool was_down, float force, float press, float release) {
     return was_down ? force > release : force >= press;
@@ -124,7 +123,7 @@ HandSwitchActivity ControllerPowerActivity::UpdateHandSwitch(const LighthouseCon
                             sample.thumbstick_click, sample.trigger > 0.10f, sample.grip_force > 0.08f};
     for (unsigned i = 0; i < 7; ++i) if (presses[i]) out.pickup_mask |= 1u << i;
     const bool touching = sample.trackpad_touch || sample.system_touch || sample.a_touch || sample.b_touch ||
-                          sample.trigger_touch || sample.thumbstick_touch;
+                          sample.trigger_touch || sample.thumbstick_touch || sample.grip_touch;
     const auto& curl = sample.finger_curl;
     // Match OpenHouse's /input/grip/touch: Index strap/desk contact can pin 1-2
     // grip channels at rest, while an actual hand wrap engages all three.
@@ -147,7 +146,7 @@ PibControllerHand MapIndexToPicoHand(const LighthouseControllerSample& src,
                                      const HandOffsetConfig& aim_off,
                                      const HandOffsetConfig& grip_off,
                                       IndexHandInputState& input_state,
-                                      uint64_t now_ms) {
+                                      uint64_t now_ms, MapIndexOptions opts) {
     PibControllerHand out{};
     if (!src.connected) {
         input_state.Reset();
@@ -203,23 +202,21 @@ PibControllerHand MapIndexToPicoHand(const LighthouseControllerSample& src,
     uint16_t btns = 0;
     if (src.a_click) btns |= PIB_BTN_AX;
     if (src.b_click) btns |= PIB_BTN_BY;
-    UpdateSystemClick(input_state, src.system_click, now_ms);
+    if (!opts.steamvr_mode) UpdateSystemClick(input_state, src.system_click, now_ms);
     // The PICO Menu only exists on the left. Never set the right Capture bit.
-    if (now_ms < input_state.menu_until_ms) btns |= is_right ? PIB_BTN_LEFT_MENU_REQUEST : PIB_BTN_APP;
+    if (!opts.steamvr_mode && now_ms < input_state.menu_until_ms)
+        btns |= is_right ? PIB_BTN_LEFT_MENU_REQUEST : PIB_BTN_APP;
 
     const float grip = replacing_device ? 0.0f : std::clamp(src.grip_force, 0.0f, 1.0f);
     input_state.grip_pressed = PressureDown(input_state.grip_pressed, grip, kGripPress, kGripRelease);
     input_state.trackpad_pressed = PressureDown(input_state.trackpad_pressed, src.trackpad_force, kPadPress, kPadRelease);
-    if (input_state.grip_pressed && input_state.trackpad_pressed) {
-        if (!input_state.recenter_since_ms) input_state.recenter_since_ms = now_ms;
-    } else {
-        input_state.recenter_since_ms.reset();
-    }
-    const bool recenter = input_state.recenter_since_ms && now_ms - *input_state.recenter_since_ms >= kRecenterDebounceMs;
-    out.system_button = recenter || now_ms < input_state.home_until_ms;
+    const bool trigger_held = src.trigger_click || src.trigger >= 0.70f;
+    const bool combo_active = trigger_held && input_state.trackpad_pressed;
+    if (!is_right && combo_active) btns |= PIB_BTN_APP;
+    out.system_button = (is_right && combo_active) || (!opts.steamvr_mode && now_ms < input_state.home_until_ms);
     if (input_state.grip_pressed) btns |= PIB_BTN_GRIP;
     if (src.thumbstick_click) btns |= PIB_BTN_THUMBSTICK;
-    if (src.trigger_click || src.trigger >= 0.85f) btns |= PIB_BTN_TRIGGER;
+    if (!combo_active && (src.trigger_click || src.trigger >= 0.85f)) btns |= PIB_BTN_TRIGGER;
     out.buttons = btns;
 
     // Capacitive touch mapping
@@ -232,8 +229,8 @@ PibControllerHand MapIndexToPicoHand(const LighthouseControllerSample& src,
     out.touches = touches;
 
     // Analog channels
-    out.trigger = pib_encode_unit(src.trigger);
-    // Keep PICO's digital Grip and VD's squeeze/value > 0.95 in the same latch.
+    out.trigger = combo_active ? 0 : pib_encode_unit(src.trigger);
+    // Keep digital Grip and the analog squeeze threshold in the same latch.
     if (input_state.grip_pressed) {
         const float strength = (std::min(grip, kGripFullForce) - kGripRelease) / (kGripFullForce - kGripRelease);
         out.grip = pib_encode_unit(kGripHeldMin + (1.0f - kGripHeldMin) * strength);

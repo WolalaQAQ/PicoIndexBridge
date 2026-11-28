@@ -180,7 +180,7 @@ PowerActions PowerManager::Evaluate(const PowerInputs& in) {
     prev_steamvr_running_ = steamvr_active;
 
     // 1. While SteamVR (or its launcher/monitor) is running:
-    //    - Pause PICO native virtual controller injection (avoid VD -> SteamVR double-controller loop).
+    //    - Pause native virtual controllers to avoid duplicate SteamVR inputs.
     //    - Hold base-station ref-count awake!
     if (steamvr_active) {
         pending_post_steamvr_body_off_ = false;

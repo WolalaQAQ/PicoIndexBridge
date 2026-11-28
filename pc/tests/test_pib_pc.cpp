@@ -36,6 +36,9 @@
 #include "pib/ble_basestation.hpp"
 #include "pib/config.hpp"
 #include "pib/lighthouse_host.hpp"
+#include "pib/openvr_relay.hpp"
+#include "pib/steamvr_takeover.hpp"
+#include "focus_tracker.h"
 #include "pib/power_manager.hpp"
 #include "pib/process_monitor.hpp"
 #include "pib/status_api.hpp"
@@ -1322,7 +1325,8 @@ void TestUdpLoopbackEndToEnd() {
     hp.hmd_valid = 1;
     hp.hmd_q[3] = 1.0f;
     hp.hmd_p[1] = 1.65f;
-    hp.status_flags = PIB_STATUS_HOOK_READY | PIB_STATUS_TRACKING_OK;
+    hp.status_flags = PIB_STATUS_HOOK_READY | PIB_STATUS_TRACKING_OK |
+                      PIB_STATUS_FOCUS_KNOWN | PIB_STATUS_SYSTEM_UI_FOCUSED;
     pib_sign_packet(&hp, sizeof(hp), key);
     sendto(hmd_sock, reinterpret_cast<const char*>(&hp), sizeof(hp), 0,
            reinterpret_cast<sockaddr*>(&pc_peer), plen);
@@ -1346,6 +1350,7 @@ void TestUdpLoopbackEndToEnd() {
     std::vector<pib::ReceivedHapticEvent> rx_hap;
     pc.PollIncoming(5000, rx_hmd, rx_hap);
     EXPECT_TRUE(rx_hmd.valid && rx_hmd.hmd_pose_valid);
+    EXPECT_TRUE(rx_hmd.status_flags == hp.status_flags);
     EXPECT_NEAR(rx_hmd.hmd_p[1], 1.65f, 1e-5);
     EXPECT_TRUE(rx_hap.size() == 1 && rx_hap[0].hand == 1 && rx_hap[0].duration_ms == 25);
 
@@ -1436,17 +1441,17 @@ void TestIndexToPicoMappingAndConfigRoundTrip() {
     PibControllerHand right = pib::MapIndexToPicoHand(src, true, aligner, aim_off, grip_off, input_state, 1000);
     EXPECT_TRUE(right.connected == 1 && right.tracking_valid == 1);
     EXPECT_TRUE(right.battery_level == 4);
-    EXPECT_TRUE(right.system_button == 0);
+    EXPECT_TRUE(right.system_button == 1);
     EXPECT_TRUE((right.buttons & (PIB_BTN_HOME | PIB_BTN_TOUCHPAD | PIB_BTN_APP)) == 0);
     EXPECT_TRUE((right.buttons & PIB_BTN_AX) != 0);
     EXPECT_TRUE((right.buttons & PIB_BTN_LEFT_MENU_REQUEST) == 0);
     EXPECT_TRUE(right.app_virtual_key == 0);
     EXPECT_TRUE((right.buttons & PIB_BTN_GRIP) != 0);
     EXPECT_TRUE((right.buttons & PIB_BTN_THUMBSTICK) != 0);
-    EXPECT_TRUE((right.buttons & PIB_BTN_TRIGGER) != 0);
+    EXPECT_TRUE((right.buttons & PIB_BTN_TRIGGER) == 0);
     EXPECT_TRUE((right.touches & PIB_TOUCH_BY) != 0);
     EXPECT_TRUE((right.touches & PIB_TOUCH_THUMBREST) != 0);
-    EXPECT_TRUE(right.trigger == pib_encode_unit(0.90f));
+    EXPECT_TRUE(right.trigger == 0);
     EXPECT_TRUE(right.stick_y == 255);
     EXPECT_NEAR(right.grip_p[0], 0.2, 1e-5);
     EXPECT_NEAR(right.grip_p[1], 1.0, 1e-5);
@@ -1757,17 +1762,17 @@ void TestIndexPressureHysteresis() {
     src.grip_force = 0.15f;
     auto down = map(left, 1400);
     EXPECT_TRUE(down.system_button == 0 && (down.buttons & PIB_BTN_GRIP) != 0);
-    EXPECT_TRUE(down.grip >= 243 && down.grip < 255); // VD's strict > 0.95 threshold
+    EXPECT_TRUE(down.grip >= 243 && down.grip < 255); // Held squeeze exceeds 0.95.
     EXPECT_TRUE((down.buttons & (PIB_BTN_APP | PIB_BTN_TOUCHPAD | PIB_BTN_HOME)) == 0);
     src.trackpad_force = 0.22f;
     src.grip_force = 0.10f;
     EXPECT_TRUE(map(left, 1599).system_button == 0);
     auto held = map(left, 1600);
     auto other = map(right, 1600, true);
-    EXPECT_TRUE(held.system_button == 1 && (held.buttons & PIB_BTN_GRIP) != 0);
+    EXPECT_TRUE(held.system_button == 0 && (held.buttons & PIB_BTN_GRIP) != 0);
     EXPECT_TRUE(other.system_button == 0 && (other.buttons & PIB_BTN_GRIP) == 0);
     EXPECT_TRUE(held.grip >= 243 && held.grip < down.grip && other.grip == 51);
-    EXPECT_TRUE(map(left, 2700).system_button == 1); // sustained Home, not a pulse
+    EXPECT_TRUE(map(left, 2700).system_button == 0); // No Home from sustained grip + pad.
     EXPECT_TRUE(map(right, 2700, true).system_button == 0);
     src.grip_force = 0.50f;
     const auto full = map(left, 2705);
@@ -1780,13 +1785,16 @@ void TestIndexPressureHysteresis() {
     EXPECT_TRUE(up.system_button == 0 && up.grip == 0 && (up.buttons & PIB_BTN_GRIP) == 0);
     src.grip_force = 2.0f;
     EXPECT_TRUE(map(left, 2720).grip == 255);
-    EXPECT_TRUE(map(left, 2919).system_button == 0);
-    EXPECT_TRUE(map(left, 2920).system_button == 1);
+    src.trigger = 0.70f;
+    auto menu = map(left, 2920);
+    EXPECT_TRUE(menu.system_button == 0 && (menu.buttons & PIB_BTN_APP));
+    EXPECT_TRUE(!(menu.buttons & PIB_BTN_TRIGGER) && menu.trigger == 0);
     src.trackpad_force = 0.20f;
-    EXPECT_TRUE(map(left, 2930).system_button == 0);
+    EXPECT_TRUE(!(map(left, 2930).buttons & PIB_BTN_APP));
     src.trackpad_force = 0.25f;
-    EXPECT_TRUE(map(left, 2940).system_button == 0);
-    EXPECT_TRUE(map(left, 3140).system_button == 1);
+    EXPECT_TRUE(map(left, 2940).buttons & PIB_BTN_APP);
+    EXPECT_TRUE(map(right, 2940, true).system_button == 1);
+    src.trigger = 0;
     src.trackpad_force = 0.22f;
     src.grip_force = 0.10f;
     src.serial = "replacement";
@@ -1796,10 +1804,10 @@ void TestIndexPressureHysteresis() {
     EXPECT_TRUE(replacement_preload.grip == 51 && (replacement_preload.buttons & PIB_BTN_GRIP) == 0);
     src.trackpad_force = src.grip_force = 1.0f;
     EXPECT_TRUE(map(left, 3160).system_button == 0);
-    EXPECT_TRUE(map(left, 3360).system_button == 1);
+    EXPECT_TRUE(map(left, 3360).system_button == 0);
     src.connected = false;
     const auto disconnected = map(left, 3370);
-    EXPECT_TRUE(disconnected.buttons == 0 && disconnected.grip == 0 && !left.recenter_since_ms &&
+    EXPECT_TRUE(disconnected.buttons == 0 && disconnected.grip == 0 &&
                 !left.trackpad_pressed && !left.grip_pressed);
     src.connected = true;
     src.trackpad_force = 0.22f;
@@ -1814,6 +1822,275 @@ void TestIndexPressureHysteresis() {
     src.grip_force = 0.0f;
     EXPECT_TRUE(map(right, 3610, true).system_button == 0);
     EXPECT_TRUE(map(right, 3810, true).system_button == 0); // no cross-hand chord
+    right.Reset();
+    auto steam = [&](bool down, uint64_t t) {
+        src.system_click = down;
+        return pib::MapIndexToPicoHand(src, true, aligner, {}, {}, right, t, {.steamvr_mode=true});
+    };
+    steam(false, 4000); steam(true, 4010); steam(false, 4030);
+    EXPECT_TRUE(steam(false, 4400).buttons == 0);
+    steam(true, 4500); steam(false, 4520); steam(true, 4540);
+    EXPECT_TRUE(steam(false, 4560).system_button == 0);
+}
+
+void TestSystemFocusTracker() {
+    pib::SystemFocusTracker t;
+    constexpr auto action = "pxr.action.appstate_change";
+    constexpr auto app = "example.xr.app";
+    auto observe = [&](const char* pkg, const char* state) { return t.ObserveAppStateChange(action, pkg, state); };
+    EXPECT_TRUE(sizeof(PibHmdPosePacket) == 68 && !t.StatusFlags());
+    for (const char* shell : {"com.picoxr.xrshell", "com.pvr.vrshell", "com.pvr.seethrough.setting", "com.pico.guardian"}) {
+        EXPECT_TRUE(!observe(shell, "1"));
+        EXPECT_TRUE(observe(shell, "3"));
+        EXPECT_TRUE(!observe(shell, "2") && !observe(app, "1"));
+        EXPECT_TRUE(t.focus_known() && t.system_ui_focused() && std::strcmp(t.focused_pkg(), shell) == 0);
+        EXPECT_TRUE(t.StatusFlags() == (PIB_STATUS_FOCUS_KNOWN | PIB_STATUS_SYSTEM_UI_FOCUSED));
+        EXPECT_TRUE(observe(app, "2") && !observe(shell, "1"));
+        EXPECT_TRUE(t.StatusFlags() == PIB_STATUS_FOCUS_KNOWN && std::strcmp(t.focused_pkg(), app) == 0);
+        EXPECT_TRUE(!t.ObserveAppStateChange("other", app, "1") && !t.ObserveAppStateChange(nullptr, app, "1"));
+        EXPECT_TRUE(!observe(nullptr, "1") && !observe("", "2") && !observe(app, nullptr));
+        for (auto bad : {"", " ", " 1", "1 ", "1x", "0x1", "1.0", "2147483648", "+-1"})
+            EXPECT_TRUE(!observe(app, bad));
+        EXPECT_TRUE(t.focus_known() && !t.system_ui_focused());
+        EXPECT_TRUE(observe(app, "0") && !t.StatusFlags() && !*t.focused_pkg());
+    }
+    EXPECT_TRUE(!t.IsSystemUiPackage("com.pico.guardian.extra"));
+    const std::string max_pkg(127, 'a');
+    EXPECT_TRUE(observe(max_pkg.c_str(), "2") && !observe(max_pkg.c_str(), "3"));
+    EXPECT_TRUE(observe((max_pkg + "b").c_str(), "2") && !t.focus_known());
+}
+
+void TestOpenVrPose() {
+    float identity[3][4] = {{1,0,0,1},{0,1,0,-2},{0,0,1,3}};
+    auto pose = pib::Pose3FromOpenVrMatrix34(identity);
+    EXPECT_TRUE(pose.q.w == 1 && pose.q.x == 0 && pose.q.y == 0 && pose.q.z == 0);
+    EXPECT_TRUE(pose.p.x == 1 && pose.p.y == -2 && pose.p.z == 3);
+    float quarter_turn[3][4] = {{0,-1,0,0},{1,0,0,0},{0,0,1,0}};
+    auto v = pib::Pose3FromOpenVrMatrix34(quarter_turn).q.rotate({1,0,0});
+    EXPECT_NEAR(v.x,0,1e-6);
+    EXPECT_NEAR(v.y,1,1e-6);
+    float half_turn[3][4] = {{0,-1,0,0},{-1,0,0,0},{0,0,-1,0}};
+    EXPECT_NEAR(pib::Pose3FromOpenVrMatrix34(half_turn).q.rotate({1,0,0}).y,-1,1e-6);
+#ifndef PIB_WITH_OPENVR
+    pib::OpenVrRelay stub({});
+    std::string error;
+    EXPECT_TRUE(!stub.Start(&error) && !error.empty() && !stub.IsRunning());
+    EXPECT_TRUE(!stub.Poll(1).left && !stub.SendHaptic(false,1,100,25));
+    stub.Stop();
+#endif
+}
+
+void TestSteamVrTakeover() {
+    using Mode = pib::SteamVrTakeoverMode;
+    pib::SteamVrTakeoverController ctrl;
+    pib::SteamVrTakeoverInputs in;
+    in.headset_reachable = in.hmd_6dof = in.alignment_locked = true;
+    in.suppress_hand_tracking_cfg = in.auto_release_for_hand_tracking_cfg = true;
+    in.left.emplace().connected = in.right.emplace().connected = true;
+    auto tick = [&](uint64_t t) { in.now_ms = t; return ctrl.Evaluate(in); };
+    auto pulse = [](const auto& d) {
+        return d.stream_active && !d.pose_valid && !d.suppress_hand && !d.pass_through_inputs;
+    };
+    auto client = [](const auto& d) {
+        return d.mode == Mode::ClientMenu && d.stream_active && d.pose_valid &&
+               d.suppress_hand && d.pass_through_inputs;
+    };
+    in.left->thumbstick_click = in.right->thumbstick_click = true;
+    auto warm = tick(0);
+    EXPECT_TRUE(warm.mode == Mode::OverlayPulse && warm.neutral_buttons && pulse(warm));
+    PibControllerHand mapped{};
+    mapped.connected = mapped.tracking_valid = mapped.system_button = 1;
+    mapped.buttons = PIB_BTN_AX; mapped.trigger = 200; mapped.pose_p[1] = 1.1f;
+    for (bool right : {false,true}) {
+        const auto hand = pib::SteamVrHandForDirective(warm, {}, right);
+        EXPECT_TRUE(hand.connected && !hand.tracking_valid && !hand.buttons && !hand.system_button);
+        EXPECT_TRUE(hand.pose_q[3] == 1 && hand.grip_q[3] == 1 && hand.stick_x == 128 && hand.pad_y == 128);
+    }
+    EXPECT_TRUE(tick(79).neutral_buttons);
+    auto sticks = tick(80);
+    EXPECT_TRUE(sticks.force_l3_r3);
+    for (bool right : {false,true}) {
+        const auto hand = pib::SteamVrHandForDirective(sticks,mapped,right);
+        EXPECT_TRUE(hand.buttons == PIB_BTN_THUMBSTICK && !hand.system_button && !hand.trigger && !hand.tracking_valid);
+    }
+    EXPECT_TRUE(tick(219).force_l3_r3);
+    EXPECT_TRUE(tick(220).neutral_buttons);
+    EXPECT_TRUE(tick(269).neutral_buttons);
+    EXPECT_TRUE(tick(270).mode == Mode::Idle);
+    EXPECT_TRUE(!tick(500).stream_active);
+    in.left->thumbstick_click = false;
+    tick(510);
+    in.left->thumbstick_click = true;
+    EXPECT_TRUE(tick(520).mode == Mode::OverlayPulse);
+    in.left->thumbstick_click = in.right->thumbstick_click = false;
+    tick(800);
+
+    auto left = [&](bool down) { in.left->trigger_click = down; in.left->trackpad_force = 0.25f; };
+    left(true);
+    auto first = tick(1000);
+    EXPECT_TRUE(first.mode == Mode::MenuPulse && pulse(first) && first.neutral_buttons);
+    left(false);
+    EXPECT_TRUE(tick(1050).neutral_buttons);
+    EXPECT_TRUE(tick(1369).neutral_buttons);
+    auto single = tick(1370);
+    EXPECT_TRUE(single.force_left_menu);
+    EXPECT_TRUE(pib::SteamVrHandForDirective(single,{},false).buttons == PIB_BTN_APP);
+    EXPECT_TRUE(!pib::SteamVrHandForDirective(single,{},true).connected);
+    EXPECT_TRUE(tick(2719).force_left_menu);
+    EXPECT_TRUE(tick(2720).neutral_buttons);
+    EXPECT_TRUE(tick(2779).neutral_buttons);
+    EXPECT_TRUE(client(tick(2780)));
+    left(true);
+    EXPECT_TRUE(tick(2790).pass_through_inputs);
+    left(false);
+    EXPECT_TRUE(!tick(2800).neutral_buttons);
+    EXPECT_TRUE(client(tick(3149)));
+    EXPECT_TRUE(tick(3150).mode == Mode::Idle);
+    ctrl.Reset();
+    left(true); tick(3000);
+    left(false); tick(3040);
+    left(true);
+    EXPECT_TRUE(tick(3360).force_left_menu); // Second edge just inside the window.
+    left(false);
+    EXPECT_TRUE(tick(3449).force_left_menu);
+    EXPECT_TRUE(tick(3450).neutral_buttons);
+    EXPECT_TRUE(tick(3540).force_left_menu);
+    EXPECT_TRUE(tick(3630).neutral_buttons);
+    EXPECT_TRUE(client(tick(3690)));
+    left(true); tick(3700); left(false); tick(3710);
+    EXPECT_TRUE(client(tick(4060))); // Desktop single toggles its own overlay.
+    left(true); tick(4070); left(false); tick(4080);
+    left(true); tick(4430); left(false);
+    EXPECT_TRUE(tick(4440).neutral_buttons && tick(4519).neutral_buttons);
+    EXPECT_TRUE(tick(4520).mode == Mode::Idle);
+    ctrl.Reset();
+    left(true); tick(4000);
+    EXPECT_TRUE(tick(4399).neutral_buttons);
+    in.left->trackpad_force = 0.22f;
+    EXPECT_TRUE(tick(4400).force_left_menu);
+    in.left->trackpad_force = 0.20f;
+    EXPECT_TRUE(tick(4500).neutral_buttons);
+    EXPECT_TRUE(tick(4559).neutral_buttons);
+    EXPECT_TRUE(tick(4560).mode == Mode::Idle);
+
+    left(true); tick(5000);
+    left(false); tick(5050);
+    EXPECT_TRUE(tick(5370).force_left_menu);
+    auto entered = tick(6780);
+    EXPECT_TRUE(client(entered));
+    const auto passthrough = pib::SteamVrHandForDirective(entered, mapped, true);
+    EXPECT_TRUE(std::memcmp(&passthrough,&mapped,sizeof(mapped)) == 0);
+    in.left->hand_switch.putdown_ready = true;
+    EXPECT_TRUE(tick(7400).stream_active); // Other controller is still held.
+    in.right->hand_switch.putdown_ready = true;
+    EXPECT_TRUE(tick(7410).stream_active);
+    EXPECT_TRUE(tick(8909).stream_active);
+    auto putdown = tick(8910);
+    EXPECT_TRUE(!putdown.stream_active && !putdown.suppress_hand && putdown.mode == Mode::ClientMenu);
+    in.right->hand_switch.putdown_ready = false;
+    EXPECT_TRUE(!tick(8950).stream_active); // Motion alone isn't a pickup edge.
+    in.right->hand_switch.pickup_mask = 1;
+    EXPECT_TRUE(client(tick(9000)));
+    left(true); tick(9010); left(false); tick(9040);
+    left(true); tick(9050); left(false);
+    EXPECT_TRUE(client(tick(9070)) && !tick(9160).neutral_buttons); // Menu -> Desktop
+    left(true); tick(9200); left(false); tick(9230);
+    left(true); tick(9330); left(false);
+    EXPECT_TRUE(tick(9350).neutral_buttons && tick(9429).neutral_buttons);
+    EXPECT_TRUE(tick(9430).mode == Mode::Idle);
+
+    auto home = [&](bool down) {
+        in.right->trigger = down ? 0.70f : 0;
+        in.right->trackpad_force = 0.25f;
+    };
+    home(true);
+    auto press = tick(10000);
+    EXPECT_TRUE(press.mode == Mode::HomeHold && press.force_right_home && pulse(press));
+    auto home_hand = pib::SteamVrHandForDirective(press,{},true);
+    EXPECT_TRUE(home_hand.connected && home_hand.system_button && !home_hand.tracking_valid);
+    EXPECT_TRUE(!pib::SteamVrHandForDirective(press,{},false).connected);
+    home(false);
+    auto menu = tick(10699);
+    EXPECT_TRUE(menu.mode == Mode::PicoMenu && menu.pose_valid && menu.pass_through_inputs &&
+                menu.suppress_hand && !menu.force_right_home);
+    home(true);
+    EXPECT_TRUE(tick(11000).pass_through_inputs);
+    home(false);
+    auto tail = tick(11100);
+    EXPECT_TRUE(tail.mode == Mode::PicoMenu && tail.stream_active && tail.neutral_buttons);
+    auto released = pib::SteamVrHandForDirective(tail,mapped,true);
+    EXPECT_TRUE(released.tracking_valid && !released.system_button && !released.buttons && !released.trigger);
+    EXPECT_TRUE(released.pose_p[1] == mapped.pose_p[1]);
+    EXPECT_TRUE(tick(11179).neutral_buttons);
+    EXPECT_TRUE(tick(11180).mode == Mode::Idle);
+    home(true); tick(12000);
+    EXPECT_TRUE(tick(12699).force_right_home);
+    home(false);
+    EXPECT_TRUE(tick(12700).neutral_buttons);
+    EXPECT_TRUE(tick(12779).mode == Mode::HomeHold);
+    EXPECT_TRUE(tick(12780).mode == Mode::Idle);
+
+    ctrl.Reset();
+    in.focus_known = true;
+    in.system_ui_focused = true; // An unsolicited Guardian prompt, with no chord.
+    EXPECT_TRUE(tick(13000).mode == Mode::PicoMenu);
+    in.system_ui_focused = false;
+    EXPECT_TRUE(tick(13001).mode == Mode::Idle);
+    home(true); tick(13100);
+    in.system_ui_focused = true;
+    EXPECT_TRUE(tick(13110).mode == Mode::PicoMenu);
+    in.focus_known = false;
+    home(false);
+    EXPECT_TRUE(!tick(13120).neutral_buttons && tick(13220).mode == Mode::PicoMenu);
+    in.focus_known = true; in.system_ui_focused = false;
+    EXPECT_TRUE(tick(13230).mode == Mode::Idle);
+    home(true); tick(13300); home(false);
+    EXPECT_TRUE(tick(13400).mode == Mode::PicoMenu);
+    EXPECT_TRUE(tick(14599).mode == Mode::PicoMenu);
+    EXPECT_TRUE(tick(14600).mode == Mode::Idle); // No system focus arrived in the grace period.
+
+    left(true); tick(15000);
+    EXPECT_TRUE(tick(16099).force_left_menu);
+    left(false);
+    EXPECT_TRUE(client(tick(16100))); // Direct 1100ms hold.
+    in.focus_known = false;
+    home(true); tick(16200); home(false);
+    EXPECT_TRUE(tick(16250).mode == Mode::PicoMenu);
+    in.focus_known = in.system_ui_focused = true;
+    EXPECT_TRUE(tick(16260).mode == Mode::PicoMenu);
+    in.system_ui_focused = false;
+    EXPECT_TRUE(client(tick(16270)));
+    in.system_ui_focused = true;
+    EXPECT_TRUE(tick(16300).mode == Mode::PicoMenu);
+    in.system_ui_focused = false;
+    EXPECT_TRUE(client(tick(16310)));
+    left(true); home(true);
+    auto escape = tick(16400);
+    EXPECT_TRUE(escape.mode == Mode::Idle && escape.neutral_buttons && !escape.stream_active);
+    EXPECT_TRUE(!tick(16500).stream_active);
+    left(false); home(false); tick(16600);
+    in.system_ui_focused = true;
+    EXPECT_TRUE(tick(16610).mode == Mode::PicoMenu);
+    in.headset_reachable = false;
+    EXPECT_TRUE(!tick(16620).stream_active);
+    in.headset_reachable = true; in.focus_known = false;
+    EXPECT_TRUE(tick(16630).mode == Mode::Idle);
+
+    left(true); tick(17000); left(false);
+    EXPECT_TRUE(client(tick(18100)));
+    home(true); tick(18200); home(false);
+    EXPECT_TRUE(tick(18210).mode == Mode::PicoMenu);
+    home(true); tick(18300); home(false);
+    EXPECT_TRUE(tick(18310).neutral_buttons);
+    in.focus_known = in.system_ui_focused = true;
+    EXPECT_TRUE(!tick(18380).neutral_buttons && tick(18400).mode == Mode::PicoMenu);
+    in.focus_known = false;
+    home(true); tick(18500); home(false);
+    EXPECT_TRUE(tick(18510).neutral_buttons);
+    EXPECT_TRUE(client(tick(18590)));
+    in.focus_known = true;
+    EXPECT_TRUE(client(tick(18600))); // A late system sample cannot immediately undo manual release.
+    EXPECT_TRUE(tick(19790).mode == Mode::PicoMenu);
 }
 
 void TestControllerShmEncoderAndRingBuffer() {
@@ -2192,6 +2469,9 @@ void TestStatusHttpLoopback() {
     snapshot.pid = 42;
     snapshot.loop_hz = 120.0;
     snapshot.steamvr = {false, true, true};
+    snapshot.openvr_active = true;
+    snapshot.focus_state = "app";
+    snapshot.steamvr_takeover = "ClientMenu";
     snapshot.active_source = pib::ControllerSource::SteamVR;
     snapshot.headset_ip = "192.0.2.2";
     snapshot.bs_state = pib::BaseStationState::GraceCountdown;
@@ -2205,6 +2485,7 @@ void TestStatusHttpLoopback() {
     const auto j = body(response);
     check_keys(j, {"pid", "uptime_sec", "loop_hz", "tx_hz", "steamvr_running", "vrserver_running",
                    "vrmonitor_running", "lh_active", "hmd_reachable", "hmd_6dof", "headset_ip",
+                   "openvr_active", "focus_state", "steamvr_takeover",
                    "virtual_active", "active_mask", "phys_pico_mask", "active_source", "align", "power", "base_stations", "devices", "logs"});
     if (j.is_object() && j.contains("align") && j.contains("power") && j.contains("devices") &&
         j.contains("base_stations") && j.contains("logs")) {
@@ -2214,6 +2495,8 @@ void TestStatusHttpLoopback() {
                                     "bs_grace_remaining_sec", "bs_sleep_grace_sec", "last_reason"});
         EXPECT_TRUE(j.value("pid", 0) == 42 && j.value("loop_hz", 0.0) == 120.0);
         EXPECT_TRUE(j.value("active_source", "") == "steamvr");
+        EXPECT_TRUE(j.value("openvr_active",false) && j.value("focus_state","") == "app" &&
+                    j.value("steamvr_takeover","") == "ClientMenu");
         EXPECT_TRUE(j.value("steamvr_running", false) && !j.value("vrserver_running", true) &&
                     j.value("vrmonitor_running", false));
         EXPECT_TRUE(j["power"]["bs_state"] == "grace" && j["power"]["bs_state_code"] == 2);
@@ -2248,6 +2531,9 @@ void TestStatusHttpLoopback() {
 } // namespace
 
 int main(int argc, char** argv) {
+    TestSystemFocusTracker();
+    TestOpenVrPose();
+    TestSteamVrTakeover();
     TestCryptoAndProtocol();
     TestConfigParsersAndLiveDiscovery();
     TestFollowSlamAligner();
