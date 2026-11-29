@@ -2,6 +2,25 @@
 
 **English** | [简体中文](CHANGELOG_zh.md)
 
+## [1.0.1] - 2026-11-30
+
+### Features
+
+- **Valve Index Knuckles app & tray icons**: Added a multi-resolution 3D Valve Index Knuckles icon (`app.ico`) for `pib_gui.exe`, the status panel, and the Start Menu shortcut, and updated the live system tray icon to a Knuckles silhouette with status-colored ring and lamp.
+- **Graphical Settings window**: Added a dark-themed Settings window (`Settings…` in the tray menu and `Settings` in the status panel) covering connection, Start with Windows, hand-tracking suppression, put-down dwell, and base-station/tracker power timers. Saves losslessly without disturbing calibration, mount, or base-station entries in `pib_config.json`, and restarts `pib_daemon` automatically on save.
+- **Faster single-click menu response**: Starts the SteamVR Left Trigger + Trackpad menu hold right after a 60 ms connect warm-up in parallel with the double-click window, cutting single-click streaming menu latency by ~470 ms (down to ~1.26 s to open / 1.36 s to ray handoff, matching Virtual Desktop's 1200 ms hold threshold), trimming double-click desktop toggle and menu-close latency, and shortening the PICO native OS menu single-click wait from 320 ms to 220 ms.
+- **DHCP IP failover via LAN broadcast**: When a fixed `headset_ip` stays unreachable for 5 seconds (e.g. after router DHCP reassignment), `pib_daemon` periodically sends a fallback LAN broadcast discovery probe and locks onto the headset's new IP once verified by HMAC.
+- **Bilingual EN/ZH GUI & richer diagnostics**: Automatically switches the GUI and tray menu between Chinese and English based on the Windows UI language; adds live SteamVR observer driver, takeover mode, XR focus, and hand-suppression status to the Overview card; moves `pib_gui.log` to `%LOCALAPPDATA%\PicoIndexBridge\logs\`.
+
+### Design Rationale
+
+- Overlapping the Virtual Desktop 1200 ms menu hold with the double-click wait eliminates our own 320 ms serialization penalty while keeping a 50 ms release gap when a second click arrives so Virtual Desktop's 500 ms double-click detector stays reliable.
+- Editing `pib_config.json` through `JsonObject` preserves all auto-discovered and advanced keys (`mount`, `base_stations`, aim/grip offsets, allowlists) while keeping a one-click `Raw JSON` button for manual tuning.
+
+### Notes & Caveats
+
+- Headset native payloads are unchanged from `v1.0.0`. Users already running `v1.0.0` on the headset can update the PC side directly with `install-pico-index-bridge.ps1 -PcOnly` (no headset reboot required).
+
 ## [1.0.0] - 2026-11-29
 
 ### Features
