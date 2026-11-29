@@ -10,7 +10,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace PicoIndexBridgeGui;
 
-internal readonly record struct TrayMenuItem(string Text, Action? Invoke, bool Enabled = true);
+internal readonly record struct TrayMenuItem(string Text, Action? Invoke, bool Enabled = true, bool Checked = false);
 
 internal sealed class TrayIcon : IDisposable
 {
@@ -200,7 +200,11 @@ internal sealed class TrayIcon : IDisposable
             {
                 var item = items[i];
                 if (item.Invoke is null) AppendMenu(menu, 0x0800, 0, null); // MF_SEPARATOR
-                else AppendMenu(menu, item.Enabled ? 0u : 0x0003u, (nuint)(i + 1), item.Text);
+                else
+                {
+                    uint flags = (item.Enabled ? 0u : 0x0003u) | (item.Checked ? 0x0008u : 0u);
+                    AppendMenu(menu, flags, (nuint)(i + 1), item.Text);
+                }
             }
             SetForegroundWindow(window.Handle);
             uint selected = TrackPopupMenuEx(menu, 0x0100 | 0x0080 | 2, cursor.X, cursor.Y, window.Handle, 0);
@@ -309,15 +313,15 @@ internal sealed class TrayIcon : IDisposable
 
 internal static class TrayLog
 {
-    private static readonly string DirectoryPath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Temp", "opencode");
+    internal static readonly string LogDirectory = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PicoIndexBridge", "logs");
 
     public static void Write(string text)
     {
         try
         {
-            Directory.CreateDirectory(DirectoryPath);
-            var path = Path.Combine(DirectoryPath, "pib_gui.log");
+            Directory.CreateDirectory(LogDirectory);
+            var path = Path.Combine(LogDirectory, "pib_gui.log");
             var info = new FileInfo(path);
             if (info.Exists && info.Length >= 256 * 1024)
                 File.Move(path, path + ".previous", overwrite: true);

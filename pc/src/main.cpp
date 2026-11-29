@@ -427,6 +427,8 @@ int main(int argc, char** argv) {
     });
     const uint64_t start_ms = SteadyNowMs();
     uint64_t last_discover_ms = start_ms;
+    uint32_t unreachable_discover_count = 0;
+    std::string last_peer_ip = cfg.headset_ip;
     uint64_t last_status_log_ms = start_ms;
     uint64_t last_api_ms = 0;
     unsigned loop_count = 0;
@@ -710,8 +712,23 @@ int main(int argc, char** argv) {
         prev_bridge_active = can_stream;
 
         // Keep headset HMD_POSE stream alive (headset peer_recent timeout is 5s) when not streaming controller frames.
+        // If a configured fixed IP stays unreachable for >= 5s (e.g. router DHCP reassignment), fall back to LAN broadcast.
+        if (headset_reachable) {
+            unreachable_discover_count = 0;
+            if (udp.HasPeer() && udp.PeerIp() != last_peer_ip) {
+                if (!last_peer_ip.empty()) {
+                    log("[HMD]", "Headset IP updated: " + last_peer_ip + " -> " + udp.PeerIp());
+                }
+                last_peer_ip = udp.PeerIp();
+            }
+        }
         if ((!headset_reachable || !can_stream) && (now_ms - last_discover_ms >= 1000ull)) {
-            udp.SendDiscover();
+            bool broadcast_fallback = false;
+            if (!headset_reachable) {
+                ++unreachable_discover_count;
+                broadcast_fallback = unreachable_discover_count >= 5 && (unreachable_discover_count % 3 == 2);
+            }
+            udp.SendDiscover(broadcast_fallback);
             last_discover_ms = now_ms;
         }
 
@@ -767,6 +784,8 @@ int main(int argc, char** argv) {
             s.steamvr = svr;
             s.lh_active = lh_host.IsRunning();
             s.openvr_active = openvr_relay.IsRunning();
+            s.observer_active = openvr_relay.ObserverActive();
+            s.hand_suppressed = steamvr_any ? directive.suppress_hand : can_stream && cfg.suppress_hand_tracking;
             s.focus_state = focus_name;
             s.steamvr_takeover = mode_name;
             s.hmd_reachable = headset_reachable;

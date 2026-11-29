@@ -13,6 +13,7 @@ using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using Microsoft.Win32;
 using Drawing = System.Drawing;
 using Ellipse = System.Windows.Shapes.Ellipse;
 
@@ -24,7 +25,9 @@ internal static class SelfTest
         {
           "pid": 4567, "uptime_sec": 8627, "loop_hz": 120, "tx_hz": "120.0",
           "steamvr_running": false, "vrserver_running": false, "vrmonitor_running": false,
-          "lh_active": 1, "hmd_reachable": true, "hmd_6dof": true, "headset_ip": "192.0.2.25",
+          "lh_active": 1, "openvr_active": false, "observer_active": false, "hand_suppressed": false,
+          "focus_state": "system_ui", "steamvr_takeover": "Idle",
+          "hmd_reachable": true, "hmd_6dof": true, "headset_ip": "192.0.2.25",
           "virtual_active": true, "active_mask": 3, "phys_pico_mask": 0,
           "align": {
             "locked": true, "pos_err_mm": 0.6, "rot_err_deg": 0.17,
@@ -54,9 +57,12 @@ internal static class SelfTest
         var results = new List<string>();
         try
         {
+            L10n.ForceChinese = true;
             var full = Parse(Fixture);
             Require(full.Pid == 4567 && full.Uptime == 8627 && full.LoopHz == 120 && full.TxHz == 120 &&
                 full.SteamVr == false && full.VrServer == false && full.VrMonitor == false && full.Lighthouse == true &&
+                full.OpenVrActive == false && full.ObserverActive == false && full.HandSuppressed == false &&
+                full.FocusState == "system_ui" && full.SteamVrTakeover == "Idle" &&
                 full.HmdReachable == true && full.Hmd6Dof == true && full.HeadsetIp == "192.0.2.25" &&
                 full.VirtualActive == true && full.ActiveMask == 3 && full.PhysicalMask == 0, "status fields");
             Require(full.Align == new Alignment(true, 0.6, 0.17, 1.0034, true, "interp", 0.2, 2, 1), "alignment fields");
@@ -171,14 +177,46 @@ internal static class SelfTest
                 window.SetControls(false, true, true, false);
                 Require(Label(window, "HealthText") == "守护进程未运行" &&
                     ((Button)window.FindName("StartButton")).Visibility == Visibility.Visible, "offline labels");
+
+                var svrState = handoff with { OpenVrActive = true, ObserverActive = true, HandSuppressed = true, FocusState = "app", SteamVrTakeover = "ClientMenu" };
+                window.RenderStatus(svrState, VisualStatus.From(svrState, true, false));
+                Require(Label(window, "ObserverTakeover").Contains("观察驱动在线") &&
+                    Label(window, "FocusHand").Contains("应用内") &&
+                    Label(window, "FocusHand").Contains("手追压制中"), "Chinese observer/focus labels");
+
+                L10n.ForceChinese = false;
+                window.ApplyLanguage();
+                window.RenderStatus(svrState, VisualStatus.From(svrState, true, false));
+                Require(window.Title.Contains("Status") &&
+                    Label(window, "HealthText") == "SteamVR Handoff" &&
+                    Label(window, "ObserverTakeover").Contains("Observer Online") &&
+                    Label(window, "FocusHand").Contains("Hands Suppressed") &&
+                    VisualStatus.From(full, true, false).Tooltip(full).Contains("L 88% R 72%"), "English localization");
             }
-            finally { window.Close(); }
-            results.Add("PASS: hidden PerMonitorV2 WPF HWND creation / close, two/one-column layout, log expander and offline UI.");
+            finally
+            {
+                L10n.ForceChinese = null;
+                window.Close();
+            }
+            Require(TrayLog.LogDirectory.EndsWith(Path.Combine("PicoIndexBridge", "logs"), StringComparison.OrdinalIgnoreCase),
+                "clean PicoIndexBridge log directory");
+            const string testRunKey = @"Software\PicoIndexBridge.SelfTest";
+            try
+            {
+                var fakeExe = Path.Combine(Path.GetTempPath(), "pib_gui_selftest.exe");
+                StartupRegistration.SetEnabled(fakeExe, true, testRunKey);
+                Require(StartupRegistration.IsEnabled(fakeExe, testRunKey), "startup enable");
+                StartupRegistration.SetEnabled(fakeExe, false, testRunKey);
+                Require(!StartupRegistration.IsEnabled(fakeExe, testRunKey), "startup disable");
+            }
+            finally { Registry.CurrentUser.DeleteSubKeyTree(testRunKey, throwOnMissingSubKey: false); }
+            results.Add("PASS: hidden PerMonitorV2 WPF HWND creation / close, two/one-column layout, EN/ZH localization, log dir, startup toggle, and offline UI.");
             if (report is not null) File.WriteAllLines(report, results);
             return 0;
         }
         catch (Exception e)
         {
+            L10n.ForceChinese = null;
             results.Add("FAIL: " + e);
             if (report is not null) File.WriteAllLines(report, results);
             return 1;

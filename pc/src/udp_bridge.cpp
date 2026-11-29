@@ -141,7 +141,27 @@ bool UdpBridge::SendRaw(const void* data, size_t len, bool allow_broadcast) {
 #endif
 }
 
-bool UdpBridge::SendDiscover() {
+bool UdpBridge::SendBroadcastRaw(const void* data, size_t len) {
+#ifdef _WIN32
+    if (sock_ == ~0ull) return false;
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    dst.sin_port = htons(target_port_);
+    int sent = sendto(static_cast<SOCKET>(sock_),
+                      reinterpret_cast<const char*>(data),
+                      static_cast<int>(len),
+                      0,
+                      reinterpret_cast<const sockaddr*>(&dst),
+                      sizeof(dst));
+    return sent == static_cast<int>(len);
+#else
+    (void)data; (void)len;
+    return false;
+#endif
+}
+
+bool UdpBridge::SendDiscover(bool also_broadcast) {
     if (!key_valid_) return false;
     PibDiscoverPacket pkt{};
     pkt.hdr.magic = PIB_MAGIC;
@@ -152,7 +172,12 @@ bool UdpBridge::SendDiscover() {
     pkt.pc_port = local_port_;
     pkt.flags = 0;
     pib_sign_packet(&pkt, sizeof(pkt), key_);
-    return SendRaw(&pkt, sizeof(pkt), true);
+    const bool primary = SendRaw(&pkt, sizeof(pkt), true);
+    if (also_broadcast && peer_known_) {
+        const bool bcast = SendBroadcastRaw(&pkt, sizeof(pkt));
+        return primary || bcast;
+    }
+    return primary;
 }
 
 bool UdpBridge::SendControllerFrame(PibControllerFramePacket& pkt) {

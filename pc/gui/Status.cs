@@ -18,21 +18,24 @@ internal sealed record Device(string? Role, string? Serial, bool? Connected, boo
     int? Battery, bool? Charging);
 
 internal sealed record BridgeStatus(int? Pid, double? Uptime, double? LoopHz, double? TxHz,
-    bool? SteamVr, bool? VrServer, bool? VrMonitor, bool? Lighthouse, bool? HmdReachable, bool? Hmd6Dof,
-    string? HeadsetIp, bool? VirtualActive, int? ActiveMask, int? PhysicalMask,
-    Alignment Align, PowerState Power, BaseStation[] Stations, Device[] Devices, string[] Logs)
+    bool? SteamVr, bool? VrServer, bool? VrMonitor, bool? Lighthouse, bool? OpenVrActive,
+    bool? ObserverActive, bool? HandSuppressed, string? FocusState, string? SteamVrTakeover,
+    bool? HmdReachable, bool? Hmd6Dof, string? HeadsetIp, bool? VirtualActive, int? ActiveMask,
+    int? PhysicalMask, Alignment Align, PowerState Power, BaseStation[] Stations, Device[] Devices, string[] Logs)
 {
     public static BridgeStatus Parse(JsonElement root)
     {
         if (root.ValueKind != JsonValueKind.Object)
-            throw new JsonException("状态响应必须是 JSON 对象。");
+            throw new JsonException(L10n.T("状态响应必须是 JSON 对象。", "Status response must be a JSON object."));
         var align = root.Field("align");
         var power = root.Field("power");
         return new(
             root.Int("pid") is > 0 and var pid ? pid : null,
             root.Number("uptime_sec"), root.Number("loop_hz"), root.Number("tx_hz"),
             root.Bool("steamvr_running"), root.Bool("vrserver_running"), root.Bool("vrmonitor_running"),
-            root.Bool("lh_active"), root.Bool("hmd_reachable"), root.Bool("hmd_6dof"), root.Text("headset_ip"),
+            root.Bool("lh_active"), root.Bool("openvr_active"), root.Bool("observer_active"),
+            root.Bool("hand_suppressed"), root.Text("focus_state"), root.Text("steamvr_takeover"),
+            root.Bool("hmd_reachable"), root.Bool("hmd_6dof"), root.Text("headset_ip"),
             root.Bool("virtual_active"), root.Int("active_mask"), root.Int("phys_pico_mask"),
             new(align.Bool("locked"), align.Number("pos_err_mm"), align.Number("rot_err_deg"),
                 align.Number("hmd_scale"), align.Bool("mount_valid"), align.Text("pair_mode"),

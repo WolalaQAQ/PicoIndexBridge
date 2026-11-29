@@ -48,7 +48,8 @@ public:
     bool HasPeer() const { return peer_known_; }
 
     // Send discovery probe (unicast to target_ip if configured, else broadcast 255.255.255.255).
-    bool SendDiscover();
+    // When also_broadcast is true and a unicast peer is set, also sends a LAN broadcast fallback.
+    bool SendDiscover(bool also_broadcast = false);
 
     // Send controller frame to learned/configured headset peer.
     bool SendControllerFrame(PibControllerFramePacket& pkt);
@@ -60,6 +61,7 @@ public:
 
 private:
     bool SendRaw(const void* data, size_t len, bool allow_broadcast);
+    bool SendBroadcastRaw(const void* data, size_t len);
 
     uintptr_t sock_ = ~0ull;
     uint8_t   key_[32]{};

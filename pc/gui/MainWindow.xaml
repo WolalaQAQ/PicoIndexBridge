@@ -213,17 +213,11 @@
                 <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
             <DockPanel>
-                <Border Width="46" Height="46" CornerRadius="14" Background="#234461"
-                        BorderBrush="#426B8D" BorderThickness="1" VerticalAlignment="Center" Margin="0,0,13,0">
-                    <Viewbox Width="24" Height="24">
-                        <Path Data="M 2,12 L 6,12 L 9,5 L 14,19 L 17,12 L 22,12"
-                              Stroke="#80E2F4" StrokeThickness="2.2" StrokeLineJoin="Round"
-                              StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
-                    </Viewbox>
-                </Border>
+                <Image x:Name="HeaderIcon" Source="pack://application:,,,/app.ico" Width="46" Height="46"
+                       RenderOptions.BitmapScalingMode="HighQuality" VerticalAlignment="Center" Margin="0,0,13,0"/>
                 <StackPanel VerticalAlignment="Center">
                     <TextBlock Text="PICO INDEX BRIDGE" FontWeight="SemiBold" Foreground="#9FB6D0" FontSize="10"/>
-                    <TextBlock Text="状态面板" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,1"/>
+                    <TextBlock x:Name="HeaderSubtitle" Text="状态面板" FontSize="26" FontWeight="SemiBold" Margin="0,0,0,1"/>
                 </StackPanel>
             </DockPanel>
             <Border Grid.Column="1" BorderBrush="#46617B" BorderThickness="1" CornerRadius="16"
@@ -239,9 +233,12 @@
             <StackPanel Margin="26,0,26,13" MaxWidth="1160">
                 <Border Style="{StaticResource Card}" Margin="0,0,0,14" Padding="15,8">
                     <DockPanel>
-                        <Button x:Name="StartButton" DockPanel.Dock="Right" Content="启动守护进程"
-                                Visibility="Collapsed" Click="OnStart" Margin="12,0,0,0"
-                                ToolTipService.ShowOnDisabled="True"/>
+                        <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center" Margin="12,0,0,0">
+                            <Button x:Name="OpenConfigButton" Content="打开配置" Click="OnOpenConfig" Margin="0,0,8,0"/>
+                            <Button x:Name="StartButton" Content="启动守护进程"
+                                    Visibility="Collapsed" Click="OnStart"
+                                    ToolTipService.ShowOnDisabled="True"/>
+                        </StackPanel>
                         <TextBlock x:Name="HealthDetail" Style="{StaticResource Subtle}" VerticalAlignment="Center"
                                    Margin="0,3" Text="正在等待本机守护进程的状态接口。"/>
                     </DockPanel>
@@ -249,47 +246,49 @@
                 <local:AdaptiveCards x:Name="Cards">
                     <Border Style="{StaticResource Card}">
                         <StackPanel>
-                            <TextBlock Text="运行总览" Style="{StaticResource Title}"/>
+                            <TextBlock x:Name="OverviewTitle" Text="运行总览" Style="{StaticResource Title}"/>
                             <Grid Margin="0,1,0,13">
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
                                 <StackPanel>
-                                    <TextBlock Text="主循环" Style="{StaticResource Subtle}"/>
+                                    <TextBlock x:Name="LoopRateLabel" Text="主循环" Style="{StaticResource Subtle}"/>
                                     <TextBlock x:Name="LoopRate" Text="—" Style="{StaticResource Metric}"/>
                                 </StackPanel>
                                 <StackPanel Grid.Column="1">
-                                    <TextBlock Text="发包频率" Style="{StaticResource Subtle}"/>
+                                    <TextBlock x:Name="SendRateLabel" Text="发包频率" Style="{StaticResource Subtle}"/>
                                     <TextBlock x:Name="SendRate" Text="—" Style="{StaticResource Metric}"/>
                                 </StackPanel>
                             </Grid>
-                            <DockPanel Style="{StaticResource DataRow}"><TextBlock Text="PID · 运行时长" Style="{StaticResource Key}"/><TextBlock x:Name="RunTime" Style="{StaticResource Value}" Text="—"/></DockPanel>
-                            <DockPanel Style="{StaticResource DataRow}"><TextBlock Text="HID 归属" Style="{StaticResource Key}"/><TextBlock x:Name="HidOwner" Style="{StaticResource Value}" Text="—"/></DockPanel>
-                            <DockPanel Style="{StaticResource DataRow}"><TextBlock Text="SteamVR 组件" Style="{StaticResource Key}"/><TextBlock x:Name="SteamParts" Style="{StaticResource Value}" Text="—"/></DockPanel>
-                            <DockPanel><TextBlock Text="接管 / 原厂手柄" Style="{StaticResource Key}"/><TextBlock x:Name="Hands" Style="{StaticResource Value}" Text="—"/></DockPanel>
+                            <DockPanel Style="{StaticResource DataRow}"><TextBlock x:Name="RunTimeLabel" Text="PID · 运行时长" Style="{StaticResource Key}"/><TextBlock x:Name="RunTime" Style="{StaticResource Value}" Text="—"/></DockPanel>
+                            <DockPanel Style="{StaticResource DataRow}"><TextBlock x:Name="HidOwnerLabel" Text="HID 归属" Style="{StaticResource Key}"/><TextBlock x:Name="HidOwner" Style="{StaticResource Value}" Text="—"/></DockPanel>
+                            <DockPanel Style="{StaticResource DataRow}"><TextBlock x:Name="SteamPartsLabel" Text="SteamVR 组件" Style="{StaticResource Key}"/><TextBlock x:Name="SteamParts" Style="{StaticResource Value}" Text="—"/></DockPanel>
+                            <DockPanel Style="{StaticResource DataRow}"><TextBlock x:Name="ObserverTakeoverLabel" Text="观察驱动 / 接管" Style="{StaticResource Key}"/><TextBlock x:Name="ObserverTakeover" Style="{StaticResource Value}" Text="—"/></DockPanel>
+                            <DockPanel Style="{StaticResource DataRow}"><TextBlock x:Name="FocusHandLabel" Text="焦点 / 手追压制" Style="{StaticResource Key}"/><TextBlock x:Name="FocusHand" Style="{StaticResource Value}" Text="—"/></DockPanel>
+                            <DockPanel><TextBlock x:Name="HandsLabel" Text="接管 / 原厂手柄" Style="{StaticResource Key}"/><TextBlock x:Name="Hands" Style="{StaticResource Value}" Text="—"/></DockPanel>
                         </StackPanel>
                     </Border>
                     <Border Style="{StaticResource Card}">
                         <StackPanel>
-                            <TextBlock Text="头显与空间对齐" Style="{StaticResource Title}"/>
-                            <DockPanel Style="{StaticResource DataRow}"><TextBlock Text="头显地址" Style="{StaticResource Key}"/><TextBlock x:Name="Headset" Style="{StaticResource Value}" Text="—"/></DockPanel>
-                            <DockPanel Style="{StaticResource DataRow}"><TextBlock Text="6DoF" Style="{StaticResource Key}"/><TextBlock x:Name="Pose" Style="{StaticResource Value}" Text="—"/></DockPanel>
-                            <DockPanel Style="{StaticResource DataRow}"><TextBlock Text="SpaceSync" Style="{StaticResource Key}"/><TextBlock x:Name="Mount" Style="{StaticResource Value}" Text="—"/></DockPanel>
-                            <DockPanel Style="{StaticResource DataRow}"><TextBlock Text="对齐 / 残差" Style="{StaticResource Key}"/><TextBlock x:Name="AlignmentText" Style="{StaticResource Value}" Text="—"/></DockPanel>
-                            <DockPanel Style="{StaticResource DataRow}"><TextBlock Text="配对 / 延迟" Style="{StaticResource Key}"/><TextBlock x:Name="Pairing" Style="{StaticResource Value}" Text="—"/></DockPanel>
-                            <DockPanel><TextBlock Text="拒收 / 重定位" Style="{StaticResource Key}"/><TextBlock x:Name="Rejects" Style="{StaticResource Value}" Text="—"/></DockPanel>
+                            <TextBlock x:Name="HeadsetAlignTitle" Text="头显与空间对齐" Style="{StaticResource Title}"/>
+                            <DockPanel Style="{StaticResource DataRow}"><TextBlock x:Name="HeadsetLabel" Text="头显地址" Style="{StaticResource Key}"/><TextBlock x:Name="Headset" Style="{StaticResource Value}" Text="—"/></DockPanel>
+                            <DockPanel Style="{StaticResource DataRow}"><TextBlock x:Name="PoseLabel" Text="6DoF" Style="{StaticResource Key}"/><TextBlock x:Name="Pose" Style="{StaticResource Value}" Text="—"/></DockPanel>
+                            <DockPanel Style="{StaticResource DataRow}"><TextBlock x:Name="MountLabel" Text="SpaceSync" Style="{StaticResource Key}"/><TextBlock x:Name="Mount" Style="{StaticResource Value}" Text="—"/></DockPanel>
+                            <DockPanel Style="{StaticResource DataRow}"><TextBlock x:Name="AlignmentLabel" Text="对齐 / 残差" Style="{StaticResource Key}"/><TextBlock x:Name="AlignmentText" Style="{StaticResource Value}" Text="—"/></DockPanel>
+                            <DockPanel Style="{StaticResource DataRow}"><TextBlock x:Name="PairingLabel" Text="配对 / 延迟" Style="{StaticResource Key}"/><TextBlock x:Name="Pairing" Style="{StaticResource Value}" Text="—"/></DockPanel>
+                            <DockPanel><TextBlock x:Name="RejectsLabel" Text="拒收 / 重定位" Style="{StaticResource Key}"/><TextBlock x:Name="Rejects" Style="{StaticResource Value}" Text="—"/></DockPanel>
                         </StackPanel>
                     </Border>
                     <Border Style="{StaticResource Card}">
                         <StackPanel>
-                            <TextBlock Text="设备状态" Style="{StaticResource Title}"/>
+                            <TextBlock x:Name="DevicesTitle" Text="设备状态" Style="{StaticResource Title}"/>
                             <TextBlock x:Name="DevicesEmpty" Text="暂无设备数据" Style="{StaticResource Subtle}"/>
                             <ItemsControl x:Name="Devices" ItemTemplate="{StaticResource DeviceRow}"/>
                         </StackPanel>
                     </Border>
                     <Border Style="{StaticResource Card}">
                         <StackPanel>
-                            <TextBlock Text="基站与电源管理" Style="{StaticResource Title}"/>
-                            <DockPanel Style="{StaticResource DataRow}"><TextBlock Text="基站状态" Style="{StaticResource Key}"/><TextBlock x:Name="BasePower" Style="{StaticResource Value}" Text="—"/></DockPanel>
-                            <DockPanel Style="{StaticResource DataRow}"><TextBlock Text="无位姿时长" Style="{StaticResource Key}"/><TextBlock x:Name="NoPose" Style="{StaticResource Value}" Text="—"/></DockPanel>
+                            <TextBlock x:Name="PowerTitle" Text="基站与电源管理" Style="{StaticResource Title}"/>
+                            <DockPanel Style="{StaticResource DataRow}"><TextBlock x:Name="BasePowerLabel" Text="基站状态" Style="{StaticResource Key}"/><TextBlock x:Name="BasePower" Style="{StaticResource Value}" Text="—"/></DockPanel>
+                            <DockPanel Style="{StaticResource DataRow}"><TextBlock x:Name="NoPoseLabel" Text="无位姿时长" Style="{StaticResource Key}"/><TextBlock x:Name="NoPose" Style="{StaticResource Value}" Text="—"/></DockPanel>
                             <TextBlock x:Name="PowerPolicy" Text="等待守护进程上报电源策略。" Style="{StaticResource Subtle}" Margin="0,1,0,7"/>
                             <TextBlock x:Name="StationsEmpty" Text="暂无基站数据" Style="{StaticResource Subtle}" Margin="0,3"/>
                             <ItemsControl x:Name="Stations" ItemTemplate="{StaticResource StationRow}"/>
@@ -321,7 +320,7 @@
                         <StackPanel Margin="0,8,0,0">
                             <DockPanel Margin="0,0,0,7">
                                 <Button x:Name="CopyButton" DockPanel.Dock="Right" Content="复制日志" Click="OnCopy" IsEnabled="False"/>
-                                <TextBlock Text="最近 80 条 · 保留守护进程时间戳" Style="{StaticResource Subtle}" VerticalAlignment="Center"/>
+                                <TextBlock x:Name="LogCaption" Text="最近 80 条 · 保留守护进程时间戳" Style="{StaticResource Subtle}" VerticalAlignment="Center"/>
                             </DockPanel>
                             <TextBox x:Name="LogText" Height="176" Padding="9" Background="#111C2C"
                                      BorderBrush="#344358" Foreground="#B8CBDF" IsReadOnly="True"

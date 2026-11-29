@@ -82,7 +82,8 @@ internal sealed class TrayHost : IDisposable
         api = new(DaemonApi.ReadPort(daemon.Config));
         window = new MainWindow();
         app.MainWindow = window;
-        window.StartRequested += () => _ = DoAsync("启动守护进程", StartManuallyAsync);
+        window.StartRequested += () => _ = DoAsync(L10n.T("启动守护进程", "Starting daemon"), StartManuallyAsync);
+        window.OpenConfigRequested += OpenConfig;
         window.CommandRequested += RunBle;
         poll = new DispatcherTimer(DispatcherPriority.Background, app.Dispatcher)
         {
@@ -134,18 +135,70 @@ internal sealed class TrayHost : IDisposable
     {
         bool online = snapshot is not null && !busy;
         bool canStop = online && snapshot?.Pid is not null;
+        string? exePath = StartupRegistration.CurrentExePath();
+        bool startWithWindows = StartupRegistration.IsEnabled(exePath);
         return
         [
-            new(window.IsVisible ? "隐藏状态面板" : "打开状态面板", TogglePanel),
+            new(window.IsVisible ? L10n.T("隐藏状态面板", "Hide Status Panel") : L10n.T("打开状态面板", "Open Status Panel"), TogglePanel),
             new("", null),
-            new("唤醒基站", () => RunBle(DaemonCommand.Wake), online),
-            new("休眠基站", () => RunBle(DaemonCommand.Sleep), online),
-            new("重启守护进程", () => _ = DoAsync("重启守护进程", RestartAsync), canStop && daemon.IsInstalled),
+            new(L10n.T("唤醒基站", "Wake Base Stations"), () => RunBle(DaemonCommand.Wake), online),
+            new(L10n.T("休眠基站", "Sleep Base Stations"), () => RunBle(DaemonCommand.Sleep), online),
+            new(L10n.T("重启守护进程", "Restart Daemon"),
+                () => _ = DoAsync(L10n.T("重启守护进程", "Restarting daemon"), RestartAsync), canStop && daemon.IsInstalled),
             new("", null),
-            new("仅退出托盘界面", Exit),
-            new("退出并停止守护进程", () =>
-                _ = DoAsync("停止守护进程", async () => { await StopDaemonAsync(); Exit(); return ""; }), canStop)
+            new(L10n.T("随 Windows 启动", "Start with Windows"), () => ToggleAutoStart(exePath, !startWithWindows),
+                exePath is not null, startWithWindows),
+            new(L10n.T("打开配置文件", "Open Config File"), OpenConfig),
+            new(L10n.T("打开应用目录", "Open App Folder"), OpenAppFolder),
+            new("", null),
+            new(L10n.T("仅退出托盘界面", "Exit Tray Only"), Exit),
+            new(L10n.T("退出并停止守护进程", "Exit & Stop Daemon"), () =>
+                _ = DoAsync(L10n.T("停止守护进程", "Stopping daemon"), async () => { await StopDaemonAsync(); Exit(); return ""; }), canStop)
         ];
+    }
+
+    private void ToggleAutoStart(string? exePath, bool enable)
+    {
+        if (string.IsNullOrWhiteSpace(exePath)) return;
+        try
+        {
+            StartupRegistration.SetEnabled(exePath, enable);
+            Feedback(enable
+                ? L10n.T("已开启随 Windows 自动启动。", "Start with Windows enabled.")
+                : L10n.T("已关闭随 Windows 自动启动。", "Start with Windows disabled."), true);
+        }
+        catch (Exception e) when (e is UnauthorizedAccessException or IOException or InvalidOperationException or System.Security.SecurityException)
+        {
+            Feedback(L10n.T($"设置开机自启失败：{e.Message}", $"Failed to update startup setting: {e.Message}"), true);
+        }
+    }
+
+    private void OpenConfig()
+    {
+        try
+        {
+            string target = File.Exists(daemon.Config) ? daemon.Config : daemon.Directory;
+            DaemonFiles.OpenInShell(target);
+            Feedback(File.Exists(daemon.Config)
+                ? L10n.T("已打开配置文件 pib_config.json。", "Opened pib_config.json.")
+                : L10n.T("尚未找到 pib_config.json，已打开应用目录。", "pib_config.json not found; opened app folder."), false);
+        }
+        catch (Exception e) when (e is Win32Exception or IOException or InvalidOperationException)
+        {
+            Feedback(L10n.T($"打开配置失败：{e.Message}", $"Failed to open config: {e.Message}"), true);
+        }
+    }
+
+    private void OpenAppFolder()
+    {
+        try
+        {
+            DaemonFiles.OpenInShell(daemon.Directory);
+        }
+        catch (Exception e) when (e is Win32Exception or IOException or InvalidOperationException)
+        {
+            Feedback(L10n.T($"打开目录失败：{e.Message}", $"Failed to open folder: {e.Message}"), true);
+        }
     }
 
     private async Task RefreshAsync()
@@ -169,7 +222,7 @@ internal sealed class TrayHost : IDisposable
         catch (OperationCanceledException) when (exiting) { }
         catch (Exception e) when (e is Win32Exception or UnauthorizedAccessException or IOException or InvalidOperationException)
         {
-            Feedback($"无法读取或启动守护进程：{e.Message}", false);
+            Feedback(L10n.T($"无法读取或启动守护进程：{e.Message}", $"Unable to query or start daemon: {e.Message}"), false);
             Publish();
         }
         finally { refreshing = false; }
@@ -203,18 +256,20 @@ internal sealed class TrayHost : IDisposable
     private async Task<string> StartManuallyAsync()
     {
         if (DaemonFiles.IsRunning() || await api.GetStatusAsync(lifetime.Token) is not null || DaemonFiles.IsRunning())
-            return "守护进程已经运行，正在等待状态接口。";
+            return L10n.T("守护进程已经运行，正在等待状态接口。", "Daemon is already running; waiting for status API.");
         Launch();
-        return "守护进程已启动，正在等待状态接口。";
+        return L10n.T("守护进程已启动，正在等待状态接口。", "Daemon started; waiting for status API.");
     }
 
     private void RunBle(DaemonCommand command)
     {
-        string action = command == DaemonCommand.Wake ? "唤醒基站" : "休眠基站";
+        string action = command == DaemonCommand.Wake
+            ? L10n.T("唤醒基站", "Wake base stations")
+            : L10n.T("休眠基站", "Sleep base stations");
         _ = DoAsync(action, async () =>
         {
             await api.PostAsync(command, lifetime.Token);
-            return $"{action}请求已受理，请查看基站状态。";
+            return L10n.T($"{action}请求已受理，请查看基站状态。", $"{action} request accepted.");
         });
     }
 
@@ -222,7 +277,7 @@ internal sealed class TrayHost : IDisposable
     {
         var current = await api.GetStatusAsync(lifetime.Token);
         using var process = DaemonFiles.Open(current?.Pid) ??
-            throw new InvalidOperationException("无法确认守护进程 PID，未发送停止请求。");
+            throw new InvalidOperationException(L10n.T("无法确认守护进程 PID，未发送停止请求。", "Unable to confirm daemon PID; shutdown skipped."));
         // Retain a handle to the original process before asking it to exit.
         _ = process.SafeHandle;
         await api.PostAsync(DaemonCommand.Shutdown, lifetime.Token);
@@ -237,12 +292,12 @@ internal sealed class TrayHost : IDisposable
     private async Task<string> RestartAsync()
     {
         if (!daemon.IsInstalled)
-            throw new FileNotFoundException("同目录未找到 pib_daemon.exe，未停止现有守护进程。");
+            throw new FileNotFoundException(L10n.T("同目录未找到 pib_daemon.exe，未停止现有守护进程。", "pib_daemon.exe not found; existing daemon left running."));
         await StopDaemonAsync();
         if (DaemonFiles.IsRunning())
-            return "检测到另一个守护进程已运行，未重复启动。";
+            return L10n.T("检测到另一个守护进程已运行，未重复启动。", "Another daemon instance is already running.");
         Launch();
-        return "守护进程已重新启动，正在等待状态接口。";
+        return L10n.T("守护进程已重新启动，正在等待状态接口。", "Daemon restarted; waiting for status API.");
     }
 
     private async Task DoAsync(string action, Func<Task<string>> run)
@@ -258,12 +313,12 @@ internal sealed class TrayHost : IDisposable
         }
         catch (OperationCanceledException)
         {
-            if (!exiting) Feedback($"{action}超时。未强制结束任何进程。", true);
+            if (!exiting) Feedback(L10n.T($"{action}超时。未强制结束任何进程。", $"{action} timed out; no process was terminated."), true);
         }
         catch (Exception e) when (e is HttpRequestException or IOException or Win32Exception or
                                           UnauthorizedAccessException or InvalidOperationException or JsonException)
         {
-            if (!exiting) Feedback($"{action}失败：{e.Message}", true);
+            if (!exiting) Feedback(L10n.T($"{action}失败：{e.Message}", $"{action} failed: {e.Message}"), true);
         }
         finally
         {

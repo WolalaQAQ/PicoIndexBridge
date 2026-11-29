@@ -1412,6 +1412,41 @@ void TestUdpLoopbackEndToEnd() {
     EXPECT_NEAR(rx_hmd.hmd_p[1], 1.65f, 1e-5);
     EXPECT_TRUE(rx_hap.size() == 1 && rx_hap[0].hand == 1 && rx_hap[0].duration_ms == 25);
 
+    // Fixed-IP fallback broadcast discovery must still transmit and re-learn a migrated peer IP.
+    EXPECT_TRUE(pc.SendDiscover(true));
+    Sleep(10);
+    EXPECT_TRUE(recvfrom(hmd_sock, reinterpret_cast<char*>(buf), sizeof(buf), 0, nullptr, nullptr) ==
+                static_cast<int>(sizeof(PibDiscoverPacket)));
+    SOCKET hmd_moved = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (hmd_moved != INVALID_SOCKET) {
+        sockaddr_in moved_addr{};
+        moved_addr.sin_family = AF_INET;
+        moved_addr.sin_addr.s_addr = htonl(0x7F000002u); // 127.0.0.2
+        moved_addr.sin_port = 0;
+        if (bind(hmd_moved, reinterpret_cast<const sockaddr*>(&moved_addr), sizeof(moved_addr)) == 0) {
+            hp.hdr.seq = 2;
+            pib_sign_packet(&hp, sizeof(hp), key);
+            sockaddr_in pc_dst{};
+            pc_dst.sin_family = AF_INET;
+            pc_dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            pc_dst.sin_port = htons(pc.LocalPort());
+            sendto(hmd_moved, reinterpret_cast<const char*>(&hp), sizeof(hp), 0,
+                   reinterpret_cast<const sockaddr*>(&pc_dst), sizeof(pc_dst));
+            Sleep(10);
+            pc.PollIncoming(5020, rx_hmd, rx_hap);
+            EXPECT_TRUE(pc.PeerIp() == "127.0.0.2");
+            // Restore peer to original mock socket for the controller frame check below.
+            hp.hdr.seq = 3;
+            pib_sign_packet(&hp, sizeof(hp), key);
+            sendto(hmd_sock, reinterpret_cast<const char*>(&hp), sizeof(hp), 0,
+                   reinterpret_cast<const sockaddr*>(&pc_peer), plen);
+            Sleep(10);
+            pc.PollIncoming(5040, rx_hmd, rx_hap);
+            EXPECT_TRUE(pc.PeerIp() == "127.0.0.1");
+        }
+        closesocket(hmd_moved);
+    }
+
     // PC sends controller frame -> headset VirtualControllerState applies it
     PibControllerFramePacket cf{};
     cf.flags = PIB_FLAG_ACTIVE;
@@ -2965,6 +3000,8 @@ void TestStatusHttpLoopback() {
     snapshot.loop_hz = 120.0;
     snapshot.steamvr = {false, true, true};
     snapshot.openvr_active = true;
+    snapshot.observer_active = true;
+    snapshot.hand_suppressed = true;
     snapshot.focus_state = "app";
     snapshot.steamvr_takeover = "ClientMenu";
     snapshot.active_source = pib::ControllerSource::SteamVR;
@@ -2980,7 +3017,7 @@ void TestStatusHttpLoopback() {
     const auto j = body(response);
     check_keys(j, {"pid", "uptime_sec", "loop_hz", "tx_hz", "steamvr_running", "vrserver_running",
                    "vrmonitor_running", "lh_active", "hmd_reachable", "hmd_6dof", "headset_ip",
-                   "openvr_active", "focus_state", "steamvr_takeover",
+                   "openvr_active", "observer_active", "hand_suppressed", "focus_state", "steamvr_takeover",
                    "virtual_active", "active_mask", "phys_pico_mask", "active_source", "align", "power", "base_stations", "devices", "logs"});
     if (j.is_object() && j.contains("align") && j.contains("power") && j.contains("devices") &&
         j.contains("base_stations") && j.contains("logs")) {
@@ -2990,7 +3027,8 @@ void TestStatusHttpLoopback() {
                                     "bs_grace_remaining_sec", "bs_sleep_grace_sec", "last_reason"});
         EXPECT_TRUE(j.value("pid", 0) == 42 && j.value("loop_hz", 0.0) == 120.0);
         EXPECT_TRUE(j.value("active_source", "") == "steamvr");
-        EXPECT_TRUE(j.value("openvr_active",false) && j.value("focus_state","") == "app" &&
+        EXPECT_TRUE(j.value("openvr_active",false) && j.value("observer_active",false) &&
+                    j.value("hand_suppressed",false) && j.value("focus_state","") == "app" &&
                     j.value("steamvr_takeover","") == "ClientMenu");
         EXPECT_TRUE(j.value("steamvr_running", false) && !j.value("vrserver_running", true) &&
                     j.value("vrmonitor_running", false));

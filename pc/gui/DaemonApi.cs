@@ -6,6 +6,7 @@ using System.Net.Http;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Win32;
 
 namespace PicoIndexBridgeGui;
 
@@ -62,14 +63,16 @@ internal sealed class DaemonApi : IDisposable
         deadline.CancelAfter(TimeSpan.FromSeconds(command == DaemonCommand.Shutdown ? 8 : 45));
         using var response = await http.PostAsync(path, null, deadline.Token).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
-            throw new InvalidOperationException($"守护进程拒绝了请求（HTTP {(int)response.StatusCode}）。");
+            throw new InvalidOperationException(L10n.T(
+                $"守护进程拒绝了请求（HTTP {(int)response.StatusCode}）。",
+                $"Daemon rejected the request (HTTP {(int)response.StatusCode})."));
         string content = await response.Content.ReadAsStringAsync(deadline.Token).ConfigureAwait(false);
         if (content.AsSpan().TrimStart().StartsWith("{", StringComparison.Ordinal))
         {
             using var reply = JsonDocument.Parse(content);
             if (reply.RootElement.Bool("ok") == false || reply.RootElement.Bool("success") == false)
                 throw new InvalidOperationException(reply.RootElement.Text("message") ??
-                    reply.RootElement.Text("error") ?? "守护进程未能执行操作。");
+                    reply.RootElement.Text("error") ?? L10n.T("守护进程未能执行操作。", "Daemon failed to complete the operation."));
         }
     }
 
@@ -98,6 +101,7 @@ internal sealed class DaemonApi : IDisposable
 internal sealed class DaemonFiles(string directory)
 {
     private string Exe => Path.Combine(directory, "pib_daemon.exe");
+    public string Directory => directory;
     public string Config => Path.Combine(directory, "pib_config.json");
     public bool IsInstalled => File.Exists(Exe);
 
@@ -123,7 +127,8 @@ internal sealed class DaemonFiles(string directory)
 
     public void Start()
     {
-        if (!IsInstalled) throw new FileNotFoundException("同目录未找到 pib_daemon.exe。");
+        if (!IsInstalled)
+            throw new FileNotFoundException(L10n.T("同目录未找到 pib_daemon.exe。", "pib_daemon.exe not found in the same folder."));
         var info = new ProcessStartInfo(Exe)
         {
             WorkingDirectory = directory, UseShellExecute = false, CreateNoWindow = true
@@ -133,6 +138,62 @@ internal sealed class DaemonFiles(string directory)
             info.ArgumentList.Add("--config");
             info.ArgumentList.Add(Config);
         }
-        using var process = Process.Start(info) ?? throw new InvalidOperationException("无法启动守护进程。");
+        using var process = Process.Start(info) ??
+            throw new InvalidOperationException(L10n.T("无法启动守护进程。", "Unable to start pib_daemon."));
+    }
+
+    public static void OpenInShell(string path)
+    {
+        using var _ = Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+    }
+}
+
+internal static class StartupRegistration
+{
+    internal const string DefaultRunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    internal const string ValueName = "PicoIndexBridge";
+
+    public static string? CurrentExePath()
+    {
+        var path = Environment.ProcessPath;
+        return !string.IsNullOrWhiteSpace(path) && File.Exists(path) ? Path.GetFullPath(path) : null;
+    }
+
+    public static bool IsEnabled(string? exePath, string subKey = DefaultRunKey)
+    {
+        if (string.IsNullOrWhiteSpace(exePath)) return false;
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(subKey, writable: false);
+            if (key?.GetValue(ValueName) is not string raw || string.IsNullOrWhiteSpace(raw)) return false;
+            var configured = UnquoteFirstToken(raw);
+            return string.Equals(Path.GetFullPath(configured), Path.GetFullPath(exePath), StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception e) when (e is ArgumentException or IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return false;
+        }
+    }
+
+    public static void SetEnabled(string exePath, bool enable, string subKey = DefaultRunKey)
+    {
+        using var key = Registry.CurrentUser.CreateSubKey(subKey, writable: true) ??
+            throw new InvalidOperationException(L10n.T("无法访问 Windows 启动项注册表。", "Unable to access Windows startup registry key."));
+        if (enable)
+            key.SetValue(ValueName, $"\"{Path.GetFullPath(exePath)}\"", RegistryValueKind.String);
+        else
+            key.DeleteValue(ValueName, throwOnMissingValue: false);
+    }
+
+    private static string UnquoteFirstToken(string command)
+    {
+        var trimmed = command.Trim();
+        if (trimmed.StartsWith('"'))
+        {
+            int end = trimmed.IndexOf('"', 1);
+            return end > 1 ? trimmed[1..end] : trimmed.Trim('"');
+        }
+        int space = trimmed.IndexOf(' ');
+        return space > 0 ? trimmed[..space] : trimmed;
     }
 }

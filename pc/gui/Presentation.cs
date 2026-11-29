@@ -14,20 +14,46 @@ internal sealed record VisualStatus(LinkMode Mode, string Label, string ShortLab
     public static VisualStatus From(BridgeStatus? state, bool processRunning, bool starting)
     {
         if (starting)
-            return new(LinkMode.Loading, "正在连接", "连接中", "正在等待本机守护进程的状态接口。", Palette.Loading);
+            return new(LinkMode.Loading,
+                L10n.T("正在连接", "Connecting"),
+                L10n.T("连接中", "Connecting"),
+                L10n.T("正在等待本机守护进程的状态接口。", "Waiting for the local daemon status API."),
+                Palette.Loading);
         if (state is null)
             return processRunning
-                ? new(LinkMode.ApiUnavailable, "状态暂不可用", "接口未就绪",
-                    "守护进程正在运行，但状态接口暂未响应。", Palette.Warning)
-                : new(LinkMode.Offline, "守护进程未运行", "守护进程离线",
-                    "启动守护进程后，这里会显示设备与追踪状态。", Palette.Offline);
+                ? new(LinkMode.ApiUnavailable,
+                    L10n.T("状态暂不可用", "Status Unavailable"),
+                    L10n.T("接口未就绪", "API Pending"),
+                    L10n.T("守护进程正在运行，但状态接口暂未响应。", "Daemon is running, waiting for status API response."),
+                    Palette.Warning)
+                : new(LinkMode.Offline,
+                    L10n.T("守护进程未运行", "Daemon Stopped"),
+                    L10n.T("守护进程离线", "Offline"),
+                    L10n.T("启动守护进程后，这里会显示设备与追踪状态。", "Start the daemon to view device and tracking status."),
+                    Palette.Offline);
         if (state.VirtualActive == true)
-            return new(LinkMode.Active, "原生接管中", "活跃", "指虎输入正在通过 Bridge 发送至 PICO。", Palette.Active);
+            return new(LinkMode.Active,
+                L10n.T("原生接管中", "Active"),
+                L10n.T("活跃", "Active"),
+                L10n.T("指虎输入正在通过 Bridge 发送至 PICO。", "Knuckles input is streaming to PICO via Bridge."),
+                Palette.Active);
         if (state.SteamVr == true)
-            return new(LinkMode.Handoff, "SteamVR 交接中", "SteamVR", "控制器已交给 SteamVR，Bridge 保持待命。", Palette.Handoff);
+            return new(LinkMode.Handoff,
+                L10n.T("SteamVR 交接中", "SteamVR Handoff"),
+                "SteamVR",
+                L10n.T("控制器已交给 SteamVR，Bridge 保持待命。", "Controllers handed off to SteamVR; Bridge standing by."),
+                Palette.Handoff);
         if (state.HmdReachable == false)
-            return new(LinkMode.HeadsetOffline, "头显失联", "头显失联", "守护进程在线，正在等待 PICO 重新连接。", Palette.Warning);
-        return new(LinkMode.Idle, "待机在线", "待机", "守护进程在线，正在等待可用追踪。", Palette.Idle);
+            return new(LinkMode.HeadsetOffline,
+                L10n.T("头显失联", "Headset Offline"),
+                L10n.T("头显失联", "HMD Offline"),
+                L10n.T("守护进程在线，正在等待 PICO 重新连接。", "Daemon is online, waiting for PICO headset to reconnect."),
+                Palette.Warning);
+        return new(LinkMode.Idle,
+            L10n.T("待机在线", "Idle"),
+            L10n.T("待机", "Idle"),
+            L10n.T("守护进程在线，正在等待可用追踪。", "Daemon is online, waiting for active tracking."),
+            Palette.Idle);
     }
 
     public SolidColorBrush Brush() => Palette.Brush(Color);
@@ -37,7 +63,10 @@ internal sealed record VisualStatus(LinkMode Mode, string Label, string ShortLab
         var left = state?.Devices.FirstOrDefault(d => TextFormat.RoleKey(d.Role) == "left")?.Battery;
         var right = state?.Devices.FirstOrDefault(d => TextFormat.RoleKey(d.Role) == "right")?.Battery;
         var rate = Mode == LinkMode.Active && state?.TxHz is { } hz ? $" {hz:0.#}Hz" : "";
-        var batteries = left is null && right is null ? "" : $" | 左 {TextFormat.Percent(left)} 右 {TextFormat.Percent(right)}";
+        var batteries = left is null && right is null
+            ? ""
+            : L10n.T($" | 左 {TextFormat.Percent(left)} 右 {TextFormat.Percent(right)}",
+                     $" | L {TextFormat.Percent(left)} R {TextFormat.Percent(right)}");
         return $"PicoIndexBridge · {ShortLabel}{rate}{batteries}";
     }
 }
@@ -64,15 +93,17 @@ internal static class TextFormat
     public const string Unknown = "—";
     public static string Number(double? n, string format, string suffix = "") =>
         n is { } value ? value.ToString(format, CultureInfo.CurrentCulture) + suffix : Unknown;
-    public static string Seconds(double? n) => Number(n, "0.#", " 秒");
+    public static string Seconds(double? n) => Number(n, "0.#", L10n.T(" 秒", " s"));
     public static string Percent(int? n) => n is { } value ? $"{value}%" : Unknown;
     public static string Flag(bool? value, string yes, string no) => value switch { true => yes, false => no, _ => Unknown };
     public static string Uptime(double? seconds)
     {
         if (seconds is not >= 0 or >= 3.16e10) return Unknown;
         var span = TimeSpan.FromSeconds(seconds.Value);
-        return span.TotalDays >= 1 ? $"{span.Days} 天 {span.Hours:00}:{span.Minutes:00}:{span.Seconds:00}" :
-            $"{span.Hours:00}:{span.Minutes:00}:{span.Seconds:00}";
+        return span.TotalDays >= 1
+            ? L10n.T($"{span.Days} 天 {span.Hours:00}:{span.Minutes:00}:{span.Seconds:00}",
+                     $"{span.Days}d {span.Hours:00}:{span.Minutes:00}:{span.Seconds:00}")
+            : $"{span.Hours:00}:{span.Minutes:00}:{span.Seconds:00}";
     }
 
     public static string RoleKey(string? role) => role?.Trim().ToLowerInvariant().Replace('-', '_').Replace(' ', '_') switch
@@ -86,23 +117,69 @@ internal static class TextFormat
 
     public static string Role(string? role) => RoleKey(role) switch
     {
-        "head" => "头戴 Tracker", "left" => "左指虎", "right" => "右指虎", "body" => "身体 Tracker",
-        _ => role ?? "未分类设备"
+        "head" => L10n.T("头戴 Tracker", "Head Tracker"),
+        "left" => L10n.T("左指虎", "Left Knuckles"),
+        "right" => L10n.T("右指虎", "Right Knuckles"),
+        "body" => L10n.T("身体 Tracker", "Body Tracker"),
+        _ => role ?? L10n.T("未分类设备", "Other Device")
     };
 
     public static string Hands(int? mask) => mask switch
     {
-        0 => "无", 1 => "左手", 2 => "右手", 3 => "双手", null => Unknown, _ => $"0x{mask:X}"
+        0 => L10n.T("无", "None"),
+        1 => L10n.T("左手", "Left"),
+        2 => L10n.T("右手", "Right"),
+        3 => L10n.T("双手", "Both"),
+        null => Unknown,
+        _ => $"0x{mask:X}"
     };
 
     public static string Pair(string? pair) => pair?.ToLowerInvariant() switch
     {
-        "interp" or "interpolate" or "interpolated" => "插值",
-        "nearest" => "最近帧",
-        "coast" => "惯性延续",
-        "none" => "未配对",
+        "interp" or "interpolate" or "interpolated" => L10n.T("插值", "Interpolated"),
+        "nearest" => L10n.T("最近帧", "Nearest"),
+        "coast" => L10n.T("惯性延续", "Coasting"),
+        "none" => L10n.T("未配对", "None"),
         _ => pair ?? Unknown
     };
+
+    public static string Focus(string? focus) => focus?.ToLowerInvariant() switch
+    {
+        "system_ui" => L10n.T("系统界面", "System UI"),
+        "app" => L10n.T("应用内", "In App"),
+        "unknown" => L10n.T("未知", "Unknown"),
+        _ => focus ?? Unknown
+    };
+
+    public static string Takeover(string? mode) => mode switch
+    {
+        "Idle" => L10n.T("待命 (Idle)", "Idle"),
+        "ClientMenu" => L10n.T("串流菜单 / 桌面", "Client Menu / Desktop"),
+        "PicoMenu" => L10n.T("PICO 系统菜单", "PICO System UI"),
+        "MenuPulse" => L10n.T("菜单按键脉冲", "Menu Pulse"),
+        "HomeHold" => L10n.T("Home / 归中", "Home / Recenter"),
+        "OverlayPulse" => L10n.T("性能浮窗脉冲", "Overlay Pulse"),
+        _ => mode ?? Unknown
+    };
+
+    public static string ObserverSummary(BridgeStatus? status)
+    {
+        if (status is null) return Unknown;
+        if (status.SteamVr != true) return L10n.T("SteamVR 未运行", "SteamVR Stopped");
+        var obs = status.ObserverActive == true
+            ? L10n.T("观察驱动在线", "Observer Online")
+            : (status.OpenVrActive == true
+                ? L10n.T("仅 OpenVR 回退", "OpenVR Fallback")
+                : L10n.T("观察驱动未连接", "Observer Offline"));
+        return $"{obs} · {Takeover(status.SteamVrTakeover)}";
+    }
+
+    public static string FocusAndHandSummary(BridgeStatus? status)
+    {
+        if (status is null) return Unknown;
+        var sup = Flag(status.HandSuppressed, L10n.T("手追压制中", "Hands Suppressed"), L10n.T("手追未压制", "Hands Active"));
+        return $"{Focus(status.FocusState)} · {sup}";
+    }
 
     public static string Power(PowerState? power)
     {
@@ -110,10 +187,12 @@ internal static class TextFormat
         return (power.StateCode, power.State?.ToLowerInvariant().Replace("-", "_")) switch
         {
             (2, _) or (_, "grace" or "grace_countdown" or "gracecountdown" or "sleep_pending") =>
-                power.SleepRemaining is { } t ? $"休眠倒计时 · {Seconds(t)}" : "休眠倒计时",
-            (1, _) or (_, "awake" or "wake") => "已唤醒",
-            (0, _) or (_, "asleep" or "unknown_asleep" or "unknownasleep" or "sleep") => "休眠 / 未唤醒",
-            _ when power.SleepRemaining is > 0 => $"休眠倒计时 · {Seconds(power.SleepRemaining)}",
+                power.SleepRemaining is { } t
+                    ? L10n.T($"休眠倒计时 · {Seconds(t)}", $"Sleep Countdown · {Seconds(t)}")
+                    : L10n.T("休眠倒计时", "Sleep Countdown"),
+            (1, _) or (_, "awake" or "wake") => L10n.T("已唤醒", "Awake"),
+            (0, _) or (_, "asleep" or "unknown_asleep" or "unknownasleep" or "sleep") => L10n.T("休眠 / 未唤醒", "Asleep / Standby"),
+            _ when power.SleepRemaining is > 0 => L10n.T($"休眠倒计时 · {Seconds(power.SleepRemaining)}", $"Sleep Countdown · {Seconds(power.SleepRemaining)}"),
             _ => power.State ?? Unknown
         };
     }

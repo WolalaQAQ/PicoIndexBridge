@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 
 namespace PicoIndexBridgeGui;
 
@@ -17,14 +18,71 @@ public partial class MainWindow : Window
     private string[] logs = [];
     private LinkMode? lastMode;
     internal event Action? StartRequested;
+    internal event Action? OpenConfigRequested;
     internal event Action<DaemonCommand>? CommandRequested;
     internal bool AllowClose { get; set; }
 
     public MainWindow()
     {
         InitializeComponent();
+        LoadCrispHeaderIcon();
+        ApplyLanguage();
         Width = Math.Min(Width, Math.Max(MinWidth, SystemParameters.WorkArea.Width - 32));
         Height = Math.Min(Height, Math.Max(MinHeight, SystemParameters.WorkArea.Height - 24));
+    }
+
+    private void LoadCrispHeaderIcon()
+    {
+        try
+        {
+            using var stream = Application.GetResourceStream(new Uri("pack://application:,,,/app.ico"))?.Stream;
+            if (stream is null) return;
+            var best = new IconBitmapDecoder(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad)
+                .Frames.OrderByDescending(f => f.PixelWidth).FirstOrDefault();
+            if (best is not null) HeaderIcon.Source = best;
+        }
+        catch { }
+    }
+
+    internal void ApplyLanguage()
+    {
+        Title = L10n.T("PicoIndexBridge · 状态面板", "PicoIndexBridge · Status");
+        HeaderSubtitle.Text = L10n.T("状态面板", "Status Panel");
+        HealthText.Text = L10n.T("正在连接", "Connecting");
+        HealthDetail.Text = L10n.T("正在等待本机守护进程的状态接口。", "Waiting for the local daemon status API.");
+        OpenConfigButton.Content = L10n.T("打开配置", "Open Config");
+        StartButton.Content = L10n.T("启动守护进程", "Start Daemon");
+        OverviewTitle.Text = L10n.T("运行总览", "Overview");
+        LoopRateLabel.Text = L10n.T("主循环", "Main Loop");
+        SendRateLabel.Text = L10n.T("发包频率", "TX Rate");
+        RunTimeLabel.Text = L10n.T("PID · 运行时长", "PID · Uptime");
+        HidOwnerLabel.Text = L10n.T("HID 归属", "HID Owner");
+        SteamPartsLabel.Text = L10n.T("SteamVR 组件", "SteamVR");
+        ObserverTakeoverLabel.Text = L10n.T("观察驱动 / 接管", "Observer / Mode");
+        FocusHandLabel.Text = L10n.T("焦点 / 手追压制", "Focus / Hands");
+        HandsLabel.Text = L10n.T("接管 / 原厂手柄", "Virtual / Stock");
+        HeadsetAlignTitle.Text = L10n.T("头显与空间对齐", "Headset & Alignment");
+        HeadsetLabel.Text = L10n.T("头显地址", "Headset IP");
+        PoseLabel.Text = "6DoF";
+        MountLabel.Text = "SpaceSync";
+        AlignmentLabel.Text = L10n.T("对齐 / 残差", "Align / Error");
+        PairingLabel.Text = L10n.T("配对 / 延迟", "Pair / Skew");
+        RejectsLabel.Text = L10n.T("拒收 / 重定位", "Reject / Reloc");
+        DevicesTitle.Text = L10n.T("设备状态", "Devices");
+        DevicesEmpty.Text = L10n.T("暂无设备数据", "No device data yet");
+        PowerTitle.Text = L10n.T("基站与电源管理", "Base Stations & Power");
+        BasePowerLabel.Text = L10n.T("基站状态", "Stations");
+        NoPoseLabel.Text = L10n.T("无位姿时长", "No-Pose Time");
+        PowerPolicy.Text = L10n.T("等待守护进程上报电源策略。", "Waiting for daemon power policy.");
+        StationsEmpty.Text = L10n.T("暂无基站数据", "No base station data yet");
+        WakeButton.Content = L10n.T("唤醒基站", "Wake Stations");
+        SleepButton.Content = L10n.T("休眠基站", "Sleep Stations");
+        LogTitle.Text = L10n.T($"实时日志 · {logs.Length} 条", $"Live Logs · {logs.Length}");
+        CopyButton.Content = L10n.T("复制日志", "Copy Logs");
+        LogCaption.Text = L10n.T("最近 80 条 · 保留守护进程时间戳", "Last 80 lines · daemon timestamps preserved");
+        LastSample.Text = L10n.T("本机状态 · —", "Local · —");
+        Feedback.Text = L10n.T("关闭窗口后继续在托盘运行。", "Closing this window keeps PicoIndexBridge running in the tray.");
+        lastMode = null;
     }
 
     protected override void OnSourceInitialized(EventArgs e)
@@ -64,7 +122,10 @@ public partial class MainWindow : Window
         WakeButton.IsEnabled = SleepButton.IsEnabled = apiReady && !busy;
         StartButton.Visibility = mayStart ? Visibility.Visible : Visibility.Collapsed;
         StartButton.IsEnabled = installed && !busy;
-        StartButton.ToolTip = installed ? null : "请将 pib_gui.exe 与 pib_daemon.exe 放在同一目录。";
+        StartButton.ToolTip = installed
+            ? null
+            : L10n.T("请将 pib_gui.exe 与 pib_daemon.exe 放在同一目录。",
+                     "Keep pib_gui.exe and pib_daemon.exe in the same directory.");
     }
 
     internal void SetFeedback(string message) => Feedback.Text = message;
@@ -79,20 +140,25 @@ public partial class MainWindow : Window
             HealthDetail.Text = health.Description;
         }
 
-        LastSample.Text = status is null ? "本机状态 · 等待响应" : $"更新于 {DateTime.Now:HH:mm:ss}";
+        LastSample.Text = status is null
+            ? L10n.T("本机状态 · 等待响应", "Local · Waiting")
+            : L10n.T($"更新于 {DateTime.Now:HH:mm:ss}", $"Updated {DateTime.Now:HH:mm:ss}");
         LoopRate.Text = TextFormat.Number(status?.LoopHz, "0.0", " Hz");
         SendRate.Text = TextFormat.Number(status?.TxHz, "0.0", " Hz");
         RunTime.Text = $"{status?.Pid?.ToString() ?? TextFormat.Unknown} · {TextFormat.Uptime(status?.Uptime)}";
         HidOwner.Text = status?.SteamVr == true ? "SteamVR" :
-            TextFormat.Flag(status?.Lighthouse, "Bridge", "暂未接管");
-        SteamParts.Text = $"Server {TextFormat.Flag(status?.VrServer, "运行", "未运行")} · Monitor {TextFormat.Flag(status?.VrMonitor, "运行", "未运行")}";
+            TextFormat.Flag(status?.Lighthouse, "Bridge", L10n.T("暂未接管", "Standby"));
+        SteamParts.Text = $"Server {TextFormat.Flag(status?.VrServer, L10n.T("运行", "On"), L10n.T("未运行", "Off"))} · Monitor {TextFormat.Flag(status?.VrMonitor, L10n.T("运行", "On"), L10n.T("未运行", "Off"))}";
+        ObserverTakeover.Text = TextFormat.ObserverSummary(status);
+        FocusHand.Text = TextFormat.FocusAndHandSummary(status);
         Hands.Text = $"{TextFormat.Hands(status?.ActiveMask)} / {TextFormat.Hands(status?.PhysicalMask)}";
 
         var align = status?.Align;
-        Headset.Text = $"{status?.HeadsetIp ?? TextFormat.Unknown} · {TextFormat.Flag(status?.HmdReachable, "在线", "失联")}";
-        Pose.Text = TextFormat.Flag(status?.Hmd6Dof, "有效", "无有效位姿");
-        Mount.Text = $"{TextFormat.Flag(align?.MountValid, "已标定", "未标定")} · 尺度 {TextFormat.Number(align?.HmdScale, "0.0000")}";
-        AlignmentText.Text = $"{TextFormat.Flag(align?.Locked, "已锁定", "未锁定")} · " +
+        Headset.Text = $"{status?.HeadsetIp ?? TextFormat.Unknown} · {TextFormat.Flag(status?.HmdReachable, L10n.T("在线", "Online"), L10n.T("失联", "Offline"))}";
+        Pose.Text = TextFormat.Flag(status?.Hmd6Dof, L10n.T("有效", "Valid"), L10n.T("无有效位姿", "No Pose"));
+        Mount.Text = $"{TextFormat.Flag(align?.MountValid, L10n.T("已标定", "Calibrated"), L10n.T("未标定", "Uncalibrated"))} · " +
+            L10n.T($"尺度 {TextFormat.Number(align?.HmdScale, "0.0000")}", $"Scale {TextFormat.Number(align?.HmdScale, "0.0000")}");
+        AlignmentText.Text = $"{TextFormat.Flag(align?.Locked, L10n.T("已锁定", "Locked"), L10n.T("未锁定", "Unlocked"))} · " +
             $"{TextFormat.Number(align?.PosError, "0.0", " mm")} / {TextFormat.Number(align?.RotError, "0.00", "°")}";
         Pairing.Text = $"{TextFormat.Pair(align?.PairMode)} · {TextFormat.Number(align?.PairTime, "+0.0;-0.0;0.0", " ms")}";
         Rejects.Text = $"{align?.Rejects?.ToString() ?? TextFormat.Unknown} / {align?.Relocations?.ToString() ?? TextFormat.Unknown}";
@@ -101,9 +167,12 @@ public partial class MainWindow : Window
         BasePower.Text = TextFormat.Power(power);
         NoPose.Text = TextFormat.Seconds(power?.NoPose);
         var policy = power is null || (power.NoPoseGrace is null && power.SleepGrace is null)
-            ? "等待守护进程上报电源策略。" :
-            $"无位姿宽限 {TextFormat.Seconds(power.NoPoseGrace)} + 基站休眠宽限 {TextFormat.Seconds(power.SleepGrace)}";
-        PowerPolicy.Text = power?.Reason is { } reason ? $"{policy}\n最近原因：{reason}" : policy;
+            ? L10n.T("等待守护进程上报电源策略。", "Waiting for daemon power policy.")
+            : L10n.T($"无位姿宽限 {TextFormat.Seconds(power.NoPoseGrace)} + 基站休眠宽限 {TextFormat.Seconds(power.SleepGrace)}",
+                     $"No-pose grace {TextFormat.Seconds(power.NoPoseGrace)} + station sleep grace {TextFormat.Seconds(power.SleepGrace)}");
+        PowerPolicy.Text = power?.Reason is { } reason
+            ? L10n.T($"{policy}\n最近原因：{reason}", $"{policy}\nLast reason: {reason}")
+            : policy;
 
         var newDevices = status?.Devices.Select(ToRow).ToArray() ?? [];
         if (!deviceRows.SequenceEqual(newDevices))
@@ -122,7 +191,7 @@ public partial class MainWindow : Window
         if (status?.Logs is { } newLogs && !logs.SequenceEqual(newLogs))
         {
             logs = newLogs;
-            LogTitle.Text = $"实时日志 · {logs.Length} 条";
+            LogTitle.Text = L10n.T($"实时日志 · {logs.Length} 条", $"Live Logs · {logs.Length}");
             CopyButton.IsEnabled = logs.Length > 0;
             if (LogPanel.IsExpanded) RefreshLogText();
         }
@@ -130,22 +199,24 @@ public partial class MainWindow : Window
 
     private static DeviceRow ToRow(Device d)
     {
-        var connected = TextFormat.Flag(d.Connected, "已连接", "未连接");
-        var tracking = TextFormat.Flag(d.Tracking, "光学追踪", "未追踪");
+        var connected = TextFormat.Flag(d.Connected, L10n.T("已连接", "Connected"), L10n.T("未连接", "Disconnected"));
+        var tracking = TextFormat.Flag(d.Tracking, L10n.T("光学追踪", "Tracking"), L10n.T("未追踪", "No Tracking"));
         var dot = d.Connected == false ? Palette.Neutral :
             d.Tracking == true ? Palette.Good : d.Connected == true ? Palette.Warn : Palette.Neutral;
         return new(TextFormat.Role(d.Role), $"{d.Serial ?? TextFormat.Unknown} · {connected} · {tracking}",
-            d.Charging == true ? $"⚡ {TextFormat.Percent(d.Battery)} 充电中" : TextFormat.Percent(d.Battery),
+            d.Charging == true
+                ? L10n.T($"⚡ {TextFormat.Percent(d.Battery)} 充电中", $"⚡ {TextFormat.Percent(d.Battery)} Charging")
+                : TextFormat.Percent(d.Battery),
             d.Battery ?? 0, dot, d.Battery is <= 20 ? Palette.Warn : Palette.Good);
     }
 
     private static StationRow ToRow(BaseStation s)
     {
         var dot = s.LastOk == false ? Palette.Warn : s.Awake == true ? Palette.Good : Palette.Neutral;
-        var awake = TextFormat.Flag(s.Awake, "唤醒", "休眠 / 未唤醒");
-        var connection = TextFormat.Flag(s.LastOk, "最近通信成功", "最近指令失败");
-        var managed = TextFormat.Flag(s.Managed, "自动管理", "不参与管理");
-        return new(s.Name ?? s.Id ?? "未命名基站", $"{awake} · {connection} · {managed}", dot);
+        var awake = TextFormat.Flag(s.Awake, L10n.T("唤醒", "Awake"), L10n.T("休眠 / 未唤醒", "Asleep"));
+        var connection = TextFormat.Flag(s.LastOk, L10n.T("最近通信成功", "Last BLE OK"), L10n.T("最近指令失败", "Last BLE Failed"));
+        var managed = TextFormat.Flag(s.Managed, L10n.T("自动管理", "Managed"), L10n.T("不参与管理", "Unmanaged"));
+        return new(s.Name ?? s.Id ?? L10n.T("未命名基站", "Base Station"), $"{awake} · {connection} · {managed}", dot);
     }
 
     private void RefreshLogText(bool follow = false)
@@ -164,12 +235,13 @@ public partial class MainWindow : Window
         try
         {
             Clipboard.SetText(string.Join(Environment.NewLine, logs));
-            SetFeedback($"已复制 {logs.Length} 条日志。");
+            SetFeedback(L10n.T($"已复制 {logs.Length} 条日志。", $"Copied {logs.Length} log lines."));
         }
-        catch (ExternalException) { SetFeedback("剪贴板暂时不可用，请重试。"); }
+        catch (ExternalException) { SetFeedback(L10n.T("剪贴板暂时不可用，请重试。", "Clipboard is busy; please try again.")); }
     }
 
     private void OnStart(object sender, RoutedEventArgs e) => StartRequested?.Invoke();
+    private void OnOpenConfig(object sender, RoutedEventArgs e) => OpenConfigRequested?.Invoke();
     private void OnWake(object sender, RoutedEventArgs e) => CommandRequested?.Invoke(DaemonCommand.Wake);
     private void OnSleep(object sender, RoutedEventArgs e) => CommandRequested?.Invoke(DaemonCommand.Sleep);
 }
