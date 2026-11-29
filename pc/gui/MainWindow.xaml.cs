@@ -50,7 +50,7 @@ public partial class MainWindow : Window
         HeaderSubtitle.Text = L10n.T("状态面板", "Status Panel");
         HealthText.Text = L10n.T("正在连接", "Connecting");
         HealthDetail.Text = L10n.T("正在等待本机守护进程的状态接口。", "Waiting for the local daemon status API.");
-        OpenConfigButton.Content = L10n.T("打开配置", "Open Config");
+        OpenConfigButton.Content = L10n.T("设置", "Settings");
         StartButton.Content = L10n.T("启动守护进程", "Start Daemon");
         OverviewTitle.Text = L10n.T("运行总览", "Overview");
         LoopRateLabel.Text = L10n.T("主循环", "Main Loop");

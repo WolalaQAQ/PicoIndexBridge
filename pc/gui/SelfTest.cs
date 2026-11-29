@@ -210,6 +210,69 @@ internal static class SelfTest
                 Require(!StartupRegistration.IsEnabled(fakeExe, testRunKey), "startup disable");
             }
             finally { Registry.CurrentUser.DeleteSubKeyTree(testRunKey, throwOnMissingSubKey: false); }
+
+            var tempCfgPath = Path.Combine(Path.GetTempPath(), $"pib_selftest_cfg_{Environment.ProcessId}.json");
+            try
+            {
+                File.WriteAllText(tempCfgPath, """
+                    {
+                      "headset_ip": "192.0.2.10",
+                      "token_hex": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                      "suppress_hand_tracking": false,
+                      "steamvr_suppress_hand_tracking": true,
+                      "knuckles_putdown_sec": 1.0,
+                      "mount": { "hmd_scale": 1.0034 },
+                      "left_aim_offset": { "yaw_deg": 4.2 }
+                    }
+                    """);
+                var loaded = ConfigEditor.Load(tempCfgPath);
+                Require(loaded.HeadsetIp == "192.0.2.10" && loaded.SteamvrSuppressHandTracking &&
+                    !loaded.SuppressHandTracking && loaded.KnucklesPutdownSec == 1.0, "config load");
+                loaded.HeadsetIp = "";
+                loaded.KnucklesPutdownSec = 0.8;
+                loaded.NoPoseGraceSec = 45;
+                ConfigEditor.Save(tempCfgPath, loaded);
+                var reloaded = ConfigEditor.Load(tempCfgPath);
+                Require(reloaded.HeadsetIp == "" && Math.Abs(reloaded.KnucklesPutdownSec - 0.8) < 1e-6 &&
+                    reloaded.NoPoseGraceSec == 45, "config roundtrip");
+                using (var doc = JsonDocument.Parse(File.ReadAllText(tempCfgPath)))
+                {
+                    Require(doc.RootElement.GetProperty("mount").GetProperty("hmd_scale").GetDouble() == 1.0034 &&
+                        doc.RootElement.GetProperty("left_aim_offset").GetProperty("yaw_deg").GetDouble() == 4.2,
+                        "preserve untouched JSON sections");
+                }
+                loaded.TokenHex = "bad-token";
+                Require(ConfigEditor.Validate(loaded) is not null, "reject invalid token");
+
+                L10n.ForceChinese = true;
+                var settings = new SettingsWindow(tempCfgPath, Path.GetTempPath(), null, daemonRunning: true)
+                {
+                    ShowInTaskbar = false
+                };
+                try
+                {
+                    _ = new WindowInteropHelper(settings).EnsureHandle();
+                    if (report is not null)
+                    {
+                        var rootEl = (FrameworkElement)settings.Content;
+                        rootEl.Measure(new Size(660, 740));
+                        rootEl.Arrange(new Rect(0, 0, 660, 740));
+                        rootEl.UpdateLayout();
+                        var bmp = new RenderTargetBitmap(660, 740, 96, 96, PixelFormats.Pbgra32);
+                        bmp.Render(rootEl);
+                        var enc = new PngBitmapEncoder();
+                        enc.Frames.Add(BitmapFrame.Create(bmp));
+                        using var fs = File.Create(Path.ChangeExtension(report, ".settings.png"));
+                        enc.Save(fs);
+                    }
+                }
+                finally { settings.Close(); L10n.ForceChinese = null; }
+            }
+            finally
+            {
+                if (File.Exists(tempCfgPath)) File.Delete(tempCfgPath);
+            }
+            results.Add("PASS: lossless ConfigEditor roundtrip, validation, and SettingsWindow rendering.");
             results.Add("PASS: hidden PerMonitorV2 WPF HWND creation / close, two/one-column layout, EN/ZH localization, log dir, startup toggle, and offline UI.");
             if (report is not null) File.WriteAllLines(report, results);
             return 0;

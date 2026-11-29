@@ -65,7 +65,8 @@ internal sealed class TrayHost : IDisposable
     private readonly Application app;
     private readonly MainWindow window;
     private readonly DaemonFiles daemon = new(AppContext.BaseDirectory);
-    private readonly DaemonApi api;
+    private DaemonApi api;
+    private SettingsWindow? settingsWindow;
     private readonly CancellationTokenSource lifetime = new();
     private readonly DispatcherTimer poll;
     private readonly TrayIcon tray;
@@ -83,7 +84,7 @@ internal sealed class TrayHost : IDisposable
         window = new MainWindow();
         app.MainWindow = window;
         window.StartRequested += () => _ = DoAsync(L10n.T("启动守护进程", "Starting daemon"), StartManuallyAsync);
-        window.OpenConfigRequested += OpenConfig;
+        window.OpenConfigRequested += OpenSettings;
         window.CommandRequested += RunBle;
         poll = new DispatcherTimer(DispatcherPriority.Background, app.Dispatcher)
         {
@@ -148,7 +149,7 @@ internal sealed class TrayHost : IDisposable
             new("", null),
             new(L10n.T("随 Windows 启动", "Start with Windows"), () => ToggleAutoStart(exePath, !startWithWindows),
                 exePath is not null, startWithWindows),
-            new(L10n.T("打开配置文件", "Open Config File"), OpenConfig),
+            new(L10n.T("设置…", "Settings…"), OpenSettings),
             new(L10n.T("打开应用目录", "Open App Folder"), OpenAppFolder),
             new("", null),
             new(L10n.T("仅退出托盘界面", "Exit Tray Only"), Exit),
@@ -173,19 +174,57 @@ internal sealed class TrayHost : IDisposable
         }
     }
 
-    private void OpenConfig()
+    private void OpenSettings()
     {
+        if (exiting) return;
+        if (settingsWindow is { IsLoaded: true })
+        {
+            if (settingsWindow.WindowState == WindowState.Minimized) settingsWindow.WindowState = WindowState.Normal;
+            settingsWindow.Activate();
+            return;
+        }
+        bool canRestart = snapshot?.Pid is not null && daemon.IsInstalled;
+        var dlg = new SettingsWindow(daemon.Config, daemon.Directory, StartupRegistration.CurrentExePath(), canRestart);
+        if (window.IsVisible) dlg.Owner = window;
+        else dlg.WindowStartupLocation = WindowStartupLocation.CenterScreen;
+        settingsWindow = dlg;
         try
         {
-            string target = File.Exists(daemon.Config) ? daemon.Config : daemon.Directory;
-            DaemonFiles.OpenInShell(target);
-            Feedback(File.Exists(daemon.Config)
-                ? L10n.T("已打开配置文件 pib_config.json。", "Opened pib_config.json.")
-                : L10n.T("尚未找到 pib_config.json，已打开应用目录。", "pib_config.json not found; opened app folder."), false);
+            bool? ok = dlg.ShowDialog();
+            if (ok != true || !dlg.Saved) return;
+            if (canRestart)
+            {
+                int nextPort = dlg.NewStatusPort;
+                bool portChanged = dlg.StatusPortChanged;
+                _ = DoAsync(L10n.T("保存并重启守护进程", "Applying settings & restarting daemon"), async () =>
+                {
+                    await StopDaemonAsync();
+                    if (portChanged && nextPort is >= 1 and <= 65535)
+                    {
+                        var oldApi = api;
+                        api = new(nextPort);
+                        oldApi.Dispose();
+                    }
+                    if (DaemonFiles.IsRunning())
+                        return L10n.T("设置已保存，但检测到另一个守护进程正在运行。", "Settings saved, but another daemon instance is already running.");
+                    Launch();
+                    return L10n.T("设置已保存，守护进程已重启生效。", "Settings saved and daemon restarted.");
+                });
+            }
+            else
+            {
+                if (dlg.StatusPortChanged && dlg.NewStatusPort is >= 1 and <= 65535)
+                {
+                    var oldApi = api;
+                    api = new(dlg.NewStatusPort);
+                    oldApi.Dispose();
+                }
+                Feedback(L10n.T("设置已保存。", "Settings saved."), false);
+            }
         }
-        catch (Exception e) when (e is Win32Exception or IOException or InvalidOperationException)
+        finally
         {
-            Feedback(L10n.T($"打开配置失败：{e.Message}", $"Failed to open config: {e.Message}"), true);
+            if (ReferenceEquals(settingsWindow, dlg)) settingsWindow = null;
         }
     }
 
