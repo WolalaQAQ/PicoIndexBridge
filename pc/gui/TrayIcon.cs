@@ -245,14 +245,22 @@ internal sealed class TrayIcon : IDisposable
         using var disk = new SolidBrush(Color.FromArgb(0x12, 0x18, 0x22));
         using var lamp = new SolidBrush(Color.FromArgb(unchecked((int)(0xFF000000 | color))));
         using var edge = new Pen(lamp.Color, 2.2f);
-        using var trace = new Pen(Color.FromArgb(0xDF, 0xEA, 0xF5), 2.4f)
+        using var body = new SolidBrush(Color.FromArgb(0xEC, 0xF4, 0xFC));
+        using var handle = new Pen(Color.FromArgb(0xD8, 0xE6, 0xF4), 3.2f)
+            { StartCap = LineCap.Round, EndCap = LineCap.Round };
+        using var bow = new Pen(Color.FromArgb(0xF0, 0xF7, 0xFF), 2.1f)
             { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
         canvas.FillEllipse(disk, 1.5f, 1.5f, 28, 28);
         canvas.DrawEllipse(edge, 1.5f, 1.5f, 28, 28);
-        canvas.DrawLines(trace, [new PointF(5.5f, 15), new PointF(8.5f, 15), new PointF(11.5f, 8.5f),
-            new PointF(14.5f, 16.5f), new PointF(17.5f, 11.5f), new PointF(23, 11.5f)]);
-        canvas.FillEllipse(disk, 12.5f, 12.5f, 19, 19); // 2.5 logical pixels around the 14-pixel lamp
-        canvas.FillEllipse(lamp, 15, 15, 14, 14);
+        // Valve Index Left Knuckles silhouette: sweeping tracking bow on the left,
+        // angled grip & top faceplate on the right, unobstructed by the bottom-right status lamp.
+        canvas.DrawLine(handle, 19.6f, 10.6f, 16.2f, 23.8f);
+        canvas.FillEllipse(body, 16.6f, 6.2f, 6.8f, 5.2f);
+        using var arcPath = new GraphicsPath();
+        arcPath.AddBezier(18.0f, 5.6f, 6.4f, 6.8f, 4.8f, 19.2f, 15.8f, 24.4f);
+        canvas.DrawPath(bow, arcPath);
+        canvas.FillEllipse(disk, 16.0f, 16.0f, 15, 15);
+        canvas.FillEllipse(lamp, 18.0f, 18.0f, 11, 11);
         return bitmap;
     }
 
