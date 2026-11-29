@@ -233,7 +233,9 @@ if (-not $HeadsetOnly) {
         $shortcutPath = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\PicoIndexBridge.lnk'
         $ws = New-Object -ComObject WScript.Shell
         $sc = $ws.CreateShortcut($shortcutPath)
-        $sc.TargetPath = Join-Path $InstallDir 'pib_gui.exe'
+        $guiExe = Join-Path $InstallDir 'pib_gui.exe'
+        $sc.TargetPath = $guiExe
+        $sc.IconLocation = "$guiExe,0"
         $sc.WorkingDirectory = $InstallDir
         $sc.Description = 'PicoIndexBridge Tray Control Panel'
         $sc.Save()

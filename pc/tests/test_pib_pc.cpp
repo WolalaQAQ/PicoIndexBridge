@@ -1708,16 +1708,16 @@ void TestIndexSystemGestures() {
     EXPECT_TRUE(neutral(step(false, 1000)));
     EXPECT_TRUE(neutral(step(true, 1010)));
     EXPECT_TRUE(neutral(step(false, 1409))); // 399 ms qualifies
-    EXPECT_TRUE(neutral(step(false, 1728))); // 319 ms after release
-    const auto single = step(false, 1729);
+    EXPECT_TRUE(neutral(step(false, 1628))); // 219 ms after release
+    const auto single = step(false, 1629);
     EXPECT_TRUE(single.buttons == PIB_BTN_APP && single.system_button == 0);
-    EXPECT_TRUE(step(false, 1828).buttons == PIB_BTN_APP);
-    EXPECT_TRUE(neutral(step(false, 1829)));
+    EXPECT_TRUE(step(false, 1728).buttons == PIB_BTN_APP);
+    EXPECT_TRUE(neutral(step(false, 1729)));
     EXPECT_TRUE(neutral(step(false, 1900, 1)));
     EXPECT_TRUE(neutral(step(true, 1910, 1)));
     EXPECT_TRUE(neutral(step(false, 2010, 1)));
-    EXPECT_TRUE(neutral(step(false, 2330, 0))); // right-hand timer never sets a left button
-    const auto right_single = step(false, 2331, 1);
+    EXPECT_TRUE(neutral(step(false, 2230, 0))); // right-hand timer never sets a left button
+    const auto right_single = step(false, 2231, 1);
     EXPECT_TRUE(right_single.buttons == PIB_BTN_LEFT_MENU_REQUEST && right_single.system_button == 0 &&
                 right_single.app_virtual_key == 0);
     // Verify the real right-only consumer still emits left Menu without a phantom left hand.
@@ -1727,20 +1727,20 @@ void TestIndexSystemGestures() {
     frame.flags = PIB_FLAG_ACTIVE;
     frame.lease_ms = 2000;
     frame.hands[1] = right_single;
-    headset.ApplyFrame(frame, 2331, 2331 * kNsPerMs, false);
+    headset.ApplyFrame(frame, 2231, 2231 * kNsPerMs, false);
     pxrControllerInputData_ menu{};
-    headset.MergeInputData(&menu, 2331);
-    EXPECT_TRUE(menu.buttons == PIB_BTN_APP && !headset.IsVirtualHandActive(0, 2331) &&
-                headset.IsVirtualHandActive(1, 2331));
+    headset.MergeInputData(&menu, 2231);
+    EXPECT_TRUE(menu.buttons == PIB_BTN_APP && !headset.IsVirtualHandActive(0, 2231) &&
+                headset.IsVirtualHandActive(1, 2231));
 
     EXPECT_TRUE(neutral(step(true, 3000)));
     EXPECT_TRUE(neutral(step(false, 3100)));
-    EXPECT_TRUE(neutral(step(true, 3419))); // second edge at 319 ms, no pending Menu
-    EXPECT_TRUE(neutral(step(true, 3867)));
-    const auto double_click = step(false, 3868); // second held for 449 ms
+    EXPECT_TRUE(neutral(step(true, 3319))); // second edge at 219 ms, no pending Menu
+    EXPECT_TRUE(neutral(step(true, 3767)));
+    const auto double_click = step(false, 3768); // second held for 449 ms
     EXPECT_TRUE(double_click.system_button == 1 && double_click.buttons == 0);
-    EXPECT_TRUE(step(false, 3967).system_button == 1);
-    EXPECT_TRUE(neutral(step(false, 3968)));
+    EXPECT_TRUE(step(false, 3867).system_button == 1);
+    EXPECT_TRUE(neutral(step(false, 3868)));
     EXPECT_TRUE(neutral(step(false, 4300))); // canceled single must not arrive later
 
     EXPECT_TRUE(neutral(step(true, 5000)));
@@ -2077,44 +2077,58 @@ void TestSteamVrTakeover() {
     auto first = tick(1000);
     EXPECT_TRUE(first.mode == Mode::MenuPulse && pulse(first) && first.neutral_buttons);
     left(false);
-    EXPECT_TRUE(tick(1050).neutral_buttons);
-    EXPECT_TRUE(tick(1369).neutral_buttons);
-    auto single = tick(1370);
+    EXPECT_TRUE(tick(1059).neutral_buttons);
+    auto single = tick(1060); // Hold begins immediately after 60ms warmup, in parallel with WaitSecond.
     EXPECT_TRUE(single.force_left_menu);
     EXPECT_TRUE(pib::SteamVrHandForDirective(single,{},false).buttons == PIB_BTN_APP);
     EXPECT_TRUE(!pib::SteamVrHandForDirective(single,{},true).connected);
-    EXPECT_TRUE(tick(2719).force_left_menu);
-    EXPECT_TRUE(tick(2720).neutral_buttons);
-    EXPECT_TRUE(tick(2779).neutral_buttons);
-    EXPECT_TRUE(client(tick(2780)));
+    EXPECT_TRUE(tick(1290).force_left_menu); // Transitions WaitSecond -> Single with no gap.
+    EXPECT_TRUE(tick(2319).force_left_menu);
+    EXPECT_TRUE(tick(2320).neutral_buttons);
+    EXPECT_TRUE(tick(2359).neutral_buttons);
+    EXPECT_TRUE(client(tick(2360)));
     left(true);
-    EXPECT_TRUE(tick(2790).pass_through_inputs);
+    EXPECT_TRUE(tick(2370).pass_through_inputs);
     left(false);
-    EXPECT_TRUE(!tick(2800).neutral_buttons);
-    EXPECT_TRUE(client(tick(3149)));
-    EXPECT_TRUE(tick(3150).mode == Mode::Idle);
+    EXPECT_TRUE(!tick(2380).neutral_buttons);
+    EXPECT_TRUE(client(tick(2619)));
+    EXPECT_TRUE(tick(2620).mode == Mode::Idle);
     ctrl.Reset();
     left(true); tick(3000);
     left(false); tick(3040);
+    EXPECT_TRUE(tick(3060).force_left_menu); // Pulse 1 starts at +60ms.
     left(true);
-    EXPECT_TRUE(tick(3360).force_left_menu); // Second edge just inside the window.
+    EXPECT_TRUE(tick(3280).neutral_buttons); // Second edge at +240ms drops Pulse 1 for 50ms gap.
     left(false);
-    EXPECT_TRUE(tick(3449).force_left_menu);
-    EXPECT_TRUE(tick(3450).neutral_buttons);
-    EXPECT_TRUE(tick(3540).force_left_menu);
+    EXPECT_TRUE(tick(3329).neutral_buttons);
+    EXPECT_TRUE(tick(3330).force_left_menu); // Pulse 2 lands inside VD's 500ms double-click window.
+    EXPECT_TRUE(tick(3409).force_left_menu);
+    EXPECT_TRUE(tick(3410).neutral_buttons);
+    EXPECT_TRUE(client(tick(3460)));
+    left(true); tick(3470); left(false); tick(3480);
+    EXPECT_TRUE(client(tick(3730))); // Desktop single toggles its own overlay.
+    left(true); tick(3740); left(false); tick(3750);
+    left(true); tick(3990); left(false);
+    EXPECT_TRUE(tick(4000).neutral_buttons && tick(4079).neutral_buttons);
+    EXPECT_TRUE(tick(4080).mode == Mode::Idle);
+    ctrl.Reset();
+    // Ultra-fast double-click arriving before Pulse 1 has been held 70ms emits a clean pair after warmup.
+    left(true); tick(3500);
+    left(false); tick(3520);
+    left(true);
+    EXPECT_TRUE(tick(3540).neutral_buttons); // Still inside 60ms connect warmup.
+    left(false);
+    EXPECT_TRUE(tick(3560).force_left_menu);
+    EXPECT_TRUE(tick(3629).force_left_menu);
     EXPECT_TRUE(tick(3630).neutral_buttons);
-    EXPECT_TRUE(client(tick(3690)));
-    left(true); tick(3700); left(false); tick(3710);
-    EXPECT_TRUE(client(tick(4060))); // Desktop single toggles its own overlay.
-    left(true); tick(4070); left(false); tick(4080);
-    left(true); tick(4430); left(false);
-    EXPECT_TRUE(tick(4440).neutral_buttons && tick(4519).neutral_buttons);
-    EXPECT_TRUE(tick(4520).mode == Mode::Idle);
+    EXPECT_TRUE(tick(3680).force_left_menu);
+    EXPECT_TRUE(tick(3760).neutral_buttons);
+    EXPECT_TRUE(client(tick(3810)));
     ctrl.Reset();
     left(true); tick(4000);
-    EXPECT_TRUE(tick(4399).neutral_buttons);
+    EXPECT_TRUE(tick(4059).neutral_buttons);
     in.left->trackpad_force = 0.22f;
-    EXPECT_TRUE(tick(4400).force_left_menu);
+    EXPECT_TRUE(tick(4060).force_left_menu);
     in.left->trackpad_force = 0.20f;
     EXPECT_TRUE(tick(4500).neutral_buttons);
     EXPECT_TRUE(tick(4559).neutral_buttons);
@@ -2122,8 +2136,8 @@ void TestSteamVrTakeover() {
 
     left(true); tick(5000);
     left(false); tick(5050);
-    EXPECT_TRUE(tick(5370).force_left_menu);
-    auto entered = tick(6780);
+    EXPECT_TRUE(tick(5060).force_left_menu);
+    auto entered = tick(6360);
     EXPECT_TRUE(client(entered));
     const auto passthrough = pib::SteamVrHandForDirective(entered, mapped, true);
     EXPECT_TRUE(std::memcmp(&passthrough,&mapped,sizeof(mapped)) == 0);
@@ -2209,47 +2223,47 @@ void TestSteamVrTakeover() {
     EXPECT_TRUE(tick(14600).mode == Mode::Idle); // No system focus arrived in the grace period.
 
     left(true); tick(15000);
-    EXPECT_TRUE(tick(16099).force_left_menu);
+    EXPECT_TRUE(tick(16319).force_left_menu);
     left(false);
-    EXPECT_TRUE(client(tick(16100))); // Direct 1100ms hold.
+    EXPECT_TRUE(client(tick(16320))); // Direct 1320ms hold (60ms warmup + 1260ms hold).
     in.focus_known = false;
-    home(true); tick(16200); home(false);
-    EXPECT_TRUE(tick(16250).mode == Mode::PicoMenu);
+    home(true); tick(16400); home(false);
+    EXPECT_TRUE(tick(16450).mode == Mode::PicoMenu);
     in.focus_known = in.system_ui_focused = true;
-    EXPECT_TRUE(tick(16260).mode == Mode::PicoMenu);
+    EXPECT_TRUE(tick(16460).mode == Mode::PicoMenu);
     in.system_ui_focused = false;
-    EXPECT_TRUE(client(tick(16270)));
+    EXPECT_TRUE(client(tick(16470)));
     in.system_ui_focused = true;
-    EXPECT_TRUE(tick(16300).mode == Mode::PicoMenu);
+    EXPECT_TRUE(tick(16500).mode == Mode::PicoMenu);
     in.system_ui_focused = false;
-    EXPECT_TRUE(client(tick(16310)));
+    EXPECT_TRUE(client(tick(16510)));
     left(true); home(true);
-    auto escape = tick(16400);
+    auto escape = tick(16600);
     EXPECT_TRUE(escape.mode == Mode::Idle && escape.neutral_buttons && !escape.stream_active);
-    EXPECT_TRUE(!tick(16500).stream_active);
-    left(false); home(false); tick(16600);
+    EXPECT_TRUE(!tick(16700).stream_active);
+    left(false); home(false); tick(16800);
     in.system_ui_focused = true;
-    EXPECT_TRUE(tick(16610).mode == Mode::PicoMenu);
+    EXPECT_TRUE(tick(16810).mode == Mode::PicoMenu);
     in.headset_reachable = false;
-    EXPECT_TRUE(!tick(16620).stream_active);
+    EXPECT_TRUE(!tick(16820).stream_active);
     in.headset_reachable = true; in.focus_known = false;
-    EXPECT_TRUE(tick(16630).mode == Mode::Idle);
+    EXPECT_TRUE(tick(16830).mode == Mode::Idle);
 
     left(true); tick(17000); left(false);
-    EXPECT_TRUE(client(tick(18100)));
-    home(true); tick(18200); home(false);
-    EXPECT_TRUE(tick(18210).mode == Mode::PicoMenu);
-    home(true); tick(18300); home(false);
-    EXPECT_TRUE(tick(18310).neutral_buttons);
-    in.focus_known = in.system_ui_focused = true;
-    EXPECT_TRUE(!tick(18380).neutral_buttons && tick(18400).mode == Mode::PicoMenu);
-    in.focus_known = false;
+    EXPECT_TRUE(client(tick(18320)));
+    home(true); tick(18400); home(false);
+    EXPECT_TRUE(tick(18410).mode == Mode::PicoMenu);
     home(true); tick(18500); home(false);
     EXPECT_TRUE(tick(18510).neutral_buttons);
-    EXPECT_TRUE(client(tick(18590)));
+    in.focus_known = in.system_ui_focused = true;
+    EXPECT_TRUE(!tick(18580).neutral_buttons && tick(18600).mode == Mode::PicoMenu);
+    in.focus_known = false;
+    home(true); tick(18700); home(false);
+    EXPECT_TRUE(tick(18710).neutral_buttons);
+    EXPECT_TRUE(client(tick(18790)));
     in.focus_known = true;
-    EXPECT_TRUE(client(tick(18600))); // A late system sample cannot immediately undo manual release.
-    EXPECT_TRUE(tick(19790).mode == Mode::PicoMenu);
+    EXPECT_TRUE(client(tick(18800))); // A late system sample cannot immediately undo manual release.
+    EXPECT_TRUE(tick(19990).mode == Mode::PicoMenu);
 }
 
 void TestObserverSnapshot() {
@@ -2559,19 +2573,19 @@ void TestSteamVrGameplaySuppression() {
     in.left->trackpad_force = .3f;
     EXPECT_TRUE(tick(3001).suppress_hand);
     in.left->trigger_click = false;
-    const auto client = tick(4101);
+    const auto client = tick(4321);
     EXPECT_TRUE(client.mode == Mode::ClientMenu && client.stream_active && client.suppress_hand);
     in.right->hand_switch.pickup_ready = false;
     in.right->hand_switch.putdown_ready = in.left->hand_switch.putdown_ready = true;
-    EXPECT_TRUE(tick(4102).suppress_hand && tick(5101).suppress_hand);
-    const auto released = tick(5102);
+    EXPECT_TRUE(tick(4322).suppress_hand && tick(5321).suppress_hand);
+    const auto released = tick(5322);
     EXPECT_TRUE(!released.stream_active && !released.suppress_hand);
     in.left->trigger_click = in.right->trigger_click = true;
     in.left->hand_switch.putdown_ready = in.right->hand_switch.putdown_ready = false;
-    const auto back = tick(5103);
+    const auto back = tick(5323);
     EXPECT_TRUE(back.mode == Mode::Idle && !back.suppress_hand && !back.stream_active);
     in.right->hand_switch.pickup_ready = true;
-    EXPECT_TRUE(tick(5104).suppress_hand);
+    EXPECT_TRUE(tick(5324).suppress_hand);
 }
 
 void TestControllerShmEncoderAndRingBuffer() {

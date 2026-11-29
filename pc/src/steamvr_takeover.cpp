@@ -1,9 +1,16 @@
 #include "pib/steamvr_takeover.hpp"
+#include <algorithm>
 #include <utility>
 
 namespace pib {
 using Mode = SteamVrTakeoverMode;
 constexpr uint64_t kFocusGraceMs = 1200;
+constexpr uint64_t kMenuWarmupMs = 60;
+constexpr uint64_t kMenuLongHoldMs = 1260;
+constexpr uint64_t kMenuSingleDoneMs = kMenuWarmupMs + kMenuLongHoldMs + 40;
+constexpr uint64_t kMenuWaitSecondGapMs = 240;
+constexpr uint64_t kMenuDoubleWindowMs = 430;
+constexpr uint64_t kClientClickGapMs = 240;
 const char* TakeoverModeName(Mode mode) {
     switch (mode) {
     case Mode::Idle: return "Idle";
@@ -42,21 +49,23 @@ PibControllerHand SteamVrHandForDirective(const SteamVrTakeoverDirective& d, Pib
 void SteamVrTakeoverController::Enter(Mode mode, uint64_t now) {
     mode_ = mode;
     since_ = now;
+    if (mode == Mode::MenuPulse) menu_press_start_ms_ = now;
     release_since_.reset();
     hand_policy_ = {};
     client_left_down_.reset();
     first_click_up_.reset();
     second_click_ = false;
+    double_need_full_pair_ = false;
     menu_phase_ = MenuPhase::FirstDown;
 }
 
 void SteamVrTakeoverController::ObserveClientClick(uint64_t now, bool pressed, bool released) {
     if (first_click_up_) {
         const auto gap = now - *first_click_up_;
-        if (pressed && gap <= 350) {
+        if (pressed && gap <= kClientClickGapMs) {
             second_click_ = true;
             first_click_up_.reset();
-        } else if (gap >= 350) {
+        } else if (gap >= kClientClickGapMs) {
             first_click_up_.reset();
             if (client_entry_ == ClientEntry::Menu) {
                 Enter(Mode::Idle, now);
@@ -157,38 +166,61 @@ SteamVrTakeoverDirective SteamVrTakeoverController::Evaluate(const SteamVrTakeov
         if (elapsed >= 270) enter(Mode::Idle);
         else d.force_l3_r3 = elapsed >= 80 && elapsed < 220;
         break;
-    case Mode::MenuPulse:
+    case Mode::MenuPulse: {
+        const uint64_t press_elapsed = now - menu_press_start_ms_;
         if (menu_phase_ == MenuPhase::FirstDown) {
-            if (chord[0]) d.force_left_menu = elapsed >= 400;
-            else if (elapsed >= 1100 && in.left && in.left->connected) {
+            if (chord[0]) {
+                d.force_left_menu = press_elapsed >= kMenuWarmupMs;
+            } else if (press_elapsed >= kMenuWarmupMs + kMenuLongHoldMs && in.left && in.left->connected) {
                 client_entry_ = ClientEntry::Menu;
                 enter(Mode::ClientMenu);
+            } else if (press_elapsed < 300) {
+                menu_phase_ = MenuPhase::WaitSecond;
+                since_ = now;
+                d.force_left_menu = press_elapsed >= kMenuWarmupMs;
+            } else if (press_elapsed < 400) {
+                menu_phase_ = MenuPhase::Single;
+                d.force_left_menu = true;
             } else {
-                menu_phase_ = elapsed < 400 ? MenuPhase::WaitSecond : MenuPhase::Release;
+                menu_phase_ = MenuPhase::Release;
                 since_ = now;
             }
         } else if (menu_phase_ == MenuPhase::WaitSecond) {
-            if (left_edge && elapsed <= 320) {
+            if (left_edge && elapsed <= kMenuWaitSecondGapMs && press_elapsed <= kMenuDoubleWindowMs) {
                 menu_phase_ = MenuPhase::Double;
-                since_ = now;
-            } else if (elapsed >= 320) {
+                double_need_full_pair_ = press_elapsed < kMenuWarmupMs + 70;
+                since_ = double_need_full_pair_ ? std::max(now, menu_press_start_ms_ + kMenuWarmupMs) : now;
+            } else if (elapsed >= kMenuWaitSecondGapMs || press_elapsed >= kMenuDoubleWindowMs) {
                 menu_phase_ = MenuPhase::Single;
-                since_ += 320;
+            } else {
+                d.force_left_menu = press_elapsed >= kMenuWarmupMs;
             }
         }
         if (menu_phase_ == MenuPhase::Double) {
-            const auto t = now - since_;
-            if (t >= 330) {
-                client_entry_ = ClientEntry::Desktop;
-                enter(Mode::ClientMenu);
-            } else d.force_left_menu = t < 90 || (t >= 180 && t < 270);
+            if (now < since_) {
+                d.force_left_menu = false;
+            } else {
+                const auto t = now - since_;
+                if (double_need_full_pair_) {
+                    if (t >= 250) {
+                        client_entry_ = ClientEntry::Desktop;
+                        enter(Mode::ClientMenu);
+                    } else d.force_left_menu = t < 70 || (t >= 120 && t < 200);
+                } else {
+                    if (t >= 180) {
+                        client_entry_ = ClientEntry::Desktop;
+                        enter(Mode::ClientMenu);
+                    } else d.force_left_menu = t >= 50 && t < 130;
+                }
+            }
         } else if (menu_phase_ == MenuPhase::Single) {
-            if (now - since_ >= 1410) {
+            if (press_elapsed >= kMenuSingleDoneMs) {
                 client_entry_ = ClientEntry::Menu;
                 enter(Mode::ClientMenu);
-            } else d.force_left_menu = now - since_ < 1350;
+            } else d.force_left_menu = press_elapsed >= kMenuWarmupMs && press_elapsed < kMenuWarmupMs + kMenuLongHoldMs;
         } else if (menu_phase_ == MenuPhase::Release && now - since_ >= 60) enter(Mode::Idle);
         break;
+    }
     case Mode::HomeHold:
         if (!release_since_ && chord[1] && system_ui) open_pico(false);
         else if (!release_since_ && !chord[1]) {

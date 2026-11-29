@@ -36,12 +36,12 @@ private:
     void ObserveClientClick(uint64_t now, bool pressed, bool released);
     SteamVrTakeoverMode mode_ = SteamVrTakeoverMode::Idle;
     MenuPhase menu_phase_ = MenuPhase::FirstDown;
-    uint64_t since_ = 0, home_down_ms_ = 0;
+    uint64_t since_ = 0, menu_press_start_ms_ = 0, home_down_ms_ = 0;
     bool pad_[2]{}, prev_left_ = false, prev_home_ = false, prev_sticks_ = false;
     ClientEntry client_entry_ = ClientEntry::Menu;
     bool saw_system_ui_focus_ = false;
     std::optional<uint64_t> manual_exit_ms_;
-    bool return_to_client_menu_ = false, second_click_ = false;
+    bool return_to_client_menu_ = false, second_click_ = false, double_need_full_pair_ = false;
     bool home_started_in_menu_ = false;
     std::optional<uint64_t> client_left_down_, first_click_up_;
     std::optional<uint64_t> release_since_;

@@ -28,7 +28,7 @@ constexpr float kGripFullForce = 0.50f;
 constexpr float kGripHeldMin = 0.965f;
 constexpr uint64_t kSinglePressMs = 400;
 constexpr uint64_t kLongPressMs = 450;
-constexpr uint64_t kDoubleClickGapMs = 320;
+constexpr uint64_t kDoubleClickGapMs = 220;
 constexpr uint64_t kButtonPulseMs = 100;
 
 bool PressureDown(bool was_down, float force, float press, float release) {
