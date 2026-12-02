@@ -246,13 +246,13 @@ internal sealed class TrayIcon : IDisposable
         using var canvas = Graphics.FromImage(bitmap);
         canvas.SmoothingMode = SmoothingMode.AntiAlias;
         canvas.ScaleTransform(size / 32f, size / 32f);
-        using var disk = new SolidBrush(Color.FromArgb(0x12, 0x18, 0x22));
+        using var disk = new SolidBrush(Color.FromArgb(0x1A, 0x19, 0x17));
         using var lamp = new SolidBrush(Color.FromArgb(unchecked((int)(0xFF000000 | color))));
         using var edge = new Pen(lamp.Color, 2.2f);
-        using var body = new SolidBrush(Color.FromArgb(0xEC, 0xF4, 0xFC));
-        using var handle = new Pen(Color.FromArgb(0xD8, 0xE6, 0xF4), 3.2f)
+        using var body = new SolidBrush(Color.FromArgb(0xF0, 0xEC, 0xE4));
+        using var handle = new Pen(Color.FromArgb(0xC9, 0xC1, 0xB4), 3.2f)
             { StartCap = LineCap.Round, EndCap = LineCap.Round };
-        using var bow = new Pen(Color.FromArgb(0xF0, 0xF7, 0xFF), 2.1f)
+        using var bow = new Pen(Color.FromArgb(0xF0, 0xEC, 0xE4), 2.1f)
             { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
         canvas.FillEllipse(disk, 1.5f, 1.5f, 28, 28);
         canvas.DrawEllipse(edge, 1.5f, 1.5f, 28, 28);

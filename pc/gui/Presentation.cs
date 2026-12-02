@@ -49,6 +49,13 @@ internal sealed record VisualStatus(LinkMode Mode, string Label, string ShortLab
                 L10n.T("头显失联", "HMD Offline"),
                 L10n.T("守护进程在线，正在等待 PICO 重新连接。", "Daemon is online, waiting for PICO headset to reconnect."),
                 Palette.Warning);
+        if (state.Align.MountValid == false)
+            return new(LinkMode.Idle,
+                L10n.T("待标定", "Uncalibrated"),
+                L10n.T("待标定", "Uncalibrated"),
+                L10n.T("未检测到头戴 Tracker 标定（SpaceSync），原生桌面暂无法锁定；仍可直接进 SteamVR。",
+                       "No head-tracker mount calibration (SpaceSync) found; PICO native tracking waits for calibration, SteamVR still works."),
+                Palette.Warning);
         return new(LinkMode.Idle,
             L10n.T("待机在线", "Idle"),
             L10n.T("待机", "Idle"),
@@ -73,8 +80,10 @@ internal sealed record VisualStatus(LinkMode Mode, string Label, string ShortLab
 
 internal static class Palette
 {
-    public const uint Active = 0x22E568, Handoff = 0xA855F7, Idle = 0x00D8FF,
-        Loading = 0xE2E8F0, Warning = 0xF59E0B, Offline = 0xEF4444;
+    // Restrained warm semantic tones from the shared Claude-style panels; Idle stays a dusty blue so every
+    // state remains distinguishable on the 16 px tray lamp.
+    public const uint Active = 0x6FA07A, Handoff = 0xA98BC6, Idle = 0x8DA5BA,
+        Loading = 0xD6CFC3, Warning = 0xD9A05B, Offline = 0xD96B5B, Muted = 0x8A8378;
 
     public static SolidColorBrush Brush(uint rgb)
     {
@@ -83,9 +92,16 @@ internal static class Palette
         return brush;
     }
 
+    public static SolidColorBrush Tint(uint rgb, byte alpha)
+    {
+        var brush = new SolidColorBrush(Color.FromArgb(alpha, (byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb));
+        brush.Freeze();
+        return brush;
+    }
+
     public static readonly SolidColorBrush Good = Brush(Active);
     public static readonly SolidColorBrush Warn = Brush(Warning);
-    public static readonly SolidColorBrush Neutral = Brush(0x94A3B8);
+    public static readonly SolidColorBrush Neutral = Brush(Muted);
 }
 
 internal static class TextFormat
@@ -180,6 +196,26 @@ internal static class TextFormat
         var sup = Flag(status.HandSuppressed, L10n.T("手追压制中", "Hands Suppressed"), L10n.T("手追未压制", "Hands Active"));
         return $"{Focus(status.FocusState)} · {sup}";
     }
+
+    public static string PowerReason(string? reason) => reason?.ToLowerInvariant() switch
+    {
+        "pico_active" => L10n.T("PICO 原生使用中", "PICO native active"),
+        "steamvr_handoff" => L10n.T("SteamVR 接管中", "SteamVR handoff"),
+        "sustained_no_pose" or "no-pose" => L10n.T("头显持续无位姿", "Headset no-pose"),
+        "prewear_input" => L10n.T("佩戴前设备唤醒", "Pre-wear device wake"),
+        "hand_tracking" => L10n.T("已切回裸手追踪", "Switched to hand tracking"),
+        "physical_pico" => L10n.T("原装手柄接管", "Physical PICO controllers"),
+        "controller_idle" => L10n.T("指虎空闲超时", "Knuckles idle"),
+        "controllers_offline" => L10n.T("指虎已离线", "Knuckles offline"),
+        "headset_offline" => L10n.T("头显离线", "Headset offline"),
+        "manual_sleep" or "manual_bs_sleep" => L10n.T("手动休眠（含设备关机）", "Manual sleep (devices off)"),
+        "manual_wake" => L10n.T("手动唤醒", "Manual wake"),
+        "external_ble_sleep" => L10n.T("检测到外部休眠", "External BLE sleep"),
+        "external_ble_wake" => L10n.T("检测到外部唤醒", "External BLE wake"),
+        "external_optical_wake" => L10n.T("检测到基站光扫频", "Optical base-station wake"),
+        "no_optical_tracking" => L10n.T("无光学追踪，重试唤醒", "No optical tracking (retry wake)"),
+        _ => reason ?? Unknown
+    };
 
     public static string Power(PowerState? power)
     {

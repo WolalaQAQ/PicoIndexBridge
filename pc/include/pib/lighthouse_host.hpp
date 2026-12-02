@@ -117,6 +117,7 @@ struct LighthouseFrame {
     std::optional<OpenVrHmdSample> steamvr_hmd;
     std::vector<LighthouseTrackerSample> trackers;
     std::vector<PowerDeviceSnapshot> power_devices;
+    std::vector<uint32_t> observed_base_ids;
 };
 
 // Keep one input state per streamed hand; Reset it when not streaming that hand.

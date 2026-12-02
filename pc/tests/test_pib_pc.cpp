@@ -2078,7 +2078,12 @@ void TestSteamVrTakeover() {
                d.suppress_hand && d.pass_through_inputs;
     };
     in.left->thumbstick_click = in.right->thumbstick_click = true;
-    auto warm = tick(0);
+    EXPECT_TRUE(tick(0).mode == Mode::Idle && !tick(1).stream_active); // OverlayPulse is off by default
+    in.enable_overlay_pulse = true;
+    in.left->thumbstick_click = in.right->thumbstick_click = false;
+    tick(2);
+    in.left->thumbstick_click = in.right->thumbstick_click = true;
+    auto warm = tick(10);
     EXPECT_TRUE(warm.mode == Mode::OverlayPulse && warm.neutral_buttons && pulse(warm));
     PibControllerHand mapped{};
     mapped.connected = mapped.tracking_valid = mapped.system_button = 1;
@@ -2088,17 +2093,17 @@ void TestSteamVrTakeover() {
         EXPECT_TRUE(hand.connected && !hand.tracking_valid && !hand.buttons && !hand.system_button);
         EXPECT_TRUE(hand.pose_q[3] == 1 && hand.grip_q[3] == 1 && hand.stick_x == 128 && hand.pad_y == 128);
     }
-    EXPECT_TRUE(tick(79).neutral_buttons);
-    auto sticks = tick(80);
+    EXPECT_TRUE(tick(89).neutral_buttons);
+    auto sticks = tick(90);
     EXPECT_TRUE(sticks.force_l3_r3);
     for (bool right : {false,true}) {
         const auto hand = pib::SteamVrHandForDirective(sticks,mapped,right);
         EXPECT_TRUE(hand.buttons == PIB_BTN_THUMBSTICK && !hand.system_button && !hand.trigger && !hand.tracking_valid);
     }
-    EXPECT_TRUE(tick(219).force_l3_r3);
-    EXPECT_TRUE(tick(220).neutral_buttons);
-    EXPECT_TRUE(tick(269).neutral_buttons);
-    EXPECT_TRUE(tick(270).mode == Mode::Idle);
+    EXPECT_TRUE(tick(229).force_l3_r3);
+    EXPECT_TRUE(tick(230).neutral_buttons);
+    EXPECT_TRUE(tick(279).neutral_buttons);
+    EXPECT_TRUE(tick(280).mode == Mode::Idle);
     EXPECT_TRUE(!tick(500).stream_active);
     in.left->thumbstick_click = false;
     tick(510);
@@ -2213,14 +2218,14 @@ void TestSteamVrTakeover() {
     };
     home(true);
     auto press = tick(10000);
-    EXPECT_TRUE(press.mode == Mode::HomeHold && press.force_right_home && pulse(press));
-    auto home_hand = pib::SteamVrHandForDirective(press,{},true);
-    EXPECT_TRUE(home_hand.connected && home_hand.system_button && !home_hand.tracking_valid);
-    EXPECT_TRUE(!pib::SteamVrHandForDirective(press,{},false).connected);
+    EXPECT_TRUE(press.mode == Mode::HomeHold && press.force_right_home && press.home_key_only && pulse(press));
+    auto home_hand = pib::SteamVrHandForDirective(press, mapped, true);
+    EXPECT_TRUE(!home_hand.connected && home_hand.system_button && !home_hand.tracking_valid);
+    EXPECT_TRUE(!pib::SteamVrHandForDirective(press, mapped, false).connected);
     home(false);
-    auto menu = tick(10699);
+    auto menu = tick(10699); // focus_known==false fallback still opens PicoMenu
     EXPECT_TRUE(menu.mode == Mode::PicoMenu && menu.pose_valid && menu.pass_through_inputs &&
-                !menu.suppress_hand && !menu.force_right_home);
+                !menu.suppress_hand && !menu.force_right_home && !menu.system_ui_only);
     home(true);
     EXPECT_TRUE(tick(11000).pass_through_inputs);
     home(false);
@@ -2249,13 +2254,22 @@ void TestSteamVrTakeover() {
     EXPECT_TRUE(tick(13110).mode == Mode::PicoMenu);
     in.focus_known = false;
     home(false);
-    EXPECT_TRUE(!tick(13120).neutral_buttons && tick(13220).mode == Mode::PicoMenu);
+    auto focus_lost = tick(13120);
+    EXPECT_TRUE(!focus_lost.neutral_buttons && focus_lost.system_ui_only && tick(13220).mode == Mode::PicoMenu);
     in.focus_known = true; in.system_ui_focused = false;
     EXPECT_TRUE(tick(13230).mode == Mode::Idle);
+    // With authoritative focus known, short Home release must NOT enter PicoMenu while app still has focus.
     home(true); tick(13300); home(false);
-    EXPECT_TRUE(tick(13400).mode == Mode::PicoMenu);
-    EXPECT_TRUE(tick(14599).mode == Mode::PicoMenu);
-    EXPECT_TRUE(tick(14600).mode == Mode::Idle); // No system focus arrived in the grace period.
+    auto wait_rel = tick(13350);
+    EXPECT_TRUE(wait_rel.mode == Mode::HomeHold && wait_rel.home_key_only && wait_rel.neutral_buttons);
+    EXPECT_TRUE(tick(13429).mode == Mode::HomeHold);
+    EXPECT_TRUE(tick(13430).mode == Mode::Idle);
+    // Once system_ui focus actually arrives, PicoMenu enters with system_ui_only=true!
+    in.system_ui_focused = true;
+    auto focused_menu = tick(13450);
+    EXPECT_TRUE(focused_menu.mode == Mode::PicoMenu && focused_menu.system_ui_only);
+    in.system_ui_focused = false;
+    EXPECT_TRUE(tick(13451).mode == Mode::Idle);
 
     left(true); tick(15000);
     EXPECT_TRUE(tick(16319).force_left_menu);
@@ -2477,8 +2491,10 @@ class MockHandProperties final : public vr::IVRProperties {
 public:
     std::optional<int32_t> priorities[3]{-7, std::nullopt, 42};
     unsigned writes[3]{};
+    const char* systems[5]{"VirtualDesktop", "VirtualDesktop", "other", "lighthouse", "oculus"};
+    const char* types[5]{"vd_hand_controller", "vd_hand_controller", "vd_hand_controller", "knuckles", "oculus_touch"};
     vr::PropertyContainerHandle_t TrackedDeviceToPropertyContainer(vr::TrackedDeviceIndex_t i) override {
-        return i < 3 ? i + 1 : 0;
+        return i < 5 ? i + 1 : 0;
     }
     const char* GetPropErrorNameFromEnum(vr::ETrackedPropertyError) override { return ""; }
     vr::ETrackedPropertyError ReadPropertyBatch(uint64_t c, vr::PropertyRead_t* batch, uint32_t count) override {
@@ -2494,11 +2510,12 @@ public:
             const int32_t device_class = vr::TrackedDeviceClass_Controller;
             switch (r.prop) {
             case vr::Prop_DeviceClass_Int32: read(&device_class, 4, vr::k_unInt32PropertyTag); break;
-            case vr::Prop_ActualTrackingSystemName_String: text = c == 3 ? "other" : "VirtualDesktop"; break;
-            case vr::Prop_ControllerType_String: text = "vd_hand_controller"; break;
+            case vr::Prop_TrackingSystemName_String:
+            case vr::Prop_ActualTrackingSystemName_String: text = systems[c-1]; break;
+            case vr::Prop_ControllerType_String: text = types[c-1]; break;
             case vr::Prop_SerialNumber_String: text = c == 2 ? "HANDR" : "HANDL"; break;
             case vr::Prop_ControllerHandSelectionPriority_Int32:
-                if (priorities[c-1]) read(&*priorities[c-1], 4, vr::k_unInt32PropertyTag);
+                if (c <= 3 && priorities[c-1]) read(&*priorities[c-1], 4, vr::k_unInt32PropertyTag);
                 else { r.eError = vr::TrackedProp_UnknownProperty; r.unTag = r.unRequiredBufferSize = 0; }
                 break;
             default: return vr::TrackedProp_InvalidOperation;
@@ -2508,7 +2525,7 @@ public:
         return vr::TrackedProp_Success;
     }
     vr::ETrackedPropertyError WritePropertyBatch(uint64_t c, vr::PropertyWrite_t* w, uint32_t count) override {
-        if (count != 1 || w->prop != vr::Prop_ControllerHandSelectionPriority_Int32) return vr::TrackedProp_InvalidOperation;
+        if (count != 1 || w->prop != vr::Prop_ControllerHandSelectionPriority_Int32 || c > 3) return vr::TrackedProp_InvalidOperation;
         ++writes[c-1];
         if (w->writeType == vr::PropertyWrite_Erase) priorities[c-1].reset();
         else priorities[c-1] = *static_cast<int32_t*>(w->pvBuffer);
@@ -2529,6 +2546,103 @@ void TestHandPreference() {
         EXPECT_TRUE(props.writes[0] == 2 * cycle && props.writes[1] == 2 * cycle);
         EXPECT_TRUE(props.writes[2] == 0 && props.priorities[2] == 42);
     }
+
+    // StaleControllerCleaner + PoseObserver: positively targets Valve's driver_oculus controllers,
+    // retries incomplete properties, invalidates host pointers on disconnect, and orders synthetic
+    // disconnects atomically against live driver updates via generation checks.
+    pib::PoseObserver observer;
+    pib::StaleControllerCleaner cleaner;
+    vr::TrackedDevicePose_t poses[vr::k_unMaxTrackedDeviceCount]{};
+    for (int d : {0, 2, 3, 4}) {
+        poses[d].bDeviceIsConnected = true;
+        poses[d].bPoseIsValid = true;
+        poses[d].eTrackingResult = vr::TrackingResult_Running_OK;
+    }
+    struct MockHost { std::vector<uint32_t> cleared; };
+    MockHost own_host{}, oculus_host{}, vd_host{}, lh_host{}, other_host{};
+    auto mock_pose_fn = [](void* host, uint32_t dev, const vr::DriverPose_t& p, uint32_t sz) {
+        EXPECT_TRUE(sz == sizeof(vr::DriverPose_t));
+        EXPECT_TRUE(!p.deviceIsConnected && !p.poseIsValid && p.result == vr::TrackingResult_Uninitialized);
+        static_cast<MockHost*>(host)->cleared.push_back(dev);
+    };
+    struct Ctx { pib::PoseObserver* obs; std::vector<uint32_t>* log; } ctx{&observer, nullptr};
+    std::vector<uint32_t> logged;
+    ctx.log = &logged;
+    auto lookup = [](void* c, uint32_t dev, pib::StaleControllerCleaner::ObservedPose& out) {
+        return static_cast<Ctx*>(c)->obs->Lookup(dev, out);
+    };
+    auto invalidate = [](void* c, uint32_t dev) {
+        static_cast<Ctx*>(c)->obs->Invalidate(dev);
+    };
+    auto disconnect_if_stale = [](void* c, uint32_t dev, void* own, uint64_t gen,
+                                  uint64_t now_ms, uint64_t min_ms, const vr::DriverPose_t& p) {
+        return static_cast<Ctx*>(c)->obs->DisconnectIfStale(dev, own, gen, now_ms, min_ms, p);
+    };
+    auto on_cleared = [](void* c, uint32_t dev) {
+        static_cast<Ctx*>(c)->log->push_back(dev);
+    };
+    observer.Record(0, &vd_host, mock_pose_fn, sizeof(vr::DriverPose_t), 3000);
+    observer.Record(2, &other_host, mock_pose_fn, sizeof(vr::DriverPose_t), 3000);
+    observer.Record(3, &lh_host, mock_pose_fn, sizeof(vr::DriverPose_t), 3000);
+    observer.Record(4, &oculus_host, mock_pose_fn, sizeof(vr::DriverPose_t), 3000);
+    // Knuckles offline -> never clear Oculus controller
+    cleaner.Update(props, poses, false, 4000, 4000, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
+    EXPECT_TRUE(oculus_host.cleared.empty() && logged.empty());
+    // Knuckles online, Oculus pose actively updating -> never clear
+    observer.Record(4, &oculus_host, mock_pose_fn, sizeof(vr::DriverPose_t), 4200);
+    cleaner.Update(props, poses, true, 4400, 4400, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
+    observer.Record(4, &oculus_host, mock_pose_fn, sizeof(vr::DriverPose_t), 4500);
+    cleaner.Update(props, poses, true, 4999, 4999, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
+    EXPECT_TRUE(oculus_host.cleared.empty());
+    // Process-wide vrserver stall recovery: both pause at 4999, Knuckles jumps first to 5600 (gap=601ms > 250ms)
+    // before Touch resumes -> must NOT disconnect on a single post-stall Knuckles sample!
+    // Also test backward timestamp regression when switching to another Knuckles controller (5600 -> 4600):
+    // must reset BOTH endpoints so 5600 - 4600 cannot falsely satisfy the 500ms guard!
+    cleaner.Update(props, poses, true, 4999, 5600, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
+    cleaner.Update(props, poses, true, 5600, 5600, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
+    cleaner.Update(props, poses, true, 4600, 5650, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
+    EXPECT_TRUE(oculus_host.cleared.empty());
+    // Oculus stays silent while Knuckles delivers an unbroken 500ms stream of advancing poses ->
+    // ONLY device 4 (oculus/oculus_touch) cleared via oculus_host!
+    cleaner.Update(props, poses, true, 5600, 5650, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
+    cleaner.Update(props, poses, true, 5800, 5800, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
+    cleaner.Update(props, poses, true, 6000, 6000, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
+    EXPECT_TRUE(oculus_host.cleared.empty());
+    cleaner.Update(props, poses, true, 6100, 6100, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
+    EXPECT_TRUE(oculus_host.cleared.size() == 1 && oculus_host.cleared[0] == 4);
+    EXPECT_TRUE(vd_host.cleared.empty() && other_host.cleared.empty() && lh_host.cleared.empty() && own_host.cleared.empty());
+    EXPECT_TRUE(logged.size() == 1 && logged[0] == 4);
+    // Generation mismatch aborts synthetic disconnect if a live update raced in
+    pib::StaleControllerCleaner::ObservedPose snap{};
+    EXPECT_TRUE(observer.Lookup(4, snap));
+    vr::DriverPose_t dummy_disc{};
+    EXPECT_TRUE(!observer.DisconnectIfStale(4, &own_host, snap.generation - 1, 9000, 500, dummy_disc));
+    EXPECT_TRUE(oculus_host.cleared.size() == 1);
+    // Retries capped at 3 if vrserver somehow leaves bDeviceIsConnected true
+    cleaner.Update(props, poses, true, 6300, 6600, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
+    cleaner.Update(props, poses, true, 6500, 7100, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
+    cleaner.Update(props, poses, true, 6700, 7600, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
+    EXPECT_TRUE(oculus_host.cleared.size() == 3);
+    // Disconnect invalidates retained host pointer; reconnecting without a new Record does NOT call stale host
+    poses[4].bDeviceIsConnected = false;
+    cleaner.Update(props, poses, true, 7700, 7700, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
+    EXPECT_TRUE(!observer.Lookup(4, snap));
+    poses[4].bDeviceIsConnected = true;
+    cleaner.Update(props, poses, true, 7900, 7900, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
+    EXPECT_TRUE(oculus_host.cleared.size() == 3);
+    // Fresh Record after reconnect clears cleanly again once Knuckles advances unbroken for 500ms
+    observer.Record(4, &oculus_host, mock_pose_fn, sizeof(vr::DriverPose_t), 7900);
+    cleaner.Update(props, poses, true, 8000, 8000, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
+    cleaner.Update(props, poses, true, 8200, 8200, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
+    cleaner.Update(props, poses, true, 8400, 8400, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
+    cleaner.Update(props, poses, true, 8500, 8500, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
+    EXPECT_TRUE(oculus_host.cleared.size() == 4);
+    // Never invokes own_host or mismatched pose size
+    observer.Record(4, &own_host, mock_pose_fn, sizeof(vr::DriverPose_t), 8600);
+    cleaner.Update(props, poses, true, 8800, 8800, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
+    cleaner.Update(props, poses, true, 9000, 9000, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
+    cleaner.Update(props, poses, true, 9200, 9200, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
+    EXPECT_TRUE(own_host.cleared.empty() && oculus_host.cleared.size() == 4);
 }
 #endif
 
@@ -2569,7 +2683,7 @@ void TestSteamVrGameplaySuppression() {
     using Mode = pib::SteamVrTakeoverMode;
     pib::SteamVrTakeoverController controller;
     pib::SteamVrTakeoverInputs in;
-    in.headset_reachable = in.right.emplace().connected = true;
+    in.headset_reachable = in.alignment_locked = in.right.emplace().connected = true;
     in.right->serial = "test-right";
     auto tick = [&](uint64_t now) { in.now_ms = now; return controller.Evaluate(in); };
     EXPECT_TRUE(!tick(1).suppress_hand);
@@ -3045,7 +3159,7 @@ void TestStatusHttpLoopback() {
             check_keys(station, {"name", "id_hex", "managed", "awake", "last_ok"});
             EXPECT_TRUE(station["name"] == "Station \"1\"" && station["id_hex"] == "00123ABC");
             EXPECT_TRUE(station["awake"] == true && station["last_ok"] == false);
-            EXPECT_TRUE(j["base_stations"][1]["managed"] == false);
+            EXPECT_TRUE(j["base_stations"][1]["managed"] == false && j["base_stations"][1]["last_ok"].is_null());
         }
         EXPECT_TRUE(j["logs"].size() == 80 && j["logs"].front() == "01:02:03 [STAT] line 6" &&
                     j["logs"].back() == "01:02:04 [BLE] write failed");
@@ -3059,6 +3173,384 @@ void TestStatusHttpLoopback() {
     const auto shutdown = request("POST /api/shutdown");
     EXPECT_TRUE(shutdown.starts_with("HTTP/1.1 200 OK\r\n") && body(shutdown).value("ok", false));
     EXPECT_TRUE(api.shutdown_requested());
+}
+
+void TestHandTrackingDisabledPreventsPutdown() {
+    using Source = pib::ControllerSource;
+    pib::ControllerArbiter arbiter;
+    pib::ArbitrationInputs in{};
+    in.headset_reachable = in.alignment_locked = in.knuckles_streaming = true;
+    in.headset_hand_tracking_enabled = false;
+    in.hands[0] = {"left", true, true, 0};
+    in.hands[1] = {"right", true, true, 0};
+    in.hands[0].hand_switch.putdown_ready = true;
+    in.hands[1].hand_switch.putdown_ready = true;
+    auto step = [&](uint64_t t) { in.now_ms = t; return arbiter.Evaluate(in); };
+    EXPECT_TRUE(step(1000).source == Source::Knuckles);
+    EXPECT_TRUE(step(2500).source == Source::Knuckles); // Hand tracking OFF -> never putdown into head gaze!
+    EXPECT_TRUE(step(5000).source == Source::Knuckles);
+
+    // If hand tracking IS enabled, putdown works; turning it OFF recovers immediately to Knuckles.
+    in.headset_hand_tracking_enabled = true;
+    EXPECT_TRUE(step(5100).source == Source::Knuckles);
+    EXPECT_TRUE(step(6200).source == Source::Hand);
+    in.headset_hand_tracking_enabled = false;
+    EXPECT_TRUE(step(6300).source == Source::Knuckles);
+
+    // Same for SteamVR ClientMenu putdown & suppression.
+    pib::SteamVrTakeoverController sv;
+    pib::SteamVrTakeoverInputs sin{};
+    sin.headset_reachable = sin.hmd_6dof = sin.alignment_locked = true;
+    sin.suppress_hand_tracking_cfg = sin.auto_release_for_hand_tracking_cfg = true;
+    sin.steamvr_suppress_hand_tracking_cfg = true;
+    sin.headset_hand_tracking_enabled = false;
+    sin.left.emplace().connected = sin.right.emplace().connected = true;
+    sin.left->serial = "L"; sin.right->serial = "R";
+    auto sv_tick = [&](uint64_t t) { sin.now_ms = t; return sv.Evaluate(sin); };
+    sin.left->trigger_click = true; sin.left->trackpad_force = 0.3f;
+    sv_tick(1000);
+    sin.left->trigger_click = false;
+    auto cm = sv_tick(2320);
+    EXPECT_TRUE(cm.mode == pib::SteamVrTakeoverMode::ClientMenu && cm.stream_active && !cm.suppress_hand);
+    sin.left->hand_switch.putdown_ready = sin.right->hand_switch.putdown_ready = true;
+    EXPECT_TRUE(sv_tick(2400).stream_active);
+    EXPECT_TRUE(sv_tick(4000).stream_active); // Must not putdown while headset hand tracking is OFF!
+}
+
+void TestVirtualStateHomeOnlyAndSystemUiGating() {
+    pib::VirtualControllerState st;
+    // 1. PIB_FLAG_HOME_KEY without PIB_FLAG_ACTIVE delivers PXR_VKEY_HOME with ZERO controller connects!
+    PibControllerFramePacket home_pkt{};
+    home_pkt.hdr.seq = 1;
+    home_pkt.flags = PIB_FLAG_HOME_KEY;
+    home_pkt.lease_ms = 2000;
+    home_pkt.hands[1].system_button = 1;
+    auto tr1 = st.ApplyFrame(home_pkt, 1000, 1000 * kNsPerMs, false);
+    EXPECT_TRUE(tr1.frame_applied && !tr1.connect_changed[0] && !tr1.connect_changed[1]);
+    EXPECT_TRUE(!tr1.active_input_changed && !st.IsAnyVirtualActive(1000));
+    EXPECT_TRUE(tr1.key_event_count == 1 && tr1.key_events[0].keycode == PXR_VKEY_HOME && tr1.key_events[0].is_down == 1);
+
+    home_pkt.hdr.seq = 2;
+    home_pkt.hands[1].system_button = 0;
+    auto tr2 = st.ApplyFrame(home_pkt, 1100, 1100 * kNsPerMs, false);
+    EXPECT_TRUE(tr2.key_event_count == 1 && tr2.key_events[0].keycode == PXR_VKEY_HOME && tr2.key_events[0].is_down == 0);
+    EXPECT_TRUE(!tr2.connect_changed[0] && !tr2.connect_changed[1] && !st.IsAnyVirtualActive(1100));
+
+    // 2. PIB_FLAG_SYSTEM_UI_ONLY stays invisible while app (VD) has focus, connects on system_ui,
+    //    and synchronously disconnects the instant SetFocusState(true, false) is called!
+    st.SetFocusState(true, false);
+    PibControllerFramePacket ui_pkt{};
+    ui_pkt.hdr.seq = 3;
+    ui_pkt.flags = PIB_FLAG_ACTIVE | PIB_FLAG_PREFER_VIRTUAL | PIB_FLAG_SYSTEM_UI_ONLY | PIB_FLAG_USE_EXPLICIT_GRIP;
+    ui_pkt.lease_ms = 2000;
+    ui_pkt.hands[0].connected = ui_pkt.hands[1].connected = 1;
+    ui_pkt.hands[0].tracking_valid = ui_pkt.hands[1].tracking_valid = 1;
+    ui_pkt.hands[0].pose_q[3] = ui_pkt.hands[1].pose_q[3] = 1.0f;
+    ui_pkt.hands[0].grip_q[3] = ui_pkt.hands[1].grip_q[3] = 1.0f;
+    auto tr_app = st.ApplyFrame(ui_pkt, 1200, 1200 * kNsPerMs, false);
+    EXPECT_TRUE(tr_app.frame_applied && !tr_app.connect_changed[0] && !tr_app.connect_changed[1]);
+    EXPECT_TRUE(!st.IsAnyVirtualActive(1200));
+
+    st.SetFocusState(true, true);
+    auto tr_enter = st.Tick(1205, false);
+    EXPECT_TRUE(st.IsVirtualHandActive(0, 1205) && st.IsVirtualHandActive(1, 1205));
+    EXPECT_TRUE(tr_enter.connect_changed[0] && tr_enter.connect_state[0] == 1);
+    EXPECT_TRUE(tr_enter.connect_changed[1] && tr_enter.connect_state[1] == 1);
+
+    st.SetFocusState(true, false);
+    EXPECT_TRUE(!st.IsAnyVirtualActive(1210)); // Synchronous cut before Tick!
+    pxrTracking_ trk{};
+    EXPECT_TRUE(!st.FillTrackingData(0, &trk, 1210));
+    auto tr_leave = st.Tick(1210, false);
+    EXPECT_TRUE(tr_leave.connect_changed[0] && tr_leave.connect_state[0] == 0);
+    EXPECT_TRUE(tr_leave.connect_changed[1] && tr_leave.connect_state[1] == 0);
+    EXPECT_TRUE(tr_leave.active_input_restore);
+
+    // 3. tracking_valid==0 must NOT fabricate a fake pose!
+    st.SetFocusState(true, true);
+    ui_pkt.hdr.seq = 4;
+    ui_pkt.hands[0].tracking_valid = 0;
+    st.ApplyFrame(ui_pkt, 1300, 1300 * kNsPerMs, false);
+    pxrPosef_ grip{};
+    EXPECT_TRUE(!st.FillTrackingData(0, &trk, 1300));
+    EXPECT_TRUE(!st.FillExplicitGripPose(0, &grip, 1300));
+    EXPECT_TRUE(st.FillTrackingData(1, &trk, 1300));
+}
+
+void TestPowerManagerChargingAndExternalSync() {
+    // 1. DecodeValveV2PowerByte mapping
+    EXPECT_TRUE(pib::DecodeValveV2PowerByte(0x00) == pib::ObservedBaseStationPower::Asleep);
+    EXPECT_TRUE(pib::DecodeValveV2PowerByte(0x02) == pib::ObservedBaseStationPower::Asleep);
+    EXPECT_TRUE(pib::DecodeValveV2PowerByte(0x01) == pib::ObservedBaseStationPower::Awake);
+    EXPECT_TRUE(pib::DecodeValveV2PowerByte(0x0B) == pib::ObservedBaseStationPower::Awake);
+
+    // 2. Charging -> manual sleep -> charge finishes / cable unplugged:
+    //    - Must NOT wake base stations (no spurious prewear_input!)
+    //    - Head tracker, body tracker, and controllers MUST auto-power-off even while bs_state_ == UnknownAsleep!
+    pib::BridgeConfig cfg{};
+    cfg.head_tracker_serial = "head";
+    cfg.head_tracker_idle_off_sec = 120;
+    cfg.body_tracker_idle_off_sec = 180;
+    cfg.controller_idle_off_sec = 300;
+    pib::PowerManager pm(cfg);
+    pib::PowerInputs in{};
+    in.headset_reachable = true;
+    in.hmd_pose_valid = false;
+    in.devices = {
+        {"left", true, false, true, true, false, false},
+        {"head", false, true, true, true, false, false},
+        {"body1", false, true, true, true, false, false},
+    };
+    auto step = [&](double t) { in.now_sec = t; return pm.Evaluate(in); };
+
+    // Start while charging & user manually sleeps BS via API
+    in.manual_ble_sleep = true;
+    auto ms = step(10.0);
+    in.manual_ble_sleep = false;
+    EXPECT_TRUE(pm.bs_state() == pib::BaseStationState::UnknownAsleep && !ms.wake_base_stations);
+    in.manual_ble_sleep_completed = true;
+    step(12.0);
+    in.manual_ble_sleep_completed = false;
+
+    // Keep charging for a while
+    EXPECT_TRUE(!step(50.0).wake_base_stations);
+
+    // Charging finishes / cable unplugged on head tracker & body1 (direct charging: true -> false)
+    // and Knuckles unplugs from PC USB (2s disconnect then RF reconnect)!
+    in.devices[1].charging = false;
+    in.devices[2].charging = false;
+    in.devices[0].connected = false;
+    auto unplug1 = step(51.0);
+    EXPECT_TRUE(!unplug1.wake_base_stations && pm.bs_state() == pib::BaseStationState::UnknownAsleep);
+    // Even a cable-tug motion within 3s settle window must not wake bases!
+    in.devices[1].any_button_or_motion = true;
+    EXPECT_TRUE(!step(52.0).wake_base_stations);
+    in.devices[1].any_button_or_motion = false;
+    // Knuckles reconnects over RF 2s after USB unplug
+    in.devices[0].connected = true;
+    in.devices[0].charging = false;
+    auto unplug2 = step(53.0);
+    EXPECT_TRUE(!unplug2.wake_base_stations && pm.bs_state() == pib::BaseStationState::UnknownAsleep);
+
+    // At 52 + 120 = 172s, head tracker auto-powers-off even though BS stayed UnknownAsleep!
+    EXPECT_TRUE(step(171.9).power_off_devices.empty());
+    auto head_off = step(172.0);
+    EXPECT_TRUE(!head_off.wake_base_stations && head_off.power_off_devices.size() == 1 &&
+                head_off.power_off_devices[0].serial == "head" &&
+                head_off.power_off_devices[0].reason == "head_tracker_idle");
+    in.devices[1].connected = false;
+
+    // At 51 + 180 = 231s, body tracker auto-powers-off even though BS stayed UnknownAsleep!
+    EXPECT_TRUE(step(230.9).power_off_devices.empty());
+    auto body_off = step(231.0);
+    EXPECT_TRUE(body_off.power_off_devices.size() == 1 &&
+                body_off.power_off_devices[0].serial == "body1" &&
+                body_off.power_off_devices[0].reason == "body_tracker_idle");
+    in.devices[2].connected = false;
+
+    // At 53 + 300 = 353s, idle Knuckles auto-powers-off without ever waking bases!
+    auto ctl_off = step(353.0);
+    EXPECT_TRUE(!ctl_off.wake_base_stations && ctl_off.power_off_devices.size() == 1 &&
+                ctl_off.power_off_devices[0].serial == "left" &&
+                ctl_off.power_off_devices[0].reason == "controller_idle");
+
+    // 3. External optical wake sync (HTC V1 + Valve V2), and occlusion must NOT cancel BLE sleep!
+    in.devices = {{"left", true, false, true, false, true, false, 80, false, true}};
+    EXPECT_TRUE(!step(400.0).wake_base_stations); // optical_light_seen starts
+    auto opt_wake = step(402.0); // >= 1.5s continuous light -> syncs Awake -> enters GraceCountdown (since idle)
+    EXPECT_TRUE(!opt_wake.wake_base_stations && pm.bs_state() == pib::BaseStationState::GraceCountdown);
+
+    // Putting headset/controllers in a case/shelf drops optical_light_seen -> must NOT abort GraceCountdown!
+    in.devices[0].optical_light_seen = false;
+    in.devices[0].tracking_valid = false;
+    step(405.0);
+    EXPECT_TRUE(pm.bs_state() == pib::BaseStationState::GraceCountdown);
+    EXPECT_TRUE(step(425.0).sleep_base_stations == false && pm.bs_state() == pib::BaseStationState::GraceCountdown);
+    auto grace_done = step(582.0); // 402 + 180s -> real BLE SLEEP fires even while occluded!
+    EXPECT_TRUE(grace_done.sleep_base_stations && pm.bs_state() == pib::BaseStationState::UnknownAsleep);
+
+    // 4. Manual Sleep while active must power off ALL running non-charging Lighthouse devices
+    //    (controllers, head tracker, body trackers — even in keep_on_serials), drop bridge active,
+    //    NOT bounce back to immediate BLE WAKE on the same tick or while devices drain, retry once
+    //    after 20s if a device stays connected, and allow normal wake once devices are turned back on!
+    in.hmd_pose_valid = true;
+    in.devices = {
+        {"left", true, false, true, false, true, true, 80, true, true},
+        {"right", true, false, true, true, false, false, 90, false, false}, // charging: skipped
+        {"head", false, true, true, false, true, false, 80, false, true},
+        {"body1", false, true, true, false, true, false, 80, false, true},
+    };
+    EXPECT_TRUE(step(600.0).wake_base_stations && pm.bs_state() == pib::BaseStationState::Awake);
+    in.manual_ble_sleep = true;
+    auto man_sleep = step(605.0);
+    in.manual_ble_sleep = false;
+    EXPECT_TRUE(!man_sleep.wake_base_stations && !man_sleep.want_pico_bridge_active &&
+                pm.bs_state() == pib::BaseStationState::UnknownAsleep);
+    EXPECT_TRUE(man_sleep.power_off_devices.size() == 3);
+    auto has_manual_off = [&](const pib::PowerActions& a, const char* s, bool retry) {
+        return std::any_of(a.power_off_devices.begin(), a.power_off_devices.end(), [&](const auto& r) {
+            return r.serial == s && r.reason == "manual_bs_sleep" && r.retry == retry;
+        });
+    };
+    EXPECT_TRUE(has_manual_off(man_sleep, "left", false) &&
+                has_manual_off(man_sleep, "head", false) &&
+                has_manual_off(man_sleep, "body1", false));
+    // While devices are powering off, nudging a controller must NOT re-wake base stations!
+    in.devices[0].any_button_or_motion = false;
+    step(605.5);
+    in.devices[0].any_button_or_motion = true;
+    auto nudge = step(606.0);
+    EXPECT_TRUE(!nudge.wake_base_stations && !nudge.want_pico_bridge_active &&
+                pm.bs_state() == pib::BaseStationState::UnknownAsleep);
+    // While BLE sleep is still in-flight (>15s with optical sweeps), optical sync must NOT clear manual hold!
+    EXPECT_TRUE(!step(622.0).wake_base_stations && pm.bs_state() == pib::BaseStationState::UnknownAsleep);
+    // Async BLE sleep completion clears BLE-pending and refreshes optical cooldown (15s spin-down protection)
+    in.manual_ble_sleep_completed = true;
+    step(623.0);
+    in.manual_ble_sleep_completed = false;
+    for (auto& d : in.devices) d.optical_light_seen = false; // base stations finished spinning down
+    EXPECT_TRUE(pm.bs_state() == pib::BaseStationState::UnknownAsleep);
+    // Rejecting head's PowerOff retries ONLY head after 2s without consuming body1's 20s retry!
+    in.devices[0].connected = false;
+    pm.ReportPowerOffRejected("head", 605.0);
+    auto head_rej = step(623.5);
+    EXPECT_TRUE(head_rej.power_off_devices.size() == 1 && has_manual_off(head_rej, "head", true));
+    in.devices[2].connected = false;
+    // body1 STILL receives its own 20s retry at t=625.0!
+    EXPECT_TRUE(step(624.9).power_off_devices.empty());
+    auto man_retry = step(625.0);
+    EXPECT_TRUE(man_retry.power_off_devices.size() == 1 && has_manual_off(man_retry, "body1", true));
+    // Even if body1 never disconnects, exhausted target retires 5s later (t=630.0) so:
+    //  (a) normal idle policy resumes for body1 (t=600+180=780s), and
+    //  (b) a newly turned-on controller can wake base stations cleanly!
+    step(631.0);
+    auto body1_resumed_idle = step(781.0);
+    EXPECT_TRUE(std::any_of(body1_resumed_idle.power_off_devices.begin(), body1_resumed_idle.power_off_devices.end(),
+                            [](const auto& r) { return r.serial == "body1" && r.reason == "body_tracker_idle"; }));
+    in.devices[3].connected = false;
+    in.devices[0].connected = true;
+    in.devices[0].any_button_or_motion = true;
+    auto rewake = step(790.0);
+    EXPECT_TRUE(rewake.wake_base_stations && pm.bs_state() == pib::BaseStationState::Awake);
+    // Same-tick manual_ble_sleep + manual_ble_sleep_completed clears BLE-pending immediately
+    in.manual_ble_sleep = true;
+    in.manual_ble_sleep_completed = true;
+    auto fast_sleep = step(800.0);
+    in.manual_ble_sleep = false;
+    in.manual_ble_sleep_completed = false;
+    EXPECT_TRUE(pm.bs_state() == pib::BaseStationState::UnknownAsleep && !fast_sleep.wake_base_stations);
+    // External optical wake works after 15s cooldown (proves BLE-pending was cleared on the same tick!)
+    in.devices = {{"left", true, false, true, false, true, false, 80, false, true}};
+    step(816.0);
+    step(818.0);
+    EXPECT_TRUE(pm.bs_state() == pib::BaseStationState::GraceCountdown);
+    // SteamVR exit while manual BLE sleep is still in-flight must preserve hold and NOT auto-wake!
+    in.steamvr_running = true;
+    step(820.0);
+    in.manual_ble_sleep = true;
+    step(821.0);
+    in.manual_ble_sleep = false;
+    in.steamvr_running = false;
+    EXPECT_TRUE(!step(822.0).wake_base_stations && pm.bs_state() == pib::BaseStationState::UnknownAsleep);
+    in.manual_ble_sleep_completed = true;
+    step(825.0);
+    in.manual_ble_sleep_completed = false;
+
+    // 5. 100% charge completion while wearing headset must NOT hijack PICO OS / wake bases until touched!
+    pib::PowerManager pm2(cfg);
+    pib::PowerInputs in2{};
+    in2.headset_reachable = true;
+    in2.hmd_pose_valid = true;
+    in2.devices = {{"left", true, false, true, true, false, false, 99, false, false}};
+    in2.now_sec = 10.0;
+    EXPECT_TRUE(!pm2.Evaluate(in2).wake_base_stations);
+    in2.devices[0].charging = false; // Hits 100% while user watches movie with HMD on
+    in2.devices[0].battery_pct = 100;
+    in2.now_sec = 11.0;
+    auto full_chg = pm2.Evaluate(in2);
+    EXPECT_TRUE(!full_chg.want_pico_bridge_active && !full_chg.wake_base_stations);
+    // Picking up / pressing controller immediately clears post-charge idle and wakes;
+    // releasing within the 10s window must NOT re-insert into post-charge idle!
+    in2.devices[0].controller_held = true;
+    in2.now_sec = 15.0;
+    auto picked_up = pm2.Evaluate(in2);
+    EXPECT_TRUE(picked_up.want_pico_bridge_active && picked_up.wake_base_stations);
+    in2.devices[0].controller_held = false;
+    in2.now_sec = 16.0;
+    EXPECT_TRUE(pm2.Evaluate(in2).want_pico_bridge_active);
+
+    // 5b. Body tracker still auto-powers-off during native Knuckles use; rejected head-tracker PowerOff retries after 2s;
+    //     coasting pose (tracking_valid=true, optical_light_seen=false) still triggers no_optical_tracking wake retry!
+    in2.devices = {
+        {"left", true, false, true, false, true, false, 80, true, false},
+        {"head", false, true, true, false, true, false, 80, false, false},
+        {"body", false, true, true, false, true, false, 80, false, false},
+    };
+    in2.now_sec = 20.0;
+    EXPECT_TRUE(pm2.Evaluate(in2).want_pico_bridge_active);
+    in2.now_sec = 55.0; // >30s after wake at t=15 with optical_light_seen=false despite tracking_valid=true
+    auto opt_retry = pm2.Evaluate(in2);
+    EXPECT_TRUE(opt_retry.wake_base_stations && opt_retry.bs_reason == "no_optical_tracking");
+    in2.devices[0].optical_light_seen = true;
+    in2.now_sec = 325.0; // body tracker idle >= 300s while Knuckles still active in PICO OS!
+    auto native_body_off = pm2.Evaluate(in2);
+    EXPECT_TRUE(native_body_off.want_pico_bridge_active && native_body_off.power_off_devices.size() == 1 &&
+                native_body_off.power_off_devices[0].serial == "body" &&
+                native_body_off.power_off_devices[0].reason == "body_tracker_idle");
+    // Rejected head-tracker idle off refunds attempt and retries after 2s
+    in2.devices = {{"head", false, true, true, false, false, false, 80, false, false}};
+    in2.hmd_pose_valid = false;
+    in2.now_sec = 400.0; pm2.Evaluate(in2);
+    in2.now_sec = 525.0;
+    auto head_try1 = pm2.Evaluate(in2);
+    EXPECT_TRUE(head_try1.power_off_devices.size() == 1 && head_try1.power_off_devices[0].serial == "head");
+    pm2.ReportPowerOffRejected("head", 525.0);
+    in2.now_sec = 526.0; EXPECT_TRUE(pm2.Evaluate(in2).power_off_devices.empty());
+    in2.now_sec = 527.5;
+    auto head_try2 = pm2.Evaluate(in2);
+    EXPECT_TRUE(head_try2.power_off_devices.size() == 1 && head_try2.power_off_devices[0].serial == "head");
+
+    // 6. ble_power_available == false suppresses phantom GraceCountdown / bs_sleep_sync while keeping idle off!
+    pib::PowerManager pm3(cfg);
+    pib::PowerInputs in3{};
+    in3.ble_power_available = false;
+    in3.headset_reachable = true;
+    in3.hmd_pose_valid = false;
+    in3.devices = {{"left", true, false, true, false, true, false, 80, false, true}};
+    in3.now_sec = 10.0;
+    EXPECT_TRUE(!pm3.Evaluate(in3).wake_base_stations && pm3.bs_state() == pib::BaseStationState::UnknownAsleep);
+    in3.now_sec = 200.0;
+    EXPECT_TRUE(!pm3.Evaluate(in3).sleep_base_stations && pm3.bs_state() == pib::BaseStationState::UnknownAsleep);
+    in3.now_sec = 310.0;
+    auto no_ble_off = pm3.Evaluate(in3);
+    EXPECT_TRUE(!no_ble_off.sleep_base_stations && no_ble_off.power_off_devices.size() == 1 &&
+                no_ble_off.power_off_devices[0].reason == "controller_idle");
+
+    // 7. Deliberate button press reclaims Knuckles from Hand even across delayed optical lock!
+    pib::ControllerArbiter arb;
+    pib::ArbitrationInputs ain{};
+    ain.headset_reachable = ain.alignment_locked = ain.knuckles_streaming = true;
+    ain.headset_hand_tracking_enabled = true;
+    const pib::HandSwitchActivity resting{.trackpad_known = true, .pose_known = true, .stationary = true, .putdown_ready = true};
+    ain.hands[0] = {"left", true, true, 0, resting};
+    ain.now_ms = 1000; EXPECT_TRUE(arb.Evaluate(ain).source == pib::ControllerSource::Knuckles);
+    ain.now_ms = 1100; EXPECT_TRUE(arb.Evaluate(ain).source == pib::ControllerSource::Knuckles); // arms putdown timer
+    ain.now_ms = 2200; EXPECT_TRUE(arb.Evaluate(ain).source == pib::ControllerSource::Hand);
+    ain.knuckles_streaming = false;
+    // Bases asleep -> tracking_valid=false when button is pressed & released, then optics lock 2s later!
+    ain.hands[0].tracking_valid = false;
+    ain.hands[0].intent_mask = 1u << 3; // Trigger click edge
+    ain.now_ms = 2300;
+    auto prewake_dec = arb.Evaluate(ain);
+    EXPECT_TRUE(prewake_dec.source == pib::ControllerSource::Hand && prewake_dec.prewake_knuckles);
+    ain.hands[0].intent_mask = 0; // User releases button while waiting for bases to wake
+    ain.now_ms = 2400;
+    EXPECT_TRUE(arb.Evaluate(ain).source == pib::ControllerSource::Hand);
+    ain.hands[0].tracking_valid = true; // Base stations spin up & optical tracking locks
+    ain.now_ms = 4500;
+    auto reclaimed = arb.Evaluate(ain);
+    EXPECT_TRUE(reclaimed.source == pib::ControllerSource::Knuckles &&
+                std::string_view(reclaimed.reason) == "knuckles_intent");
 }
 
 } // namespace
@@ -3109,6 +3601,9 @@ int main(int argc, char** argv) {
     TestBatteryPackingAimOffsetsAndHandoffHardening();
     TestSteamVrProcessViews();
     TestStatusHttpLoopback();
+    TestHandTrackingDisabledPreventsPutdown();
+    TestVirtualStateHomeOnlyAndSystemUiGating();
+    TestPowerManagerChargingAndExternalSync();
     if (argc == 2 && std::strcmp(argv[1], "--expect-steamvr") == 0) {
         // Run with the real vrserver and vrmonitor already active on the test PC.
         const auto st = pib::QuerySteamVrProcesses();

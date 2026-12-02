@@ -59,6 +59,7 @@ target_include_directories(pib_core PUBLIC
 target_link_libraries(pib_core PUBLIC
     nlohmann_json::nlohmann_json
     ws2_32
+    iphlpapi
     advapi32
     windowsapp)
 if(PIB_BUILD_WITH_OPENVR AND EXISTS "${PIB_OPENVR_DIR}/headers/openvr_capi.h")

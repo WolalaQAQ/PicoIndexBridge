@@ -39,8 +39,23 @@ void VirtualControllerState::UpdatePhysicalState(bool phys_left, bool phys_right
     phys_connected_[1] = phys_right;
 }
 
-bool VirtualControllerState::IsLeaseValidLocked(uint64_t now_ms) const {
+void VirtualControllerState::SetFocusState(bool focus_known, bool system_ui_focused) {
+    focus_known_ = focus_known;
+    system_ui_focused_ = focus_known && system_ui_focused;
+}
+
+bool VirtualControllerState::IsRawLeaseValidLocked(uint64_t now_ms) const {
     return (frame_flags_ & PIB_FLAG_ACTIVE) != 0 && lease_deadline_ms_ > 0 && now_ms <= lease_deadline_ms_;
+}
+
+bool VirtualControllerState::IsLeaseValidLocked(uint64_t now_ms) const {
+    if (!IsRawLeaseValidLocked(now_ms)) return false;
+    if ((frame_flags_ & PIB_FLAG_SYSTEM_UI_ONLY) != 0 && !(focus_known_ && system_ui_focused_)) return false;
+    return true;
+}
+
+bool VirtualControllerState::IsHomeKeyLeaseValidLocked(uint64_t now_ms) const {
+    return home_key_lease_deadline_ms_ > 0 && now_ms <= home_key_lease_deadline_ms_;
 }
 
 bool VirtualControllerState::IsVirtualHandActiveLocked(int hand, uint64_t now_ms) const {
@@ -61,6 +76,10 @@ bool VirtualControllerState::IsPhysicalHandVisible(int hand, uint64_t now_ms) co
 
 bool VirtualControllerState::IsVirtualHandActive(int hand, uint64_t now_ms) const {
     return IsVirtualHandActiveLocked(hand, now_ms);
+}
+
+bool VirtualControllerState::IsVirtualHandTracked(int hand, uint64_t now_ms) const {
+    return IsVirtualHandActiveLocked(hand, now_ms) && hands_[hand].tracking_valid != 0;
 }
 
 bool VirtualControllerState::IsAnyVirtualActive(uint64_t now_ms) const {
@@ -86,26 +105,37 @@ StateTransitions VirtualControllerState::ApplyFrame(const PibControllerFramePack
                                                      bool diff_home_key) {
     // Reject out-of-order packets within an active stream; allow a fresh sequence when no lease
     // is active (e.g. PC daemon restarted, where Discover uses seq=1 and first frame has seq>=2).
-    if ((IsLeaseValidLocked(now_ms) || ShouldSuppressHandTracking(now_ms) || now_ms < off_order_guard_until_ms_) &&
+    if ((IsRawLeaseValidLocked(now_ms) || IsHomeKeyLeaseValidLocked(now_ms) ||
+         ShouldSuppressHandTracking(now_ms) || now_ms < off_order_guard_until_ms_) &&
         pkt.hdr.seq <= last_seq_) {
         return {};
     }
     // Do not let an in-flight virtual frame undo a just-accepted pure-PICO OFF.
     // Keep the fence short so a restarted daemon can begin a fresh sequence.
-    if (!(pkt.flags & PIB_FLAG_ACTIVE) && (PrefersVirtual(now_ms) || ShouldSuppressHandTracking(now_ms)))
+    if (!(pkt.flags & (PIB_FLAG_ACTIVE | PIB_FLAG_HOME_KEY)) &&
+        (PrefersVirtual(now_ms) || IsHomeKeyLeaseValidLocked(now_ms) || ShouldSuppressHandTracking(now_ms)))
         off_order_guard_until_ms_ = now_ms + 100;
     last_seq_ = pkt.hdr.seq;
     last_frame_rx_boottime_ms_ = now_ms;
     frame_flags_ = pkt.flags;
     suppress_lease_deadline_ms_ = (pkt.flags & PIB_FLAG_SUPPRESS_HAND) &&
         ((pkt.flags & PIB_FLAG_ACTIVE) || pkt.lease_ms) ? now_ms + ClampLease(pkt.lease_ms) : 0;
+    if ((pkt.flags & (PIB_FLAG_ACTIVE | PIB_FLAG_HOME_KEY)) != 0) {
+        home_key_lease_deadline_ms_ = now_ms + ClampLease(pkt.lease_ms);
+        home_requested_[0] = pkt.hands[0].system_button != 0;
+        home_requested_[1] = pkt.hands[1].system_button != 0;
+    } else {
+        home_key_lease_deadline_ms_ = 0;
+        home_requested_[0] = false;
+        home_requested_[1] = false;
+    }
     if ((pkt.flags & PIB_FLAG_ACTIVE) != 0) {
         last_pose_rx_monotonic_ns_ = recv_monotonic_ns;
         lease_deadline_ms_ = now_ms + ClampLease(pkt.lease_ms);
         hands_[0] = pkt.hands[0];
         hands_[1] = pkt.hands[1];
     } else {
-        // Explicit release (e.g., SteamVR started or user stopped).
+        // Explicit release (e.g., SteamVR started, Home-only key pulse, or user stopped).
         lease_deadline_ms_ = 0;
         hands_[0].connected = 0;
         hands_[1].connected = 0;
@@ -122,10 +152,14 @@ StateTransitions VirtualControllerState::Tick(uint64_t now_ms, bool diff_home_ke
 }
 
 void VirtualControllerState::YieldToPhysical(uint64_t now_ms) {
-    if (IsLeaseValidLocked(now_ms) || ShouldSuppressHandTracking(now_ms)) off_order_guard_until_ms_ = now_ms + 100;
+    if (IsRawLeaseValidLocked(now_ms) || IsHomeKeyLeaseValidLocked(now_ms) || ShouldSuppressHandTracking(now_ms))
+        off_order_guard_until_ms_ = now_ms + 100;
     suppress_lease_deadline_ms_ = 0;
     frame_flags_ = 0;
     lease_deadline_ms_ = 0;
+    home_key_lease_deadline_ms_ = 0;
+    home_requested_[0] = false;
+    home_requested_[1] = false;
 }
 
 StateTransitions VirtualControllerState::ReconcileEdges(uint64_t now_ms, bool diff_home_key) {
@@ -134,6 +168,8 @@ StateTransitions VirtualControllerState::ReconcileEdges(uint64_t now_ms, bool di
     bool tracking_acquired = false;
     bool home[2] = {};
     const bool prefer_virtual = PrefersVirtual(now_ms);
+    const bool home_lease_valid = IsHomeKeyLeaseValidLocked(now_ms);
+    const bool home_independent = (frame_flags_ & PIB_FLAG_HOME_KEY) != 0;
 
     for (int h = 0; h < 2; ++h) {
         bool want_virtual = IsVirtualHandActiveLocked(h, now_ms);
@@ -160,7 +196,7 @@ StateTransitions VirtualControllerState::ReconcileEdges(uint64_t now_ms, bool di
         tracking_acquired |= tracked && !announced_tracking_valid_[h];
         announced_tracking_valid_[h] = tracked;
 
-        home[h] = want_virtual && hands_[h].system_button;
+        home[h] = home_lease_valid && home_requested_[h] && (home_independent || want_virtual);
     }
     announced_prefer_virtual_ = prefer_virtual;
 
@@ -231,8 +267,9 @@ bool VirtualControllerState::FillTrackingData(int hand,
     if (!out || !IsVirtualHandActiveLocked(hand, now_ms)) return false;
 
     const PibControllerHand& h = hands_[hand];
+    if (!h.tracking_valid) return false;
     std::memset(out, 0, sizeof(*out));
-    out->status = h.tracking_valid ? 1u : 0u;
+    out->status = 1u;
 
     auto fill_block = [&](pxrTrackingPoseBlock& blk) {
         blk.qx = h.pose_q[0];
@@ -261,6 +298,7 @@ bool VirtualControllerState::FillExplicitGripPose(int hand, pxrPosef_* out_grip,
     if ((frame_flags_ & PIB_FLAG_USE_EXPLICIT_GRIP) == 0) return false;
 
     const PibControllerHand& h = hands_[hand];
+    if (!h.tracking_valid) return false;
     *out_grip = {h.grip_q[0], h.grip_q[1], h.grip_q[2], h.grip_q[3],
                  h.grip_p[0], h.grip_p[1], h.grip_p[2]};
     return true;

@@ -42,7 +42,7 @@ Verified on **PICO 4 Pro** (PICO OS 5.13.7, Android 10, Magisk + ReZygisk, SELin
 
 ### Decoupled Base-Station Power & Tray Panel
 - **WinRT BLE power management**: Wakes and sleeps HTC Base Station 1.0 (`0xCB00`/`0xCB01`) and Valve Base Station 2.0 (`0x1525`) directly from Windows Bluetooth, including pre-wake on controller/tracker activity before putting on the headset.
-- **Windows tray UI (`pib_gui.exe`)**: Shows bridge health, headset SLAM, Knuckles battery/pose, Lighthouse base-station status, manual wake/sleep controls, and live logs over loopback HTTP (`127.0.0.1:29756`).
+- **Windows tray UI (`pib_gui.exe`)**: Shows bridge health, headset SLAM, Knuckles battery/pose, Lighthouse base-station status, manual wake/sleep controls (manual sleep also powers off active Lighthouse controllers and trackers outside SteamVR), and live logs over loopback HTTP (`127.0.0.1:29756`).
 
 ## Requirements
 
@@ -91,46 +91,52 @@ After the headset reboots, launch **PicoIndexBridge** from the Start Menu (or ru
 | Valve Index Input | PICO Native Action |
 |---|---|
 | Trigger / Grip / Thumbstick / A, B | Mapped directly to PICO controller buttons, axes, and touches |
-| Left System (single press) | PICO Left Menu (three-line button) |
-| Right System (single press) | PICO Left Menu (convenience mirror) |
-| System (short / long press on Home hand) | PICO Home menu / Recenter |
-| Pick up Knuckles (touch trackpad + move) | Switch from hand tracking or PICO controllers to Knuckles |
-| Put down Knuckles (release trackpad + still 1 s) | Release virtual Knuckles for instant PICO hand tracking |
+| Left or Right System (single press) | PICO Left Menu (three-line button) |
+| Left or Right System (double press) | PICO Home menu (short press) |
+| **Left Trigger + Left Trackpad** | PICO Left Menu |
+| **Right Trigger + Right Trackpad** (short / hold) | PICO Home menu / Recenter |
+| Pick up Knuckles (touch trackpad + move, or press a button) | Switch from hand tracking or PICO controllers to Knuckles |
+| Put down Knuckles (release trackpad + still 1 s) | Release virtual Knuckles for instant PICO hand tracking (only when headset hand tracking is enabled) |
 
-### In SteamVR (Streaming-App Agnostic)
+### In SteamVR
 
 | Valve Index Shortcut | Action |
 |---|---|
-| **Left Trigger + Left Trackpad** (single press) | PICO Left Menu (opens streaming client menu, e.g. Virtual Desktop menu) |
-| **Left Trigger + Left Trackpad** (double press) | Toggle streaming client VR ↔ Desktop view |
 | **Right Trigger + Right Trackpad** (short press) | Open PICO system menu with live Knuckles laser pointer |
 | **Right Trigger + Right Trackpad** (hold ≥ 0.7 s) | PICO Home recenter |
-| **Left Thumbstick Click + Right Thumbstick Click** (`L3 + R3`) | Toggle streaming performance overlay |
+| **Left Trigger + Left Trackpad** (single press) | Virtual Desktop long-press Left Menu (opens client menu & hands over Knuckles pointer) |
+| **Left Trigger + Left Trackpad** (double press) | Toggle Virtual Desktop VR ↔ Desktop view |
 | **Both Left & Right Trigger + Trackpad** | Exit client-menu controller takeover immediately |
+| **Left + Right Thumbstick Click** (`L3 + R3`, opt-in via `steamvr_overlay_pulse`) | Toggle Virtual Desktop performance overlay |
 
 > [!NOTE]
-> After powering on each Knuckles controller in SteamVR, touch and release its trackpad once so the observer confirms the released state before the 1-second putdown timer can switch to optical hand tracking.
+> - After powering on each Knuckles controller in SteamVR, touch and release its trackpad once so the observer confirms the released state before the 1-second putdown timer can switch to optical hand tracking.
+> - To pair or check the real battery of physical PICO controllers in PICO Settings, put down or turn off Knuckles first.
 
 ## Configuration
 
-`pib_config.json` sits next to `pib_daemon.exe` (`%LOCALAPPDATA%\PicoIndexBridge\app\pib_config.json`) and auto-merges discovered `OVRLighthouseManager`, `SpaceSync`, and Steam Lighthouse roles when fields are omitted.
+`pib_config.json` sits next to `pib_daemon.exe` (`%LOCALAPPDATA%\PicoIndexBridge\app\pib_config.json`) and automatically merges discovered `OVRLighthouseManager` base stations, `SpaceSync` mount calibration, and Steam Lighthouse device roles when those fields are omitted.
 
 | Key | Default | Description |
 |---|---|---|
 | `token_hex` | *(synced)* | 64-character hex HMAC-SHA256 key matching `/data/adb/pico_index_bridge/token.txt` |
-| `headset_ip` | `""` | Target headset IP; empty uses LAN discovery broadcast |
-| `headset_port` | `29755` | Authenticated UDP port on the headset |
-| `status_port` | `29756` | Loopback HTTP status API port (`0` disables) |
-| `suppress_hand_tracking` | `false` | Pause `pvrtracking` while virtual controllers are active in PICO native OS (default `false` gives instant 1 s hand switching without SNPE cold reload) |
-| `steamvr_suppress_hand_tracking` | `true` | Pause `pvrtracking` during active Knuckles gameplay in SteamVR and restore automatically 1 s after putting Knuckles down |
-| `auto_release_for_hand_tracking` | `true` | Release virtual Knuckles on putdown so PICO hand tracking takes over |
+| `headset_ip` | `""` | Target headset IP; empty uses multi-interface LAN broadcast |
+| `headset_port` | `29755` | Authenticated UDP port on the headset (must match headset `bridge.conf`) |
+| `status_port` | `29756` | Loopback HTTP status API port used by `pib_gui.exe` |
+| `suppress_hand_tracking` | `false` | Pause `pvrtracking` while virtual controllers are active in PICO native OS |
+| `steamvr_suppress_hand_tracking` | `true` | Pause `pvrtracking` during active Knuckles gameplay in SteamVR and restore after putdown |
+| `steamvr_overlay_pulse` | `false` | Enable `L3 + R3` performance-overlay pulse in SteamVR (Virtual Desktop only; off by default to avoid spawning ghost controllers in VD) |
+| `auto_release_for_hand_tracking` | `true` | Release virtual Knuckles on putdown when headset hand tracking is enabled |
 | `knuckles_putdown_sec` | `1.0` | Stationary untouched duration (seconds) before switching to hand tracking |
-| `enable_ble_power` | `true` | Control HTC 1.0 / Valve 2.0 base stations via Windows BLE |
+| `default_main_hand_right` | `true` | Initial primary pointer hand when both Knuckles are connected |
+| `enable_ble_power` | `true` | Automatically wake/sleep managed HTC 1.0 / Valve 2.0 base stations via Windows BLE |
 | `no_pose_grace_sec` | `60` | Grace period after losing HMD 6DoF before dropping PICO base-station demand |
 | `bs_sleep_grace_sec` | `180` | Delay before sleeping base stations after all VR consumers stop |
-| `head_tracker_idle_off_sec` | `120` | Idle timeout before powering off the head-mounted tracker |
+| `head_tracker_idle_off_sec` | `120` | Idle timeout before powering off the head-mounted tracker (`0` disables) |
+| `body_tracker_idle_off_sec` | `300` | Idle timeout before powering off body trackers outside SteamVR, e.g. after charging finishes (`0` disables) |
 | `controller_idle_off_sec` | `300` | Idle timeout before powering off Knuckles (`0` disables) |
-| `power_off_body_trackers_on_steamvr_exit` | `true` | Power off non-allowlisted body trackers when SteamVR exits |
+| `power_off_body_trackers_on_steamvr_exit` | `true` | Power off body trackers immediately when SteamVR exits |
+| `auto_power_off_unknown_trackers_on_exit` | `true` | Treat non-allowlisted trackers as body trackers when `head_tracker_serial` is configured |
 | `send_hz` | `120` | PC → headset controller frame rate (30–250 Hz) |
 
 ## Architecture

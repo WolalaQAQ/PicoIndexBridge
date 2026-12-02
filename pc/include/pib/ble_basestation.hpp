@@ -13,10 +13,12 @@
 namespace pib {
 
 enum class BaseStationPowerCommand { Wake, Sleep, Standby };
+enum class ObservedBaseStationPower { Unknown, Asleep, Awake };
 
 // Pure packet builders (verified against HTC BS 1.0 0xCB00/0xCB01 & LH 2.0 0x1523/0x1525 specs)
 std::array<uint8_t, 20> BuildHtcV1PowerPacket(BaseStationPowerCommand cmd, uint32_t station_id);
 uint8_t BuildValveV2PowerByte(BaseStationPowerCommand cmd);
+ObservedBaseStationPower DecodeValveV2PowerByte(uint8_t value);
 
 namespace detail {
 
@@ -48,6 +50,12 @@ public:
     virtual bool SendCommand(const BaseStationConfig& bs,
                              BaseStationPowerCommand cmd,
                              std::string* err = nullptr) = 0;
+    virtual ObservedBaseStationPower QueryPowerState(const BaseStationConfig& bs,
+                                                     std::string* err = nullptr) {
+        (void)bs;
+        (void)err;
+        return ObservedBaseStationPower::Unknown;
+    }
     virtual int SendCommandAll(const std::vector<BaseStationConfig>& stations,
                                BaseStationPowerCommand cmd,
                                std::vector<std::string>* logs = nullptr);

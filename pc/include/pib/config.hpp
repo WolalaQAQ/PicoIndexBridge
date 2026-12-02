@@ -73,12 +73,14 @@ struct BridgeConfig {
     int      no_pose_grace_sec = 60;            // Allow a temporary loss of SLAM while heartbeat continues
     int      bs_sleep_grace_sec = 180;          // Wait before sleeping base stations after all consumers end
     int      head_tracker_idle_off_sec = 120;   // Power off head tracker after PICO native ends/goes idle
+    int      body_tracker_idle_off_sec = 300;   // Power off body trackers when idle outside SteamVR (0 = disabled)
     int      controller_idle_off_sec = 300;     // Optional idle auto-off for controllers (0 = disabled)
     bool     power_off_body_trackers_on_steamvr_exit = true;
     int      steamvr_handoff_delay_ms = 400;    // Wait after vrserver.exe exits before opening HID
     int      lease_ms = 2000;
     bool     suppress_hand_tracking = false;
     bool     steamvr_suppress_hand_tracking = true;
+    bool     steamvr_overlay_pulse = false;     // Opt-in L3+R3 OpenXR pulse under SteamVR (off by default to avoid ghost VD controllers)
     bool     auto_release_for_hand_tracking = true;
     double   knuckles_putdown_sec = 1.0;
     bool     default_main_hand_right = true;
@@ -100,7 +102,8 @@ bool DiscoverSpaceSyncMount(MountCalibration& out);
 void DiscoverSteamLighthouseRoles(std::string& head_tracker,
                                   std::vector<std::string>& controllers,
                                   std::vector<std::string>& trackers,
-                                  std::string& left_controller, std::string& right_controller);
+                                  std::string& left_controller, std::string& right_controller,
+                                  const std::string& extra_steam_config_dir = {});
 
 // Build default config populated from live read-only discovery
 BridgeConfig BuildAutoDiscoveredConfig();

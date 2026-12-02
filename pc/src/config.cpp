@@ -214,16 +214,31 @@ bool DiscoverSpaceSyncMount(MountCalibration& out) {
 void DiscoverSteamLighthouseRoles(std::string& head_tracker,
                                   std::vector<std::string>& controllers,
                                   std::vector<std::string>& trackers,
-                                  std::string& left_controller, std::string& right_controller) {
+                                  std::string& left_controller, std::string& right_controller,
+                                  const std::string& extra_steam_config_dir) {
     controllers.clear();
     trackers.clear();
     left_controller.clear();
     right_controller.clear();
 #ifdef _WIN32
-    std::vector<fs::path> candidates = {
-        R"(C:\Program Files (x86)\Steam\config\lighthouse)",
-        R"(C:\Program Files\Steam\config\lighthouse)"
-    };
+    std::vector<fs::path> candidates;
+    if (!extra_steam_config_dir.empty()) {
+        candidates.push_back(fs::path(extra_steam_config_dir) / "lighthouse");
+    }
+    DWORD type = 0, cb = 0;
+    if (RegGetValueA(HKEY_CURRENT_USER, "Software\\Valve\\Steam", "SteamPath",
+                     RRF_RT_REG_SZ, &type, nullptr, &cb) == ERROR_SUCCESS && cb > 1) {
+        std::string steam_path(cb, '\0');
+        if (RegGetValueA(HKEY_CURRENT_USER, "Software\\Valve\\Steam", "SteamPath",
+                         RRF_RT_REG_SZ, &type, steam_path.data(), &cb) == ERROR_SUCCESS) {
+            while (!steam_path.empty() && steam_path.back() == '\0') steam_path.pop_back();
+            if (!steam_path.empty()) {
+                candidates.push_back(fs::path(steam_path) / "config" / "lighthouse");
+            }
+        }
+    }
+    candidates.push_back(R"(C:\Program Files (x86)\Steam\config\lighthouse)");
+    candidates.push_back(R"(C:\Program Files\Steam\config\lighthouse)");
     for (const auto& dir : candidates) {
         std::error_code ec;
         if (!fs::is_directory(dir, ec)) continue;
@@ -301,18 +316,23 @@ bool LoadBridgeConfig(const std::string& path, BridgeConfig& out, std::string* e
         if (j.contains("body_tracker_serials") && j["body_tracker_serials"].is_array()) {
             out.body_tracker_serials = j["body_tracker_serials"].get<std::vector<std::string>>();
         }
+        if (!out.head_tracker_serial.empty()) {
+            std::erase(out.body_tracker_serials, out.head_tracker_serial);
+        }
         out.auto_power_off_unknown_trackers_on_exit = j.value("auto_power_off_unknown_trackers_on_exit", out.auto_power_off_unknown_trackers_on_exit);
         out.enable_ble_power = j.value("enable_ble_power", out.enable_ble_power);
         out.no_pose_grace_sec = j.contains("no_pose_grace_sec") ? j.at("no_pose_grace_sec").get<int>()
             : j.value("hmd_no_pose_grace_sec", out.no_pose_grace_sec);
         out.bs_sleep_grace_sec = j.value("bs_sleep_grace_sec", out.bs_sleep_grace_sec);
         out.head_tracker_idle_off_sec = j.value("head_tracker_idle_off_sec", out.head_tracker_idle_off_sec);
+        out.body_tracker_idle_off_sec = j.value("body_tracker_idle_off_sec", out.body_tracker_idle_off_sec);
         out.controller_idle_off_sec = j.value("controller_idle_off_sec", out.controller_idle_off_sec);
         out.power_off_body_trackers_on_steamvr_exit = j.value("power_off_body_trackers_on_steamvr_exit", out.power_off_body_trackers_on_steamvr_exit);
         out.steamvr_handoff_delay_ms = j.value("steamvr_handoff_delay_ms", out.steamvr_handoff_delay_ms);
         out.lease_ms = j.value("lease_ms", out.lease_ms);
         out.suppress_hand_tracking = j.value("suppress_hand_tracking", out.suppress_hand_tracking);
         out.steamvr_suppress_hand_tracking = j.value("steamvr_suppress_hand_tracking", out.steamvr_suppress_hand_tracking);
+        out.steamvr_overlay_pulse = j.value("steamvr_overlay_pulse", out.steamvr_overlay_pulse);
         out.auto_release_for_hand_tracking = j.value("auto_release_for_hand_tracking", out.auto_release_for_hand_tracking);
         out.knuckles_putdown_sec = j.value("knuckles_putdown_sec", out.knuckles_putdown_sec);
         out.default_main_hand_right = j.value("default_main_hand_right", out.default_main_hand_right);
@@ -362,6 +382,17 @@ bool LoadBridgeConfig(const std::string& path, BridgeConfig& out, std::string* e
                 out.base_stations.push_back(bs);
             }
         }
+        if (!out.steam_config_dir.empty() && out.left_controller_serial.empty() && out.right_controller_serial.empty()) {
+            std::vector<std::string> controllers, body_trackers;
+            DiscoverSteamLighthouseRoles(out.head_tracker_serial, controllers, body_trackers,
+                                         out.left_controller_serial, out.right_controller_serial, out.steam_config_dir);
+            if (!j.contains("keep_on_serials")) {
+                for (const auto& c : controllers) AddUnique(out.keep_on_serials, c);
+            }
+            if (!j.contains("body_tracker_serials")) {
+                for (const auto& t : body_trackers) AddUnique(out.body_tracker_serials, t);
+            }
+        }
         return true;
     } catch (const std::exception& e) {
         if (err) *err = e.what();
@@ -376,25 +407,30 @@ bool SaveBridgeConfig(const std::string& path, const BridgeConfig& cfg, std::str
         j["headset_port"] = cfg.headset_port;
         j["status_port"] = cfg.status_port;
         j["token_hex"] = cfg.token_hex;
-        j["head_tracker_serial"] = cfg.head_tracker_serial;
-        j["keep_on_serials"] = cfg.keep_on_serials;
-        j["body_tracker_serials"] = cfg.body_tracker_serials;
+        if (!cfg.head_tracker_serial.empty()) j["head_tracker_serial"] = cfg.head_tracker_serial;
+        if (!cfg.keep_on_serials.empty()) j["keep_on_serials"] = cfg.keep_on_serials;
+        if (!cfg.body_tracker_serials.empty()) j["body_tracker_serials"] = cfg.body_tracker_serials;
         j["auto_power_off_unknown_trackers_on_exit"] = cfg.auto_power_off_unknown_trackers_on_exit;
         j["enable_ble_power"] = cfg.enable_ble_power;
         j["no_pose_grace_sec"] = cfg.no_pose_grace_sec;
         j["bs_sleep_grace_sec"] = cfg.bs_sleep_grace_sec;
         j["head_tracker_idle_off_sec"] = cfg.head_tracker_idle_off_sec;
+        j["body_tracker_idle_off_sec"] = cfg.body_tracker_idle_off_sec;
         j["controller_idle_off_sec"] = cfg.controller_idle_off_sec;
         j["power_off_body_trackers_on_steamvr_exit"] = cfg.power_off_body_trackers_on_steamvr_exit;
         j["steamvr_handoff_delay_ms"] = cfg.steamvr_handoff_delay_ms;
         j["lease_ms"] = cfg.lease_ms;
         j["suppress_hand_tracking"] = cfg.suppress_hand_tracking;
         j["steamvr_suppress_hand_tracking"] = cfg.steamvr_suppress_hand_tracking;
+        j["steamvr_overlay_pulse"] = cfg.steamvr_overlay_pulse;
         j["auto_release_for_hand_tracking"] = cfg.auto_release_for_hand_tracking;
         j["knuckles_putdown_sec"] = cfg.knuckles_putdown_sec;
         j["default_main_hand_right"] = cfg.default_main_hand_right;
         j["use_explicit_grip"] = cfg.use_explicit_grip;
         j["send_hz"] = cfg.send_hz;
+        if (!cfg.room_map_path.empty()) j["room_map_path"] = cfg.room_map_path;
+        if (!cfg.steam_db_path.empty()) j["steam_db_path"] = cfg.steam_db_path;
+        if (!cfg.steam_config_dir.empty()) j["steam_config_dir"] = cfg.steam_config_dir;
 
         auto dump_offset = [](const HandOffsetConfig& o) {
             return json{
@@ -422,19 +458,21 @@ bool SaveBridgeConfig(const std::string& path, const BridgeConfig& cfg, std::str
             {"rel_tz", cfg.mount.rel_t.z}
         };
 
-        json bs_arr = json::array();
-        for (const auto& bs : cfg.base_stations) {
-            char hex_id[16];
-            std::snprintf(hex_id, sizeof(hex_id), "%08X", bs.id);
-            bs_arr.push_back({
-                {"name", bs.name},
-                {"mac", bs.mac},
-                {"id_hex", std::string(hex_id)},
-                {"version", bs.version == BaseStationVersion::V2_VALVE ? 2 : 1},
-                {"managed", bs.managed}
-            });
+        if (!cfg.base_stations.empty()) {
+            json bs_arr = json::array();
+            for (const auto& bs : cfg.base_stations) {
+                char hex_id[16];
+                std::snprintf(hex_id, sizeof(hex_id), "%08X", bs.id);
+                bs_arr.push_back({
+                    {"name", bs.name},
+                    {"mac", bs.mac},
+                    {"id_hex", std::string(hex_id)},
+                    {"version", bs.version == BaseStationVersion::V2_VALVE ? 2 : 1},
+                    {"managed", bs.managed}
+                });
+            }
+            j["base_stations"] = bs_arr;
         }
-        j["base_stations"] = bs_arr;
 
         std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
         if (!ofs) {

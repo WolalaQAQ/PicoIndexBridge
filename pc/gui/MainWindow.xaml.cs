@@ -5,7 +5,6 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
-using System.Windows.Media.Imaging;
 
 namespace PicoIndexBridgeGui;
 
@@ -16,7 +15,7 @@ public partial class MainWindow : Window
     private DeviceRow[] deviceRows = [];
     private StationRow[] stationRows = [];
     private string[] logs = [];
-    private LinkMode? lastMode;
+    private VisualStatus? lastHealth;
     internal event Action? StartRequested;
     internal event Action? OpenConfigRequested;
     internal event Action<DaemonCommand>? CommandRequested;
@@ -25,23 +24,9 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
-        LoadCrispHeaderIcon();
         ApplyLanguage();
         Width = Math.Min(Width, Math.Max(MinWidth, SystemParameters.WorkArea.Width - 32));
         Height = Math.Min(Height, Math.Max(MinHeight, SystemParameters.WorkArea.Height - 24));
-    }
-
-    private void LoadCrispHeaderIcon()
-    {
-        try
-        {
-            using var stream = Application.GetResourceStream(new Uri("pack://application:,,,/app.ico"))?.Stream;
-            if (stream is null) return;
-            var best = new IconBitmapDecoder(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad)
-                .Frames.OrderByDescending(f => f.PixelWidth).FirstOrDefault();
-            if (best is not null) HeaderIcon.Source = best;
-        }
-        catch { }
     }
 
     internal void ApplyLanguage()
@@ -82,7 +67,7 @@ public partial class MainWindow : Window
         LogCaption.Text = L10n.T("最近 80 条 · 保留守护进程时间戳", "Last 80 lines · daemon timestamps preserved");
         LastSample.Text = L10n.T("本机状态 · —", "Local · —");
         Feedback.Text = L10n.T("关闭窗口后继续在托盘运行。", "Closing this window keeps PicoIndexBridge running in the tray.");
-        lastMode = null;
+        lastHealth = null;
     }
 
     protected override void OnSourceInitialized(EventArgs e)
@@ -117,9 +102,9 @@ public partial class MainWindow : Window
         Activate();
     }
 
-    internal void SetControls(bool apiReady, bool mayStart, bool installed, bool busy)
+    internal void SetControls(bool apiReady, bool mayStart, bool installed, bool busy, bool hasManagedStations = true)
     {
-        WakeButton.IsEnabled = SleepButton.IsEnabled = apiReady && !busy;
+        WakeButton.IsEnabled = SleepButton.IsEnabled = apiReady && hasManagedStations && !busy;
         StartButton.Visibility = mayStart ? Visibility.Visible : Visibility.Collapsed;
         StartButton.IsEnabled = installed && !busy;
         StartButton.ToolTip = installed
@@ -132,10 +117,12 @@ public partial class MainWindow : Window
 
     internal void RenderStatus(BridgeStatus? status, VisualStatus health)
     {
-        if (lastMode != health.Mode)
+        if (lastHealth != health)
         {
-            lastMode = health.Mode;
+            lastHealth = health;
             HealthDot.Fill = health.Brush();
+            HealthBadge.Background = Palette.Tint(health.Color, 0x16);
+            HealthBadge.BorderBrush = Palette.Tint(health.Color, 0x4A);
             HealthText.Text = health.Label;
             HealthDetail.Text = health.Description;
         }
@@ -171,7 +158,7 @@ public partial class MainWindow : Window
             : L10n.T($"无位姿宽限 {TextFormat.Seconds(power.NoPoseGrace)} + 基站休眠宽限 {TextFormat.Seconds(power.SleepGrace)}",
                      $"No-pose grace {TextFormat.Seconds(power.NoPoseGrace)} + station sleep grace {TextFormat.Seconds(power.SleepGrace)}");
         PowerPolicy.Text = power?.Reason is { } reason
-            ? L10n.T($"{policy}\n最近原因：{reason}", $"{policy}\nLast reason: {reason}")
+            ? L10n.T($"{policy}\n最近原因：{TextFormat.PowerReason(reason)}", $"{policy}\nLast reason: {TextFormat.PowerReason(reason)}")
             : policy;
 
         var newDevices = status?.Devices.Select(ToRow).ToArray() ?? [];
@@ -214,7 +201,9 @@ public partial class MainWindow : Window
     {
         var dot = s.LastOk == false ? Palette.Warn : s.Awake == true ? Palette.Good : Palette.Neutral;
         var awake = TextFormat.Flag(s.Awake, L10n.T("唤醒", "Awake"), L10n.T("休眠 / 未唤醒", "Asleep"));
-        var connection = TextFormat.Flag(s.LastOk, L10n.T("最近通信成功", "Last BLE OK"), L10n.T("最近指令失败", "Last BLE Failed"));
+        var connection = s.LastOk is null
+            ? L10n.T("待命", "Standby")
+            : TextFormat.Flag(s.LastOk, L10n.T("最近通信成功", "Last BLE OK"), L10n.T("最近指令失败", "Last BLE Failed"));
         var managed = TextFormat.Flag(s.Managed, L10n.T("自动管理", "Managed"), L10n.T("不参与管理", "Unmanaged"));
         return new(s.Name ?? s.Id ?? L10n.T("未命名基站", "Base Station"), $"{awake} · {connection} · {managed}", dot);
     }

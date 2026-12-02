@@ -188,6 +188,7 @@ typedef void  (*FnPvrVirtualInputDestroy)(void* client);
 typedef void* (*FnTrackingCreateClient)(void);
 typedef int   (*FnGetHeadTrackingData)(void* client, int64_t predict_ns, PibSixDof* out, int flags);
 typedef int   (*FnGetControllerTrackingDataBuffer)(void* client, int* out_fd, int* out_size);
+typedef int   (*FnGetHandTrackingEnabled)(void* client, int* out_enabled);
 
 // PICO 5.13.7 InputDeviceManager internal layout (guarded at runtime via dladdr!)
 #define PXR_IDM_OFF_PHY_CONTROLLER   0x10

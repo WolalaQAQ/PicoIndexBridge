@@ -162,12 +162,13 @@ if ($Action -eq 'Uninstall') {
         }
         $shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\PicoIndexBridge.lnk'
         if (Test-Path -LiteralPath $shortcut) { Remove-Item -LiteralPath $shortcut -Force }
+        Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'PicoIndexBridge' -ErrorAction SilentlyContinue
     }
     if (-not $PcOnly) {
         $adbExe = Find-Adb
         if (-not $adbExe) { throw 'adb.exe not found. Pass -Adb <path> or use -PcOnly.' }
         Write-Step 'Marking headset Magisk modules for removal'
-        Invoke-Adb $adbExe @('shell', "su -c 'for m in pico_index_bridge pico_index_bridge_tracking; do [ -d /data/adb/modules/\$m ] && touch /data/adb/modules/\$m/remove; done'") | Out-Null
+        Invoke-Adb $adbExe @('shell', 'su -c ''for m in pico_index_bridge pico_index_bridge_tracking; do [ -d /data/adb/modules/$m ] && touch /data/adb/modules/$m/remove; done''') | Out-Null
         if (-not $NoReboot) {
             Write-Host 'Rebooting headset so Magisk removes the modules...'
             Invoke-Adb $adbExe @('reboot') | Out-Null
@@ -181,6 +182,36 @@ if ($Action -eq 'Uninstall') {
 
 # ---- Install ----
 if ($PcOnly -and $HeadsetOnly) { throw 'Cannot combine -PcOnly and -HeadsetOnly.' }
+
+# Read-only preflight checks run BEFORE stopping processes or modifying the PC installation.
+$adbExe = $null
+$mainZip = $null
+$trackingZip = $null
+if (-not $PcOnly) {
+    $adbExe = Find-Adb
+    if (-not $adbExe) { throw 'adb.exe not found. Install Android platform-tools, pass -Adb <path>, or use -PcOnly.' }
+
+    $mainZip = Get-ChildItem -LiteralPath $headsetSource -Filter 'PicoIndexBridge-magisk-*.zip' -File | Select-Object -First 1
+    $trackingZip = Get-ChildItem -LiteralPath $headsetSource -Filter 'PicoIndexBridge-tracking-magisk-*.zip' -File | Select-Object -First 1
+    if (-not $mainZip -or -not $trackingZip) {
+        throw "Headset Magisk ZIPs not found in $headsetSource"
+    }
+
+    Write-Step 'Checking ADB connection and Magisk root access on headset'
+    $devList = @(& $adbExe devices | Select-String '\tdevice$')
+    if ($devList.Count -eq 0) { throw 'No authorized ADB headset detected. Connect headset via USB or wireless ADB.' }
+    if ($devList.Count -gt 1 -and -not $Serial) {
+        throw "Multiple ADB devices detected; specify -Serial <id>:`n$($devList -join "`n")"
+    }
+    $rootId = ((& $adbExe @(if ($Serial) { '-s', $Serial }) shell "su -c id" 2>&1) -join ' ').Trim()
+    if ($LASTEXITCODE -ne 0 -or $rootId -notmatch 'uid=0') {
+        throw "ADB shell does not have Magisk root access ($rootId). Open Magisk Manager on the headset and grant Superuser to Shell (UID 2000), then re-run."
+    }
+    $puiVer = ((Invoke-Adb $adbExe @('shell', 'getprop ro.pui.version')) -join '').Trim()
+    if ($puiVer -and $puiVer -ne '5.13.7') {
+        Write-Warning "Detected PICO OS $puiVer (verified target is 5.13.7). Tracking overlay will fall back to stock if binary hashes differ."
+    }
+}
 
 if (-not $HeadsetOnly) {
     if (Get-Process -Name 'vrserver' -ErrorAction SilentlyContinue) {
@@ -228,13 +259,14 @@ if (-not $HeadsetOnly) {
         Write-Warning 'SteamVR vrpathreg.exe not found; skipped observer driver registration.'
     }
 
-    # Create Start Menu shortcut for convenient launch
+    # Create Start Menu shortcut for convenient launch (pass --show so the panel opens visibly on Windows 11)
     try {
         $shortcutPath = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\PicoIndexBridge.lnk'
         $ws = New-Object -ComObject WScript.Shell
         $sc = $ws.CreateShortcut($shortcutPath)
         $guiExe = Join-Path $InstallDir 'pib_gui.exe'
         $sc.TargetPath = $guiExe
+        $sc.Arguments = '--show'
         $sc.IconLocation = "$guiExe,0"
         $sc.WorkingDirectory = $InstallDir
         $sc.Description = 'PicoIndexBridge Tray Control Panel'
@@ -243,28 +275,23 @@ if (-not $HeadsetOnly) {
     } catch {
         Write-Warning "Could not create Start Menu shortcut: $_"
     }
+
+    # Check .NET 10 Desktop Runtime availability for pib_gui.exe
+    $dotnetCmd = Get-Command dotnet.exe -ErrorAction SilentlyContinue
+    $hasDesktop10 = $false
+    if ($dotnetCmd) {
+        $runtimes = & $dotnetCmd.Source --list-runtimes 2>$null
+        if ($runtimes | Where-Object { $_ -match '^Microsoft\.WindowsDesktop\.App\s+10\.' }) { $hasDesktop10 = $true }
+    }
+    if (-not $hasDesktop10) {
+        Write-Warning '.NET 10 Desktop Runtime (x64) was not detected. pib_gui.exe requires it: https://dotnet.microsoft.com/download/dotnet/10.0'
+    }
 }
 
 $headsetToken = $null
 $detectedIp = $HeadsetIp
 
 if (-not $PcOnly) {
-    $adbExe = Find-Adb
-    if (-not $adbExe) { throw 'adb.exe not found. Install Android platform-tools, pass -Adb <path>, or use -PcOnly.' }
-
-    $mainZip = Get-ChildItem -LiteralPath $headsetSource -Filter 'PicoIndexBridge-magisk-*.zip' -File | Select-Object -First 1
-    $trackingZip = Get-ChildItem -LiteralPath $headsetSource -Filter 'PicoIndexBridge-tracking-magisk-*.zip' -File | Select-Object -First 1
-    if (-not $mainZip -or -not $trackingZip) {
-        throw "Headset Magisk ZIPs not found in $headsetSource"
-    }
-
-    Write-Step 'Checking ADB connection to headset'
-    $devList = @(& $adbExe devices | Select-String '\tdevice$')
-    if ($devList.Count -eq 0) { throw 'No authorized ADB headset detected. Connect headset via USB or wireless ADB.' }
-    if ($devList.Count -gt 1 -and -not $Serial) {
-        throw "Multiple ADB devices detected; specify -Serial <id>:`n$($devList -join "`n")"
-    }
-
     Write-Step "Flashing $($mainZip.Name) and $($trackingZip.Name)"
     $remoteMain = '/data/local/tmp/pib_main.zip'
     $remoteTrack = '/data/local/tmp/pib_tracking.zip'
@@ -285,29 +312,40 @@ if (-not $PcOnly) {
     }
 
     $headsetToken = ((Invoke-Adb $adbExe @('shell', "su -c 'cat /data/adb/pico_index_bridge/token.txt 2>/dev/null'")) -join '').Trim()
-    if (-not $detectedIp) {
-        $ipOut = (Invoke-Adb $adbExe @('shell', "ip -4 addr show wlan0 2>/dev/null")) -join "`n"
-        if ($ipOut -match 'inet\s+(\d+\.\d+\.\d+\.\d+)/') { $detectedIp = $Matches[1] }
-    }
 }
 
 if (-not $HeadsetOnly) {
     $cfgPath = Join-Path $InstallDir 'pib_config.json'
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $validHeadsetToken = $headsetToken -and ($headsetToken -match '^[0-9a-fA-F]{64}$')
     if (-not (Test-Path -LiteralPath $cfgPath -PathType Leaf)) {
         Write-Step "Generating initial configuration at $cfgPath"
         & (Join-Path $InstallDir 'pib_daemon.exe') --init-config $cfgPath | Out-Null
-        if ($headsetToken -and $headsetToken.Length -eq 64) {
+        if ($validHeadsetToken) {
             $json = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            $json.token_hex = $headsetToken
-            if ($detectedIp) { $json.headset_ip = $detectedIp }
-            $utf8 = New-Object System.Text.UTF8Encoding($false)
+            $json | Add-Member -MemberType NoteProperty -Name 'token_hex' -Value $headsetToken -Force
+            if ($HeadsetIp) { $json | Add-Member -MemberType NoteProperty -Name 'headset_ip' -Value $HeadsetIp -Force }
             [IO.File]::WriteAllText($cfgPath, ($json | ConvertTo-Json -Depth 10), $utf8)
-            Write-Host "  Synced 64-hex headset token$(if ($detectedIp) { " and IP $detectedIp" })."
+            Write-Host "  Synced 64-hex headset token$(if ($HeadsetIp) { " and IP $HeadsetIp" })."
         } else {
             Write-Warning "Paste your headset's 64-hex /data/adb/pico_index_bridge/token.txt into $cfgPath (token_hex)."
         }
     } else {
         Write-Host "`nPreserved existing PC configuration: $cfgPath" -ForegroundColor Gray
+        if ($validHeadsetToken) {
+            try {
+                $json = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                $tokProp = $json.PSObject.Properties['token_hex']
+                $existingToken = if ($tokProp) { $tokProp.Value } else { $null }
+                if ($existingToken -ne $headsetToken) {
+                    $json | Add-Member -MemberType NoteProperty -Name 'token_hex' -Value $headsetToken -Force
+                    [IO.File]::WriteAllText($cfgPath, ($json | ConvertTo-Json -Depth 10), $utf8)
+                    Write-Host "  Updated token_hex in existing $cfgPath to match headset." -ForegroundColor Yellow
+                }
+            } catch {
+                Write-Warning "Could not verify/sync token_hex in existing ${cfgPath}: $_"
+            }
+        }
     }
 }
 
@@ -321,7 +359,7 @@ if (-not $PcOnly) {
 }
 
 if (-not $HeadsetOnly -and $StartGui) {
-    Start-Process -FilePath (Join-Path $InstallDir 'pib_gui.exe') -WorkingDirectory $InstallDir
+    Start-Process -FilePath (Join-Path $InstallDir 'pib_gui.exe') -ArgumentList '--show' -WorkingDirectory $InstallDir
 }
 
 Write-Host "`nPicoIndexBridge installation completed!" -ForegroundColor Green

@@ -42,7 +42,7 @@ PicoIndexBridge 让你无需启动 SteamVR，就能用 Valve Index 指虎（Knuc
 
 ### 基站蓝牙电源与托盘控制面板
 - **WinRT BLE 基站电源**：直接通过 Windows 蓝牙唤醒/休眠 HTC 1.0（`0xCB00`/`0xCB01`）和 Valve 2.0（`0x1525`）基站，支持戴头显前拿起指虎自动预唤醒。
-- **Windows 托盘面板（`pib_gui.exe`）**：通过本机回环 HTTP（`127.0.0.1:29756`）查看桥接、头显 6DoF、指虎电量与位姿、基站状态、手动唤醒/休眠及实时日志。
+- **Windows 托盘面板（`pib_gui.exe`）**：通过本机回环 HTTP（`127.0.0.1:29756`）查看桥接、头显 6DoF、指虎电量与位姿、基站状态、手动唤醒/休眠（非 SteamVR 状态下手动休眠会一并关闭运行中的指虎与定位器）及实时日志。
 
 ## 使用要求
 
@@ -91,25 +91,27 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install-pico-index-bridge.
 | Valve Index 按键 | PICO 原生功能 |
 |---|---|
 | 扳机 / 握持 / 摇杆 / A、B | 直接映射为 PICO 手柄对应按键、轴与触摸 |
-| 左手 System（单击） | PICO 左菜单键（三横线） |
-| 右手 System（单击） | 转发为 PICO 左菜单键（单手快捷打开菜单） |
-| Home 侧 System（短按 / 长按） | PICO 主菜单 / 视角归中 |
-| 拿起指虎（触碰触摸板并移动） | 从光学手追或原装手柄切换至指虎 |
-| 放下指虎（松开触摸板并静止 1 秒） | 自动释放虚拟手柄，瞬切回 PICO 光学手追 |
+| 左手或右手 System（单击） | PICO 左菜单键（三横线） |
+| 左手或右手 System（双击） | PICO Home 键（短按） |
+| **左扳机 + 左触摸板** | PICO 左菜单键 |
+| **右扳机 + 右触摸板**（短按 / 长按） | PICO 主菜单 / 视角归中 |
+| 拿起指虎（触碰触摸板并移动，或按下任意按键） | 从光学手追或原装手柄切换至指虎 |
+| 放下指虎（松开触摸板并静止 1 秒） | 自动释放虚拟手柄切回 PICO 光学手追（仅在头显已开启手势追踪时生效） |
 
-### SteamVR 中（不限串流软件）
+### SteamVR 中
 
 | Valve Index 组合键 | 作用 |
 |---|---|
-| **左扳机 + 左触摸板**（单击） | PICO 左菜单键（打开 Virtual Desktop 等串流菜单） |
-| **左扳机 + 左触摸板**（双击） | 切换串流客户端 VR 画面 ⇄ PC 桌面 |
 | **右扳机 + 右触摸板**（短按） | 呼出 PICO 系统菜单，并用指虎射线直接操作 |
 | **右扳机 + 右触摸板**（长按 ≥ 0.7 秒） | PICO 视角归中（Recenter） |
-| **左摇杆按下 + 右摇杆按下**（`L3 + R3`） | 开关串流性能监控浮窗 |
+| **左扳机 + 左触摸板**（单击） | 触发 Virtual Desktop 长按左菜单键，并用指虎操控其面板 |
+| **左扳机 + 左触摸板**（双击） | 切换 Virtual Desktop 的 VR 画面 ⇄ PC 桌面 |
 | **左右同时 扳机 + 触摸板** | 立即退出客户端菜单的手柄接管 |
+| **左摇杆按下 + 右摇杆按下**（`L3 + R3`，需开启 `steamvr_overlay_pulse`） | 开关 Virtual Desktop 性能监控浮窗 |
 
 > [!NOTE]
-> 在 SteamVR 中开机每只指虎后，请轻触并完全松开一次触摸板，让观察驱动确认松开状态，之后放下静止 1 秒即可自动切回光学手追。
+> - 在 SteamVR 中开机每只指虎后，请轻触并完全松开一次触摸板，让观察驱动确认松开状态，之后放下静止 1 秒即可自动切回光学手追。
+> - 如需在 PICO 设置中配对原装手柄或查看原装手柄电量，请先放下或关闭指虎。
 
 ## 配置说明
 
@@ -118,19 +120,23 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install-pico-index-bridge.
 | 配置项 | 默认值 | 说明 |
 |---|---|---|
 | `token_hex` | *(自动同步)* | 与头显 `/data/adb/pico_index_bridge/token.txt` 一致的 64 位十六进制 HMAC-SHA256 密钥 |
-| `headset_ip` | `""` | 头显局域网 IP；留空自动广播发现 |
-| `headset_port` | `29755` | 头显端鉴权 UDP 端口 |
-| `status_port` | `29756` | 本机回环 HTTP 状态接口端口（`0` 关闭） |
-| `suppress_hand_tracking` | `false` | PICO 原生桌面虚拟手柄激活时是否停掉 `pvrtracking`（默认 `false` 可实现 1 秒瞬切且避免手追冷重启阻塞归中） |
-| `steamvr_suppress_hand_tracking` | `true` | SteamVR 游玩拿起指虎时暂停系统手追，放下 1 秒自动恢复 |
-| `auto_release_for_hand_tracking` | `true` | 放下指虎后自动释放虚拟手柄切回光学手追 |
+| `headset_ip` | `""` | 头显局域网 IP；留空自动进行多网卡局域网广播发现 |
+| `headset_port` | `29755` | 头显端鉴权 UDP 端口（须与头显 `bridge.conf` 一致） |
+| `status_port` | `29756` | 本机回环 HTTP 状态接口端口（供 `pib_gui.exe` 使用） |
+| `suppress_hand_tracking` | `false` | PICO 原生桌面虚拟手柄激活时是否停掉 `pvrtracking` |
+| `steamvr_suppress_hand_tracking` | `true` | SteamVR 游玩拿起指虎时暂停系统手追，放下后自动恢复 |
+| `steamvr_overlay_pulse` | `false` | 是否启用 SteamVR 下的 `L3 + R3` 性能浮窗快捷键（仅 Virtual Desktop，默认关闭以避免在 VD 中引入浮空原厂手柄） |
+| `auto_release_for_hand_tracking` | `true` | 头显开启手追时，放下指虎静止自动释放虚拟手柄切回裸手 |
 | `knuckles_putdown_sec` | `1.0` | 松开触摸板且静止多少秒后切换回手追 |
-| `enable_ble_power` | `true` | 通过 Windows 蓝牙控制 HTC 1.0 / Valve 2.0 基站开关 |
+| `default_main_hand_right` | `true` | 双指虎同时在线时的默认主手 |
+| `enable_ble_power` | `true` | 通过 Windows 蓝牙自动唤醒与休眠已管理的 HTC 1.0 / Valve 2.0 基站 |
 | `no_pose_grace_sec` | `60` | 丢失头显 6DoF 后的基站需求宽限时长（秒） |
 | `bs_sleep_grace_sec` | `180` | 所有 VR 需求结束后延迟多少秒休眠基站 |
-| `head_tracker_idle_off_sec` | `120` | 头戴 Tracker 空闲自动关机时长（秒） |
+| `head_tracker_idle_off_sec` | `120` | 头戴 Tracker 空闲自动关机时长（秒，`0` 关闭） |
+| `body_tracker_idle_off_sec` | `300` | 身体 Tracker 在 SteamVR 外的空闲自动关机时长（如充满电后，秒，`0` 关闭） |
 | `controller_idle_off_sec` | `300` | 指虎空闲自动关机时长（秒，`0` 关闭） |
-| `power_off_body_trackers_on_steamvr_exit` | `true` | 退出 SteamVR 后自动关闭白名单外的全身 Tracker |
+| `power_off_body_trackers_on_steamvr_exit` | `true` | 退出 SteamVR 后立即关闭全身 Tracker |
+| `auto_power_off_unknown_trackers_on_exit` | `true` | 配置了头戴 Tracker 时，将白名单外的定位器按身体 Tracker 自动关闭 |
 | `send_hz` | `120` | PC 向头显推送手柄数据的频率（30–250 Hz） |
 
 ## 架构概览

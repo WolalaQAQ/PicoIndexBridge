@@ -11,6 +11,8 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <vector>
 #endif
 
 namespace pib {
@@ -123,8 +125,7 @@ bool UdpBridge::SendRaw(const void* data, size_t len, bool allow_broadcast) {
         dst.sin_addr.s_addr = peer_addr_be_;
         dst.sin_port = peer_port_be_;
     } else if (allow_broadcast) {
-        dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
-        dst.sin_port = htons(target_port_);
+        return SendBroadcastRaw(data, len);
     } else {
         return false;
     }
@@ -144,17 +145,52 @@ bool UdpBridge::SendRaw(const void* data, size_t len, bool allow_broadcast) {
 bool UdpBridge::SendBroadcastRaw(const void* data, size_t len) {
 #ifdef _WIN32
     if (sock_ == ~0ull) return false;
-    sockaddr_in dst{};
-    dst.sin_family = AF_INET;
-    dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
-    dst.sin_port = htons(target_port_);
-    int sent = sendto(static_cast<SOCKET>(sock_),
+    const auto send_to_addr = [&](uint32_t addr_be) {
+        sockaddr_in dst{};
+        dst.sin_family = AF_INET;
+        dst.sin_addr.s_addr = addr_be;
+        dst.sin_port = htons(target_port_);
+        return sendto(static_cast<SOCKET>(sock_),
                       reinterpret_cast<const char*>(data),
                       static_cast<int>(len),
                       0,
                       reinterpret_cast<const sockaddr*>(&dst),
-                      sizeof(dst));
-    return sent == static_cast<int>(len);
+                      sizeof(dst)) == static_cast<int>(len);
+    };
+    bool any_sent = send_to_addr(htonl(INADDR_BROADCAST));
+    // Also send directed subnet broadcasts on each active IPv4 adapter so LAN
+    // discovery works on multi-NIC / VPN / WSL / Tailscale PCs.
+    ULONG buf_size = 16384;
+    std::vector<uint8_t> buf(buf_size);
+    const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG rc = GetAdaptersAddresses(AF_INET, flags, nullptr,
+                                    reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()), &buf_size);
+    if (rc == ERROR_BUFFER_OVERFLOW && buf_size > 0 && buf_size <= 1024 * 1024) {
+        buf.resize(buf_size);
+        rc = GetAdaptersAddresses(AF_INET, flags, nullptr,
+                                  reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()), &buf_size);
+    }
+    if (rc == NO_ERROR) {
+        std::vector<uint32_t> sent_addrs;
+        for (auto* ad = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()); ad; ad = ad->Next) {
+            if (ad->OperStatus != IfOperStatusUp || ad->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+            for (auto* ua = ad->FirstUnicastAddress; ua; ua = ua->Next) {
+                if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) continue;
+                if (ua->OnLinkPrefixLength == 0 || ua->OnLinkPrefixLength >= 32) continue;
+                const auto* sin = reinterpret_cast<const sockaddr_in*>(ua->Address.lpSockaddr);
+                const uint32_t ip_host = ntohl(sin->sin_addr.s_addr);
+                const uint32_t mask_host = ~0u << (32u - ua->OnLinkPrefixLength);
+                const uint32_t bcast_be = htonl(ip_host | ~mask_host);
+                if (bcast_be == htonl(INADDR_BROADCAST)) continue;
+                bool dup = false;
+                for (uint32_t prev : sent_addrs) if (prev == bcast_be) { dup = true; break; }
+                if (dup) continue;
+                sent_addrs.push_back(bcast_be);
+                any_sent |= send_to_addr(bcast_be);
+            }
+        }
+    }
+    return any_sent;
 #else
     (void)data; (void)len;
     return false;

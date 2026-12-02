@@ -122,7 +122,41 @@ void StatusApi::BleResult(size_t index, BaseStationPowerCommand cmd, bool ok) {
     std::lock_guard lock(ble_mutex_);
     auto& station = stations_[index];
     station.last_ok = ok;
-    if (ok) station.awake = cmd == BaseStationPowerCommand::Wake;
+    if (ok) {
+        station.awake = cmd == BaseStationPowerCommand::Wake;
+        station.last_sleep_ok = (cmd == BaseStationPowerCommand::Sleep)
+            ? std::chrono::steady_clock::now()
+            : std::chrono::steady_clock::time_point{};
+    }
+}
+
+void StatusApi::BleObserved(size_t index, ObservedBaseStationPower state) {
+    if (state == ObservedBaseStationPower::Unknown) return;
+    std::lock_guard lock(ble_mutex_);
+    if (index >= stations_.size()) return;
+    stations_[index].awake = (state == ObservedBaseStationPower::Awake);
+}
+
+void StatusApi::SyncOpticalBaseStations(const std::vector<uint32_t>& seen_ids, bool mark_all_asleep) {
+    if (seen_ids.empty() && !mark_all_asleep) return;
+    std::lock_guard lock(ble_mutex_);
+    if (mark_all_asleep) {
+        for (auto& station : stations_) {
+            if (station.config.managed) station.awake = false;
+        }
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    for (auto& station : stations_) {
+        if (station.last_sleep_ok != std::chrono::steady_clock::time_point{} &&
+            now - station.last_sleep_ok < std::chrono::seconds(15)) {
+            continue;
+        }
+        if (station.config.id != 0 &&
+            std::find(seen_ids.begin(), seen_ids.end(), station.config.id) != seen_ids.end()) {
+            station.awake = true;
+        }
+    }
 }
 
 std::string StatusApi::StatusJson() {
@@ -149,7 +183,8 @@ std::string StatusApi::StatusJson() {
         char id[9];
         std::snprintf(id, sizeof(id), "%08X", static_cast<unsigned>(station.config.id));
         stations_json.push_back({{"name", station.config.name}, {"id_hex", id}, {"managed", station.config.managed},
-                                 {"awake", station.awake}, {"last_ok", station.last_ok}});
+                                 {"awake", station.awake},
+                                 {"last_ok", station.last_ok.has_value() ? json(*station.last_ok) : json(nullptr)}});
     }
     const auto& s = snap->data;
     auto devices_json = json::array();

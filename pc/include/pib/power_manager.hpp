@@ -21,6 +21,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include "pib/ble_basestation.hpp"
 #include "pib/config.hpp"
 
 namespace pib {
@@ -55,6 +56,7 @@ struct ArbitrationInputs {
     bool phys_user_active = false;
     std::array<ArbitrationHand, 2> hands{};
     bool knuckles_streaming = false;
+    bool headset_hand_tracking_enabled = true;
 };
 
 class HandSwitchPolicy {
@@ -87,6 +89,7 @@ private:
         std::string serial;
         uint16_t intent_mask = 0;
         std::optional<uint64_t> pending_since_ms;
+        bool button_intent = false;
     };
     std::array<HandHistory, 2> hands_{};
     ControllerSource source_ = ControllerSource::None;
@@ -107,6 +110,7 @@ struct PowerDeviceSnapshot {
     bool any_button_or_motion = false;
     int battery_pct = -1; // Unknown until reported by the device
     bool controller_held = false;
+    bool optical_light_seen = false; // True when live lighthouse sweeps/optical tracking were recently received
 };
 
 struct PowerInputs {
@@ -119,6 +123,11 @@ struct PowerInputs {
     std::vector<PowerDeviceSnapshot> devices;
     bool knuckles_prewake_requested = false;
     bool hand_tracking_active = false;
+    bool manual_ble_wake = false;
+    bool manual_ble_sleep = false;
+    bool manual_ble_sleep_completed = false;
+    bool ble_power_available = true; // False when no managed stations or BLE power disabled
+    ObservedBaseStationPower observed_bs_power = ObservedBaseStationPower::Unknown;
 };
 
 struct PowerOffRequest {
@@ -145,6 +154,7 @@ public:
 
     void UpdateConfig(const BridgeConfig& cfg);
     PowerActions Evaluate(const PowerInputs& in);
+    void ReportPowerOffRejected(const std::string& serial, double now_sec);
 
     BaseStationState bs_state() const { return bs_state_; }
     double NoPoseSeconds(double now_sec) const;
@@ -155,10 +165,20 @@ private:
     bool IsKeepOnSerial(const std::string& serial) const;
     bool IsExplicitBodyTracker(const std::string& serial) const;
 
-    struct SleepSync {
-        double started_sec;
-        std::set<std::string> targets;
+    struct SleepTarget {
+        double next_retry_sec = 0.0;
+        double retry_sent_sec = 0.0;
         bool retry_sent = false;
+        int rejected = 0;
+    };
+    struct SleepSync {
+        std::map<std::string, SleepTarget> targets;
+        std::string_view reason = "bs_sleep_sync";
+    };
+    struct IdleOffState {
+        double last_sent_sec = -1e9;
+        int attempts = 0;
+        int rejected = 0;
     };
 
     BridgeConfig cfg_;
@@ -176,9 +196,18 @@ private:
     std::optional<SleepSync> sleep_sync_;
     std::string_view grace_reason_;
     std::map<std::string, double> controller_activity_sec_;
+    std::map<std::string, IdleOffState> controller_idle_off_state_;
+    std::map<std::string, double> tracker_activity_sec_;
+    std::map<std::string, IdleOffState> tracker_idle_off_state_;
+    std::map<std::string, double> last_charging_sec_;
+    std::set<std::string> post_charge_idle_serials_;
     std::map<std::string, bool> previous_wake_activity_;
     double last_wake_send_sec_ = -1e9;
-    bool   head_tracker_powered_off_for_sleep_ = false;
+    double last_sleep_send_sec_ = -1e9;
+    bool   manual_sleep_hold_ = false;
+    bool   manual_sleep_ble_pending_ = false;
+    std::optional<double> optical_light_since_sec_;
+    std::optional<double> pico_needs_lh_since_sec_;
 };
 
 } // namespace pib

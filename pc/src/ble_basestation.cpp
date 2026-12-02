@@ -62,6 +62,21 @@ uint8_t BuildValveV2PowerByte(BaseStationPowerCommand cmd) {
     }
 }
 
+ObservedBaseStationPower DecodeValveV2PowerByte(uint8_t value) {
+    switch (value) {
+        case 0x00:
+        case 0x02:
+            return ObservedBaseStationPower::Asleep;
+        case 0x01:
+        case 0x08:
+        case 0x09:
+        case 0x0B:
+            return ObservedBaseStationPower::Awake;
+        default:
+            return ObservedBaseStationPower::Unknown;
+    }
+}
+
 int IBaseStationBleController::SendCommandAll(const std::vector<BaseStationConfig>& stations,
                                               BaseStationPowerCommand cmd,
                                               std::vector<std::string>* logs) {
@@ -133,6 +148,10 @@ public:
         uint64_t mac_addr = 0;
         if (!ParseBluetoothMac(bs.mac, mac_addr)) {
             if (err) *err = "invalid Bluetooth MAC: " + bs.mac;
+            return false;
+        }
+        if (bs.version == BaseStationVersion::V1_HTC && cmd != BaseStationPowerCommand::Wake && bs.id == 0) {
+            if (err) *err = "HTC V1 sleep requires non-zero id_hex";
             return false;
         }
         try {
@@ -217,6 +236,72 @@ public:
         } catch (const std::exception& e) {
             if (err) *err = e.what();
             return false;
+        }
+    }
+
+    ObservedBaseStationPower QueryPowerState(const BaseStationConfig& bs,
+                                             std::string* err) override {
+        // HTC Base Station 1.0 (0xCB01) is write-only; never probe GATT on V1.
+        if (bs.version != BaseStationVersion::V2_VALVE) {
+            return ObservedBaseStationPower::Unknown;
+        }
+        uint64_t mac_addr = 0;
+        if (!ParseBluetoothMac(bs.mac, mac_addr)) {
+            if (err) *err = "invalid Bluetooth MAC: " + bs.mac;
+            return ObservedBaseStationPower::Unknown;
+        }
+        try {
+            auto dev = detail::OpenBleDevice(
+                [&](std::optional<BluetoothAddressType> type) {
+                    return type ? BluetoothLEDevice::FromBluetoothAddressAsync(mac_addr, *type).get()
+                                : BluetoothLEDevice::FromBluetoothAddressAsync(mac_addr).get();
+                },
+                [&] { return ScanForAddress(mac_addr); });
+            if (!dev) {
+                if (err) *err = "BLE device unavailable";
+                return ObservedBaseStationPower::Unknown;
+            }
+            auto svc = detail::DiscoverBleService([&] {
+                auto res = dev.GetGattServicesForUuidAsync(kValveV2ServiceUuid, BluetoothCacheMode::Uncached).get();
+                if (res.Status() == GattCommunicationStatus::Success && res.Services().Size() != 0) {
+                    return res.Services().GetAt(0);
+                }
+                return GattDeviceService{nullptr};
+            }, [] { std::this_thread::sleep_for(std::chrono::milliseconds(300)); });
+            if (!svc) {
+                dev.Close();
+                if (err) *err = "GATT V2 power service not found";
+                return ObservedBaseStationPower::Unknown;
+            }
+            auto chr_res = svc.GetCharacteristicsForUuidAsync(kValveV2PowerCharUuid, BluetoothCacheMode::Uncached).get();
+            if (chr_res.Status() != GattCommunicationStatus::Success || chr_res.Characteristics().Size() == 0) {
+                svc.Close();
+                dev.Close();
+                if (err) *err = "GATT V2 power characteristic not found";
+                return ObservedBaseStationPower::Unknown;
+            }
+            auto chr = chr_res.Characteristics().GetAt(0);
+            auto read_res = chr.ReadValueAsync(BluetoothCacheMode::Uncached).get();
+            ObservedBaseStationPower state = ObservedBaseStationPower::Unknown;
+            if (read_res.Status() == GattCommunicationStatus::Success && read_res.Value() && read_res.Value().Length() >= 1) {
+                auto reader = DataReader::FromBuffer(read_res.Value());
+                state = DecodeValveV2PowerByte(reader.ReadByte());
+            } else if (err) {
+                *err = "GATT V2 read failed (status=" + std::to_string(static_cast<int>(read_res.Status())) + ")";
+            }
+            svc.Close();
+            dev.Close();
+            return state;
+        } catch (const winrt::hresult_error& e) {
+            if (err) {
+                std::ostringstream oss;
+                oss << "WinRT HRESULT 0x" << std::hex << static_cast<uint32_t>(e.code().value);
+                *err = oss.str();
+            }
+            return ObservedBaseStationPower::Unknown;
+        } catch (const std::exception& e) {
+            if (err) *err = e.what();
+            return ObservedBaseStationPower::Unknown;
         }
     }
 };

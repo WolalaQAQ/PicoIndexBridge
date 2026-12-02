@@ -326,9 +326,21 @@ LighthouseFrame LighthouseHost::Poll() {
         pd.connected = live_connected;
         pd.charging = d.info.charging;
         pd.tracking_valid = live_connected && d.pose.valid;
+        pd.optical_light_seen = live_connected &&
+                                (d.pose.state == lh::TrackingState::Tracking || !d.pose.coverage.empty()) &&
+                                (snap.hostTime - d.pose.hostTime <= 0.5);
         pd.battery_pct = live_connected ? d.info.batteryPercent.value_or(-1) : -1;
         pd.is_controller = (d.info.role == lh::DeviceRole::Controller);
         pd.is_tracker = (d.info.role == lh::DeviceRole::Tracker);
+        if (live_connected && snap.hostTime - d.pose.hostTime <= 0.5) {
+            for (const auto& cov : d.pose.coverage) {
+                if (cov.base != 0 &&
+                    std::find(frame.observed_base_ids.begin(), frame.observed_base_ids.end(), cov.base) ==
+                        frame.observed_base_ids.end()) {
+                    frame.observed_base_ids.push_back(cov.base);
+                }
+            }
+        }
 
         Pose3 head_pose{
             Quat{d.pose.worldFromHead.orientation[0],
@@ -367,16 +379,18 @@ LighthouseFrame LighthouseHost::Poll() {
                     const bool fresh_filter = snap.hostTime - d.pose.filterTime <= 0.100;
                     cs.hand_switch = activity.UpdateHandSwitch(
                         cs, d.pose.filterTime, cs.optical_tracking_valid && fresh_filter);
-                    pd.controller_held = cs.hand_switch.trackpad_touched;
                 }
+                // Only actual capacitive touch / button / trigger / grip contact counts as held;
+                // bare optical motion (bit 0x1000+) must remain subject to post-unplug settle suppression.
+                pd.controller_held = cs.hand_switch.trackpad_touched || cs.thumbstick_touch ||
+                                     cs.a_touch || cs.b_touch || cs.trigger_touch || (cs.user_intent_mask & 0x0FFFu) != 0;
                 pd.any_button_or_motion = cs.user_intent_mask != 0;
             }
 
-            bool is_right = (d.info.controllerRole == "right_hand");
-            if (is_right) {
+            if (d.info.controllerRole == "right_hand") {
                 right_serial_ = d.info.serial;
                 frame.right = cs;
-            } else {
+            } else if (d.info.controllerRole == "left_hand" || !frame.left) {
                 left_serial_ = d.info.serial;
                 frame.left = cs;
             }
@@ -389,7 +403,9 @@ LighthouseFrame LighthouseHost::Poll() {
             ts.pose_host_sec = d.pose.hostTime;
             ts.world_from_head = head_pose;
             ts.ang_vel = av;
-            pd.any_button_or_motion = av.norm() > 0.15;
+            const bool tracker_optical = ts.tracking_valid && d.pose.state == lh::TrackingState::Tracking &&
+                                         snap.hostTime - d.pose.hostTime <= 0.100;
+            pd.any_button_or_motion = live_connected && !ts.charging && tracker_optical && av.norm() > 0.25;
             frame.trackers.push_back(ts);
         }
 

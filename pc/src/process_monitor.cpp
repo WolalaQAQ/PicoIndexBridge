@@ -47,12 +47,13 @@ bool VisitOpenableProcesses(const Visit& visit) {
     wchar_t path[32768];
     for (;;) {
         HANDLE next = nullptr;
-        const LONG status = next_process(current, PROCESS_QUERY_LIMITED_INFORMATION, 0, 0, &next);
+        const LONG status = next_process(current, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, 0, &next);
         if (current) CloseHandle(current);
         if (status != 0) return false;
         current = next;
 
         DWORD length = static_cast<DWORD>(sizeof(path) / sizeof(path[0]));
+        if (WaitForSingleObject(current, 0) != WAIT_TIMEOUT) continue;
         if (!QueryFullProcessImageNameW(current, 0, path, &length)) continue;
         const auto* slash = std::wcsrchr(path, L'\\');
         if (visit(slash ? slash + 1 : path)) {

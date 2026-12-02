@@ -21,15 +21,28 @@ if not exist "%NINJA_BIN%" set "NINJA_BIN=ninja"
 if not defined VCPKG_ROOT set "VCPKG_ROOT=%USERPROFILE%\.cache\openhouse-vcpkg"
 if not defined OPENHOUSE_DIR set "OPENHOUSE_DIR=%USERPROFILE%\Documents\openhouse"
 
+set "OPENVR_ARG="
+if defined PIB_OPENVR_DIR set "OPENVR_ARG=-DPIB_OPENVR_DIR=%PIB_OPENVR_DIR%"
+
 echo === Configuring PicoIndexBridge PC (MSVC x64 + OpenHouse liblh + WinRT BLE) ===
-"%CMAKE_BIN%" -S "%SCRIPT_DIR%." -B "%BUILD_DIR%" -G Ninja ^
-  -DCMAKE_MAKE_PROGRAM="%NINJA_BIN%" ^
-  -DCMAKE_BUILD_TYPE=Release ^
-  -DCMAKE_TOOLCHAIN_FILE="%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake" ^
-  -DVCPKG_TARGET_TRIPLET=x64-windows-static-avx2 ^
-  -DVCPKG_OVERLAY_TRIPLETS="%OPENHOUSE_DIR%\triplets" ^
-  -DPIB_OPENHOUSE_DIR="%OPENHOUSE_DIR%" ^
-  -DPIB_OPENVR_DIR="%PIB_OPENVR_DIR%"
+if defined OPENVR_ARG (
+  "%CMAKE_BIN%" -S "%SCRIPT_DIR%." -B "%BUILD_DIR%" -G Ninja ^
+    -DCMAKE_MAKE_PROGRAM="%NINJA_BIN%" ^
+    -DCMAKE_BUILD_TYPE=Release ^
+    -DCMAKE_TOOLCHAIN_FILE="%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake" ^
+    -DVCPKG_TARGET_TRIPLET=x64-windows-static-avx2 ^
+    -DVCPKG_OVERLAY_TRIPLETS="%OPENHOUSE_DIR%\triplets" ^
+    -DPIB_OPENHOUSE_DIR="%OPENHOUSE_DIR%" ^
+    "%OPENVR_ARG%"
+) else (
+  "%CMAKE_BIN%" -S "%SCRIPT_DIR%." -B "%BUILD_DIR%" -G Ninja ^
+    -DCMAKE_MAKE_PROGRAM="%NINJA_BIN%" ^
+    -DCMAKE_BUILD_TYPE=Release ^
+    -DCMAKE_TOOLCHAIN_FILE="%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake" ^
+    -DVCPKG_TARGET_TRIPLET=x64-windows-static-avx2 ^
+    -DVCPKG_OVERLAY_TRIPLETS="%OPENHOUSE_DIR%\triplets" ^
+    -DPIB_OPENHOUSE_DIR="%OPENHOUSE_DIR%"
+)
 if errorlevel 1 exit /b %errorlevel%
 
 echo === Building pib_daemon and pib_tests ===

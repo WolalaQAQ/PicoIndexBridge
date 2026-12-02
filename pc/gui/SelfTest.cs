@@ -93,13 +93,13 @@ internal static class SelfTest
             var headsetOffline = idle with { HmdReachable = false };
             (BridgeStatus? State, VisualStatus Health, LinkMode Mode, uint Color, string PreviewLabel)[] samples =
             [
-                (full, VisualStatus.From(full, true, false), LinkMode.Active, 0x22E568, "Active"),
-                (handoff, VisualStatus.From(handoff, true, false), LinkMode.Handoff, 0xA855F7, "SteamVR"),
-                (idle, VisualStatus.From(idle, true, false), LinkMode.Idle, 0x00D8FF, "Idle"),
-                (null, VisualStatus.From(null, false, true), LinkMode.Loading, 0xE2E8F0, "Loading"),
-                (headsetOffline, VisualStatus.From(headsetOffline, true, false), LinkMode.HeadsetOffline, 0xF59E0B, "Warning"),
-                (null, VisualStatus.From(null, false, false), LinkMode.Offline, 0xEF4444, "Offline"),
-                (null, VisualStatus.From(null, true, false), LinkMode.ApiUnavailable, 0xF59E0B, "")
+                (full, VisualStatus.From(full, true, false), LinkMode.Active, 0x6FA07A, "Active"),
+                (handoff, VisualStatus.From(handoff, true, false), LinkMode.Handoff, 0xA98BC6, "SteamVR"),
+                (idle, VisualStatus.From(idle, true, false), LinkMode.Idle, 0x8DA5BA, "Idle"),
+                (null, VisualStatus.From(null, false, true), LinkMode.Loading, 0xD6CFC3, "Loading"),
+                (headsetOffline, VisualStatus.From(headsetOffline, true, false), LinkMode.HeadsetOffline, 0xD9A05B, "Warning"),
+                (null, VisualStatus.From(null, false, false), LinkMode.Offline, 0xD96B5B, "Offline"),
+                (null, VisualStatus.From(null, true, false), LinkMode.ApiUnavailable, 0xD9A05B, "")
             ];
             var health = samples[0].Health;
             Require(health.Tooltip(full).Contains("左 88% 右 72%"), "status tooltip");
@@ -156,7 +156,7 @@ internal static class SelfTest
                     ((ItemsControl)window.FindName("Stations")).Items.Count == 2, "rendered device lists");
                 var root = (FrameworkElement)window.Content;
                 CheckLayout(root, window, 1000, true);
-                CheckCardDots(window, "Devices", Palette.Brush(0x94A3B8), Palette.Good, Palette.Good, Palette.Warn);
+                CheckCardDots(window, "Devices", Palette.Neutral, Palette.Good, Palette.Good, Palette.Warn);
                 CheckCardDots(window, "Stations", Palette.Good, Palette.Warn);
                 results.Add("PASS: 14 DIP badge and 11 DIP device / station lamps use the shared palette.");
                 var expander = (Expander)window.FindName("LogPanel");
@@ -164,19 +164,24 @@ internal static class SelfTest
                 Require(((TextBox)window.FindName("LogText")).Text.Contains("22:00:02") &&
                     ((Button)window.FindName("CopyButton")).IsEnabled, "expanded logs");
                 expander.IsExpanded = false;
-                CheckLayout(root, window, 520, false);
+                var narrow = CheckLayout(root, window, 520, false);
                 if (report is not null)
                 {
-                    var bitmap = CheckLayout(root, window, 1000, true);
-                    var png = new PngBitmapEncoder();
-                    png.Frames.Add(BitmapFrame.Create(bitmap));
-                    using var target = File.Create(Path.ChangeExtension(report, ".png"));
-                    png.Save(target);
+                    SavePng(narrow, Path.ChangeExtension(report, ".narrow.png"));
+                    SavePng(CheckLayout(root, window, 1000, true), Path.ChangeExtension(report, ".png"));
                 }
                 window.RenderStatus(null, VisualStatus.From(null, false, false));
                 window.SetControls(false, true, true, false);
                 Require(Label(window, "HealthText") == "守护进程未运行" &&
                     ((Button)window.FindName("StartButton")).Visibility == Visibility.Visible, "offline labels");
+
+                var uncalibrated = idle with { Align = idle.Align with { MountValid = false } };
+                window.RenderStatus(uncalibrated, VisualStatus.From(uncalibrated, true, false));
+                Require(Label(window, "HealthText") == "待标定", "uncalibrated badge");
+                CheckDot((Ellipse)window.FindName("HealthDot"), 14, Palette.Brush(Palette.Warning).Color);
+                window.RenderStatus(idle, VisualStatus.From(idle, true, false));
+                Require(Label(window, "HealthText") == "待机在线", "uncalibrated to idle badge update");
+                CheckDot((Ellipse)window.FindName("HealthDot"), 14, Palette.Brush(Palette.Idle).Color);
 
                 var svrState = handoff with { OpenVrActive = true, ObserverActive = true, HandSuppressed = true, FocusState = "app", SteamVrTakeover = "ClientMenu" };
                 window.RenderStatus(svrState, VisualStatus.From(svrState, true, false));
@@ -260,10 +265,7 @@ internal static class SelfTest
                         rootEl.UpdateLayout();
                         var bmp = new RenderTargetBitmap(660, 740, 96, 96, PixelFormats.Pbgra32);
                         bmp.Render(rootEl);
-                        var enc = new PngBitmapEncoder();
-                        enc.Frames.Add(BitmapFrame.Create(bmp));
-                        using var fs = File.Create(Path.ChangeExtension(report, ".settings.png"));
-                        enc.Save(fs);
+                        SavePng(bmp, Path.ChangeExtension(report, ".settings.png"));
                     }
                 }
                 finally { settings.Close(); L10n.ForceChinese = null; }
@@ -307,7 +309,7 @@ internal static class SelfTest
         using var preview = new Drawing.Bitmap(left + column * samples.Length, header + 2 * row * sizes.Length);
         using var canvas = Drawing.Graphics.FromImage(preview);
         using var font = new Drawing.Font("Segoe UI", 10, Drawing.GraphicsUnit.Pixel);
-        canvas.Clear(Drawing.Color.FromArgb(0x20, 0x24, 0x2C));
+        canvas.Clear(Drawing.Color.FromArgb(0x1A, 0x19, 0x17));
         canvas.InterpolationMode = Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
         int darkHeight = row * sizes.Length;
         canvas.FillRectangle(Drawing.Brushes.WhiteSmoke, 0, header + darkHeight, preview.Width, darkHeight);
@@ -380,6 +382,14 @@ internal static class SelfTest
         var bitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
         bitmap.Render(root);
         return bitmap;
+    }
+
+    private static void SavePng(BitmapSource bitmap, string path)
+    {
+        var png = new PngBitmapEncoder();
+        png.Frames.Add(BitmapFrame.Create(bitmap));
+        using var target = File.Create(path);
+        png.Save(target);
     }
 
     private static string Label(Window window, string name) => ((TextBlock)window.FindName(name)).Text;

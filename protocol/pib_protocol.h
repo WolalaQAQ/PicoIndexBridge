@@ -31,6 +31,8 @@ extern "C" {
 #define PIB_FLAG_USE_EXPLICIT_GRIP (1u << 2) /* Return grip_q/grip_p directly in GetPhyControllerTrackingDataGripPose */
 #define PIB_FLAG_MAIN_HAND_RIGHT   (1u << 3) /* Main laser pointer hand: 1=right, 0=left */
 #define PIB_FLAG_PREFER_VIRTUAL    (1u << 4) /* Virtual Knuckles own input even while physical PICO controllers are online */
+#define PIB_FLAG_SYSTEM_UI_ONLY    (1u << 5) /* Expose virtual controllers only while PICO system UI has focus */
+#define PIB_FLAG_HOME_KEY          (1u << 6) /* Deliver system_button Home virtual keys without connecting controllers */
 
 /* Exact PICO OS 5.13.7 pxrControllerInputData_ button bits (per hand; right shifted << 16) */
 #define PIB_BTN_AX         (1u << 0) /* Left: X, Right: A */
@@ -63,6 +65,9 @@ extern "C" {
 #define PIB_STATUS_PHYS_USER_ACTIVE  (1u << 7) /* Raw physical PICO button, trigger, grip or stick is active */
 #define PIB_STATUS_SYSTEM_UI_FOCUSED (1u << 8) /* Focused XR client is PICO system UI */
 #define PIB_STATUS_FOCUS_KNOWN       (1u << 9) /* Authoritative XR focus owner observed */
+#define PIB_STATUS_HAND_TRACKING_KNOWN   (1u << 10) /* Headset queried system hand-tracking setting */
+#define PIB_STATUS_HAND_TRACKING_ENABLED (1u << 11) /* PICO system hand tracking setting is enabled */
+#define PIB_STATUS_CAP_HOME_KEY          (1u << 12) /* Headset supports PIB_FLAG_HOME_KEY without PIB_FLAG_ACTIVE */
 
 #pragma pack(push, 1)
 

@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -116,10 +117,13 @@ unsigned physical_mask_locked() {
     return (g_state.phys_left() ? 1u : 0u) | (g_state.phys_right() ? 2u : 0u);
 }
 
+void wake_worker();
+
 void observe_physical_input_locked(const pxrControllerInputData_& raw, uint64_t now_ms) {
     if (!pib::DetectPhysicalUserInput(raw, physical_mask_locked())) return;
     g_phys_user_until_ms = now_ms + kPhysicalActivityHoldMs;
     g_state.YieldToPhysical(now_ms);
+    wake_worker();
 }
 
 // UDP socket & peer (PC daemon)
@@ -210,10 +214,40 @@ std::mutex g_vinput_mtx;
 FnPvrVirtualInputSendkey g_vinput_sendkey = nullptr;
 void* g_vinput_client = nullptr;
 
-// Tracking client (libtrackingclient.pxr.so) for HMD SLAM pose + controller SHM ring buffer
+// Tracking client (libtrackingclient.pxr.so) for HMD SLAM pose + controller SHM ring buffer + hand-tracking config
 FnGetHeadTrackingData              g_get_head_pose = nullptr;
 FnGetControllerTrackingDataBuffer  g_get_ctrl_buf = nullptr;
+FnGetHandTrackingEnabled           g_get_hand_tracking_enabled = nullptr;
 void* g_tracking_client = nullptr;
+uint64_t g_last_ht_query_ms = 0;
+
+// Worker wakeup fd for immediate focus-transition dispatch
+std::atomic<int> g_wake_fd{-1};
+
+void wake_worker() {
+    const int fd = g_wake_fd.load(std::memory_order_acquire);
+    if (fd >= 0) {
+        const uint64_t one = 1;
+        (void)write(fd, &one, sizeof(one));
+    }
+}
+
+void refresh_hand_tracking_enabled(uint64_t now_ms, bool force = false) {
+    if (!g_tracking_client || !g_get_hand_tracking_enabled) return;
+    if (!force && g_last_ht_query_ms != 0 && now_ms - g_last_ht_query_ms < 500ull) return;
+    g_last_ht_query_ms = now_ms;
+    int enabled = 0;
+    const bool ok = g_get_hand_tracking_enabled(g_tracking_client, &enabled) == 0;
+    uint32_t prev = g_status_flags.load(std::memory_order_relaxed);
+    uint32_t next;
+    do {
+        next = prev & ~(PIB_STATUS_HAND_TRACKING_KNOWN | PIB_STATUS_HAND_TRACKING_ENABLED);
+        if (ok) {
+            next |= PIB_STATUS_HAND_TRACKING_KNOWN;
+            if (enabled != 0) next |= PIB_STATUS_HAND_TRACKING_ENABLED;
+        }
+    } while (!g_status_flags.compare_exchange_weak(prev, next, std::memory_order_relaxed));
+}
 
 // Shared-memory controller pose ring buffer (mControllerTrackingDataBuffer, type=3 ashmem),
 // owned and written exclusively by worker_thread.
@@ -225,6 +259,7 @@ uint64_t g_last_pose_mailbox_try_ms = 0;
 bool g_pose_mailbox_ready = false;
 uint64_t g_last_frame_rx_ms = 0;
 bool     g_shm_hand_published[2] = {false, false};
+std::mutex g_pose_writer_mtx;
 pib::LivePoseWriter g_live_pose_writer;
 uint32_t g_last_pose_active_mask = 0;
 uint32_t g_last_pose_phys_mask = 0;
@@ -357,6 +392,12 @@ int proxy_GetPhyControllerTrackingData(int hand, int64_t predict_ns, pxrTracking
         if (g_state.FillTrackingData(hand, out, now_ms)) {
             return 0;
         }
+        if (g_state.IsVirtualHandActive(hand, now_ms)) {
+            std::memset(out, 0, sizeof(*out));
+            out->local.qw = 1.0f;
+            out->global.qw = 1.0f;
+            return 0; // Active virtual hand is untracked (status=0); never leak hidden physical pose.
+        }
     }
     return g_orig_GetTrackingData ? g_orig_GetTrackingData(hand, predict_ns, out, head_sensor) : -1;
 }
@@ -367,6 +408,9 @@ int proxy_GetPhyControllerTrackingDataGripPose(int hand, pxrPosef_* in_raw, pxrP
         std::lock_guard<std::mutex> lk(g_state_mtx);
         if (g_state.FillExplicitGripPose(hand, out_grip, now_ms)) {
             return 0;
+        }
+        if (g_state.IsVirtualHandActive(hand, now_ms) && !g_state.IsVirtualHandTracked(hand, now_ms)) {
+            return 5; // Active virtual hand is untracked; never leak hidden physical grip pose.
         }
     }
     return g_orig_GetGripPose ? g_orig_GetGripPose(hand, in_raw, out_grip) : 5;
@@ -676,6 +720,7 @@ void publish_controller_poses(uint64_t now_ms) {
         pose.pose_qtimer_ns = qtimer_ns;
     }
     if (g_tracking_service_publishes) {
+        std::lock_guard<std::mutex> plk(g_pose_writer_mtx);
         if (!g_pose_mailbox_ready && (!g_last_pose_mailbox_try_ms ||
                 now_ms - g_last_pose_mailbox_try_ms >= 1000)) {
             const bool first = g_last_pose_mailbox_try_ms == 0;
@@ -726,6 +771,7 @@ void init_tracking_client() {
     FnTrackingCreateClient create_fn = nullptr;
     FnGetHeadTrackingData head_fn = nullptr;
     FnGetControllerTrackingDataBuffer ctrl_buf_fn = nullptr;
+    FnGetHandTrackingEnabled ht_enabled_fn = nullptr;
     void* xlib = xdl_open("libtrackingclient.pxr.so", XDL_DEFAULT);
     if (xlib) {
         create_fn = reinterpret_cast<FnTrackingCreateClient>(xdl_find_sym(xlib, "CreateClient"));
@@ -736,6 +782,8 @@ void init_tracking_client() {
         }
         ctrl_buf_fn = reinterpret_cast<FnGetControllerTrackingDataBuffer>(
             xdl_find_sym(xlib, "GetControllerTrackingDataBuffer"));
+        ht_enabled_fn = reinterpret_cast<FnGetHandTrackingEnabled>(
+            xdl_find_sym(xlib, "GetHandTrackingEnabled"));
         xdl_close(xlib);
     } else {
         void* lib = dlopen("libtrackingclient.pxr.so", RTLD_LAZY);
@@ -748,6 +796,8 @@ void init_tracking_client() {
             }
             ctrl_buf_fn = reinterpret_cast<FnGetControllerTrackingDataBuffer>(
                 dlsym(lib, "GetControllerTrackingDataBuffer"));
+            ht_enabled_fn = reinterpret_cast<FnGetHandTrackingEnabled>(
+                dlsym(lib, "GetHandTrackingEnabled"));
         } else {
             LOGW("open libtrackingclient.pxr.so failed: %s", dlerror());
         }
@@ -758,10 +808,14 @@ void init_tracking_client() {
             g_tracking_client = client;
             g_get_head_pose = head_fn;
             g_get_ctrl_buf = ctrl_buf_fn;
+            g_get_hand_tracking_enabled = ht_enabled_fn;
             g_status_flags.fetch_or(PIB_STATUS_TRACKING_OK);
-            LOGI("libtrackingclient ready (client=%p, GetHeadTrackingData=%p, GetControllerTrackingDataBuffer=%p)",
-                 client, reinterpret_cast<void*>(head_fn), reinterpret_cast<void*>(ctrl_buf_fn));
-            try_attach_controller_shm(now_boottime_ms());
+            const uint64_t now_ms = now_boottime_ms();
+            refresh_hand_tracking_enabled(now_ms, true);
+            LOGI("libtrackingclient ready (client=%p, GetHeadTrackingData=%p, GetControllerTrackingDataBuffer=%p, GetHandTrackingEnabled=%p, status=0x%x)",
+                 client, reinterpret_cast<void*>(head_fn), reinterpret_cast<void*>(ctrl_buf_fn),
+                 reinterpret_cast<void*>(ht_enabled_fn), g_status_flags.load(std::memory_order_relaxed));
+            try_attach_controller_shm(now_ms);
         }
     }
 }
@@ -810,18 +864,37 @@ SendMessageFn g_orig_send_message = nullptr;
 
 // 5.13.7: runtime +0x69a80 passes the focus owner in x2 and its state in w3.
 void proxy_send_message(const char* action, int code, const char* value1, int state, const char* value3) {
+    bool focus_changed = false;
     bool entering_system_ui = false;
     {
+        // Canonical lock order: g_focus_mutex -> g_state_mtx -> g_pose_writer_mtx.
         std::lock_guard<std::mutex> lock(g_focus_mutex);
         const bool was_system_ui = g_focus_tracker.system_ui_focused();
         if (g_focus_tracker.ObserveAppStateChange(action, value1, state)) {
-            entering_system_ui = !was_system_ui && g_focus_tracker.system_ui_focused();
-            LOGI("XR focus: owner=%s system_ui=%d", g_focus_tracker.focus_known() ?
-                 g_focus_tracker.focused_pkg() : "(unknown)", g_focus_tracker.system_ui_focused());
+            focus_changed = true;
+            const bool focus_known = g_focus_tracker.focus_known();
+            const bool system_ui = g_focus_tracker.system_ui_focused();
+            entering_system_ui = !was_system_ui && system_ui;
+            const bool leaving_system_ui = was_system_ui && !system_ui;
+            LOGI("XR focus: owner=%s system_ui=%d", focus_known ?
+                 g_focus_tracker.focused_pkg() : "(unknown)", system_ui ? 1 : 0);
+
+            std::lock_guard<std::mutex> lk(g_state_mtx);
+            g_state.SetFocusState(focus_known, system_ui);
+            if (leaving_system_ui && !g_state.IsAnyVirtualActive(now_boottime_ms())) {
+                std::lock_guard<std::mutex> plk(g_pose_writer_mtx);
+                if (g_pose_mailbox_ready) {
+                    pib::PibLivePoseShm empty{};
+                    g_live_pose_writer.Publish(empty);
+                }
+            }
         }
     }
+    if (focus_changed) {
+        if (entering_system_ui) g_reassert_active_input.store(true);
+        wake_worker();
+    }
     g_orig_send_message(action, code, value1, state, value3);
-    if (entering_system_ui) g_reassert_active_input.store(true);
 }
 
 void send_hmd_pose_to_pc(const struct sockaddr_in& peer, uint64_t now_ms) {
@@ -938,7 +1011,7 @@ void* worker_thread(void*) {
         xdl_close(im);
         return nullptr;
     }
-    g_status_flags.fetch_or(PIB_STATUS_HOOK_READY);
+    g_status_flags.fetch_or(PIB_STATUS_HOOK_READY | PIB_STATUS_CAP_HOME_KEY);
     void* notification = xdl_open("libpxrnotification.pxr.so", XDL_DEFAULT);
     if (!notification || !install_hook(notification, "sendMessage", reinterpret_cast<void*>(proxy_send_message),
                                        reinterpret_cast<void**>(&g_orig_send_message))) {
@@ -971,6 +1044,7 @@ void* worker_thread(void*) {
     }
 
     g_companion_fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    g_wake_fd.store(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC), std::memory_order_release);
     LOGI("PicoIndexBridge hook ready on UDP :%u (status=0x%x)",
          (unsigned)g_udp_port, g_status_flags.load());
 
@@ -990,20 +1064,32 @@ void* worker_thread(void*) {
             }
         }
 
-        struct pollfd pfd {};
-        pfd.fd = g_udp_fd;
-        pfd.events = POLLIN;
+        struct pollfd pfds[2] {};
+        pfds[0].fd = g_udp_fd;
+        pfds[0].events = POLLIN;
+        nfds_t nfds = 1;
+        const int wake_fd = g_wake_fd.load(std::memory_order_relaxed);
+        if (wake_fd >= 0) {
+            pfds[1].fd = wake_fd;
+            pfds[1].events = POLLIN;
+            nfds = 2;
+        }
         uint64_t wait_ns = peer_recent ? 10'000'000 : 50'000'000;
         if (peer_recent) {
             const uint64_t before_poll = now_boottime_ns();
             wait_ns = std::min(wait_ns, next_hmd_tx_ns - std::min(before_poll, next_hmd_tx_ns));
         }
         const timespec timeout{0, static_cast<long>(wait_ns)};
-        int rc = ppoll(&pfd, 1, &timeout, nullptr);
+        int rc = ppoll(pfds, nfds, &timeout, nullptr);
         now = now_boottime_ms();
 
+        if (rc > 0 && nfds == 2 && (pfds[1].revents & POLLIN)) {
+            uint64_t drained = 0;
+            while (read(wake_fd, &drained, sizeof(drained)) > 0) {}
+        }
+
         bool got_ctrl_frame = false;
-        if (rc > 0 && (pfd.revents & POLLIN)) {
+        if (rc > 0 && (pfds[0].revents & POLLIN)) {
             uint8_t buf[1024];
             for (int burst = 0; burst < 16; ++burst) {
                 struct sockaddr_in sender {};
@@ -1025,6 +1111,7 @@ void* worker_thread(void*) {
                 }
 
                 if (hdr.type == PIB_MSG_DISCOVER && (size_t)n == sizeof(PibDiscoverPacket)) {
+                    refresh_hand_tracking_enabled(now, true);
                     next_hmd_tx_ns = now_boottime_ns() + kHmdPeriodNs;
                     send_hmd_pose_to_pc(sender, now);
                 } else if (hdr.type == PIB_MSG_CONTROLLER_FRAME && (size_t)n == sizeof(PibControllerFramePacket)) {
@@ -1039,7 +1126,7 @@ void* worker_thread(void*) {
                         std::lock_guard<std::mutex> lk(g_state_mtx);
                         g_state.UpdatePhysicalState(pl, pr);
                         if ((pl || pr) && recv_boot_ms < g_phys_user_until_ms) {
-                            frame.flags &= ~(PIB_FLAG_ACTIVE | PIB_FLAG_SUPPRESS_HAND);
+                            frame.flags &= ~(PIB_FLAG_ACTIVE | PIB_FLAG_HOME_KEY | PIB_FLAG_SUPPRESS_HAND);
                         }
                         tr = g_state.ApplyFrame(frame, recv_boot_ms, recv_mono_ns, diff_home);
                     }
@@ -1095,6 +1182,7 @@ void* worker_thread(void*) {
         }
 
         // Keep HMD feedback at ~90 Hz independently of controller packet arrivals.
+        if (peer_recent) refresh_hand_tracking_enabled(now);
         const uint64_t hmd_now_ns = now_boottime_ns();
         if (peer_recent && hmd_now_ns >= next_hmd_tx_ns) {
             if (next_hmd_tx_ns == 0) next_hmd_tx_ns = hmd_now_ns;

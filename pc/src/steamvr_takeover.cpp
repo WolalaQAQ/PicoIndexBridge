@@ -34,8 +34,7 @@ PibControllerHand SteamVrHandForDirective(const SteamVrTakeoverDirective& d, Pib
         return mapped;
     }
     PibControllerHand hand{};
-    hand.connected = mapped.connected || d.mode == Mode::OverlayPulse ||
-        (!right && d.mode == Mode::MenuPulse) || (right && d.mode == Mode::HomeHold);
+    hand.connected = (d.mode == Mode::OverlayPulse) || (!right && d.mode == Mode::MenuPulse);
     hand.battery_level = mapped.battery_level;
     hand.battery_pct_flags = mapped.battery_pct_flags;
     hand.pose_q[3] = hand.grip_q[3] = 1;
@@ -155,7 +154,7 @@ SteamVrTakeoverDirective SteamVrTakeoverController::Evaluate(const SteamVrTakeov
         }
     } else if (mode_ == Mode::Idle) {
         if (system_ui && any && !manual_exit_ms_) open_pico(false);
-        else if (sticks_edge) enter(Mode::OverlayPulse);
+        else if (sticks_edge && in.enable_overlay_pulse) enter(Mode::OverlayPulse);
         else if (left_edge) enter(Mode::MenuPulse);
         else if (home_edge) enter(Mode::HomeHold);
     }
@@ -222,9 +221,9 @@ SteamVrTakeoverDirective SteamVrTakeoverController::Evaluate(const SteamVrTakeov
         break;
     }
     case Mode::HomeHold:
-        if (!release_since_ && chord[1] && system_ui) open_pico(false);
+        if (system_ui && any) open_pico(false);
         else if (!release_since_ && !chord[1]) {
-            if (short_home) open_pico(false);
+            if (short_home && !in.focus_known) open_pico(false);
             else release_since_ = now;
         } else if (release_since_ && now - *release_since_ >= 80) enter(Mode::Idle);
         else d.force_right_home = !release_since_;
@@ -235,7 +234,7 @@ SteamVrTakeoverDirective SteamVrTakeoverController::Evaluate(const SteamVrTakeov
     d.mode = mode_;
     const std::array hands{ToArbitrationHand(in.left), ToArbitrationHand(in.right)};
     const auto putdown_ms = in.knuckles_putdown_sec * 1000;
-    if (!in.steamvr_suppress_hand_tracking_cfg || !any) {
+    if (!in.steamvr_suppress_hand_tracking_cfg || !in.headset_hand_tracking_enabled || !any) {
         steamvr_hand_policy_ = {};
         steamvr_suppress_active_ = false;
     } else if (mode_ == Mode::Idle || mode_ == Mode::ClientMenu) {
@@ -247,16 +246,22 @@ SteamVrTakeoverDirective SteamVrTakeoverController::Evaluate(const SteamVrTakeov
     if (mode_ == Mode::Idle) return d;
     d.reason = TakeoverModeName(mode_);
     d.stream_active = true;
+    if (mode_ == Mode::HomeHold) {
+        d.home_key_only = true;
+        d.neutral_buttons = !d.force_right_home;
+        return d;
+    }
     if (mode_ != Mode::ClientMenu && mode_ != Mode::PicoMenu) {
         d.neutral_buttons = !d.force_l3_r3 && !d.force_left_menu && !d.force_right_home;
         return d;
     }
     // The mapper additionally gates each pose on alignment and device tracking.
     d.pose_valid = d.pass_through_inputs = true;
-    if (mode_ == Mode::ClientMenu) d.suppress_hand |= in.suppress_hand_tracking_cfg && any;
-    d.stream_active = any;
+    if (mode_ == Mode::PicoMenu) d.system_ui_only = in.focus_known || saw_system_ui_focus_;
+    if (mode_ == Mode::ClientMenu) d.suppress_hand |= in.suppress_hand_tracking_cfg && in.headset_hand_tracking_enabled && any;
+    d.stream_active = any && in.alignment_locked;
     d.neutral_buttons = release_since_.has_value();
-    if (mode_ == Mode::ClientMenu && in.auto_release_for_hand_tracking_cfg) {
+    if (mode_ == Mode::ClientMenu && in.auto_release_for_hand_tracking_cfg && in.headset_hand_tracking_enabled) {
         if (home_edge || left_edge || sticks_edge) hand_policy_ = {};
         else if (hand_policy_.Evaluate(now, hands, putdown_ms) == ControllerSource::Hand) {
             d.stream_active = false;

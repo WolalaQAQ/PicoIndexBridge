@@ -64,6 +64,8 @@ public:
     // Called by the BLE worker only.
     void BleLog(std::string line);
     void BleResult(size_t index, BaseStationPowerCommand cmd, bool ok);
+    void BleObserved(size_t index, ObservedBaseStationPower state);
+    void SyncOpticalBaseStations(const std::vector<uint32_t>& seen_ids, bool mark_all_asleep);
 
 private:
     struct LogEntry {
@@ -78,7 +80,8 @@ private:
     struct Station {
         BaseStationConfig config;
         bool awake = false;
-        bool last_ok = false;
+        std::optional<bool> last_ok;
+        std::chrono::steady_clock::time_point last_sleep_ok{};
     };
 
     static void Append(LogRing& ring, std::string line);

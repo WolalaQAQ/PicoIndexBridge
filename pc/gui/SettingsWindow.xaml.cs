@@ -15,8 +15,10 @@ public partial class SettingsWindow : Window
     private readonly bool daemonRunning;
 
     internal bool Saved { get; private set; }
+    internal bool ConfigChanged { get; private set; }
     internal bool StatusPortChanged { get; private set; }
     internal int NewStatusPort { get; private set; }
+    private EditableConfig initialConfig = new();
     private int initialStatusPort;
 
     public SettingsWindow(string configPath, string appDirectory, string? exePath, bool daemonRunning)
@@ -45,6 +47,7 @@ public partial class SettingsWindow : Window
     internal void ApplyLanguage()
     {
         Title = L10n.T("PicoIndexBridge · 设置", "PicoIndexBridge · Settings");
+        SettingsHeader.Text = L10n.T("设置", "Settings");
         GeneralTitle.Text = L10n.T("常规与连接", "General & Connection");
         StartWithWindowsBox.Content = L10n.T("随 Windows 自动启动", "Start with Windows");
         HeadsetIpLabel.Text = L10n.T("头显 IP 地址", "Headset IP");
@@ -67,6 +70,12 @@ public partial class SettingsWindow : Window
             "Usually keep OFF: virtual controllers suppress hand gestures natively and keep recenter instant.");
         AutoReleaseBox.Content = L10n.T("放下指虎静止后自动切回裸手", "Auto-release to optical hands when Knuckles are set down");
         MainHandRightBox.Content = L10n.T("默认主手为右手", "Default primary pointer hand: Right");
+        SteamvrOverlayPulseBox.Content = L10n.T(
+            "启用 SteamVR 双摇杆 (L3+R3) 性能浮窗快捷键",
+            "Enable L3+R3 performance overlay shortcut in SteamVR");
+        SteamvrOverlayPulseHint.Text = L10n.T(
+            "仅 Virtual Desktop 使用；开启后按 L3+R3 可能会触发浮空原厂手柄。",
+            "Virtual Desktop only; enabling may spawn ghost PICO controllers when L3+R3 is pressed.");
         PutdownLabel.Text = L10n.T("放下静止判定时长（秒）", "Put-down dwell (seconds)");
 
         PowerTitle.Text = L10n.T("基站与电源管理", "Base Stations & Power");
@@ -75,7 +84,8 @@ public partial class SettingsWindow : Window
         UnknownOffBox.Content = L10n.T("退出时自动关闭未在白名单的定位器", "Power off unknown trackers on exit");
         NoPoseGraceLabel.Text = L10n.T("摘下头显宽限（秒）", "Headset no-pose grace (s)");
         BsGraceLabel.Text = L10n.T("基站休眠倒计时（秒）", "Base station sleep grace (s)");
-        HeadOffLabel.Text = L10n.T("头戴 Tracker 空闲关机（秒）", "Head tracker idle off (s)");
+        HeadOffLabel.Text = L10n.T("头戴 Tracker 空闲关机（秒，0=关闭）", "Head tracker idle off (s, 0=off)");
+        BodyOffIdleLabel.Text = L10n.T("身体 Tracker 空闲关机（秒，0=关闭）", "Body tracker idle off (s, 0=off)");
         CtrlOffLabel.Text = L10n.T("指虎空闲关机（秒，0=关闭）", "Controller idle off (s, 0=off)");
 
         OpenJsonButton.Content = L10n.T("高级 JSON", "Raw JSON");
@@ -98,15 +108,20 @@ public partial class SettingsWindow : Window
             cfg = new EditableConfig();
             ShowValidation(L10n.T($"读取配置失败，已加载默认值：{e.Message}", $"Failed to read config, loaded defaults: {e.Message}"));
         }
+        initialConfig = cfg;
         initialStatusPort = cfg.StatusPort;
 
         HeadsetIpBox.Text = cfg.HeadsetIp;
         HeadsetPortBox.Text = cfg.HeadsetPort.ToString(CultureInfo.InvariantCulture);
+        HeadsetPortBox.ToolTip = L10n.T(
+            "须与头显 /data/adb/modules/pico_index_bridge/config/bridge.conf 中 udp_port 一致。",
+            "Must match udp_port in headset /data/adb/modules/pico_index_bridge/config/bridge.conf.");
         StatusPortBox.Text = cfg.StatusPort.ToString(CultureInfo.InvariantCulture);
         TokenBox.Text = cfg.TokenHex;
         SendHzBox.Text = cfg.SendHz.ToString(CultureInfo.InvariantCulture);
 
         SteamvrSuppressBox.IsChecked = cfg.SteamvrSuppressHandTracking;
+        SteamvrOverlayPulseBox.IsChecked = cfg.SteamvrOverlayPulse;
         NativeSuppressBox.IsChecked = cfg.SuppressHandTracking;
         AutoReleaseBox.IsChecked = cfg.AutoReleaseForHandTracking;
         MainHandRightBox.IsChecked = cfg.DefaultMainHandRight;
@@ -118,6 +133,7 @@ public partial class SettingsWindow : Window
         NoPoseGraceBox.Text = cfg.NoPoseGraceSec.ToString(CultureInfo.InvariantCulture);
         BsGraceBox.Text = cfg.BsSleepGraceSec.ToString(CultureInfo.InvariantCulture);
         HeadOffBox.Text = cfg.HeadTrackerIdleOffSec.ToString(CultureInfo.InvariantCulture);
+        BodyOffIdleBox.Text = cfg.BodyTrackerIdleOffSec.ToString(CultureInfo.InvariantCulture);
         CtrlOffBox.Text = cfg.ControllerIdleOffSec.ToString(CultureInfo.InvariantCulture);
     }
 
@@ -131,12 +147,15 @@ public partial class SettingsWindow : Window
             !TryInt(NoPoseGraceBox.Text, out int noPose) ||
             !TryInt(BsGraceBox.Text, out int bsGrace) ||
             !TryInt(HeadOffBox.Text, out int headOff) ||
+            !TryInt(BodyOffIdleBox.Text, out int bodyOffIdle) ||
             !TryInt(CtrlOffBox.Text, out int ctrlOff))
         {
             error = L10n.T("端口、频率与超时时间必须为有效整数。", "Ports, send rate, and timeouts must be valid integers.");
             return false;
         }
-        if (!double.TryParse(PutdownBox.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double putdown))
+        var putdownText = PutdownBox.Text.Trim();
+        if (!double.TryParse(putdownText, NumberStyles.Float, CultureInfo.InvariantCulture, out double putdown) &&
+            !double.TryParse(putdownText, NumberStyles.Float, CultureInfo.CurrentCulture, out putdown))
         {
             error = L10n.T("放下静止判定时长必须为有效数字。", "Put-down dwell must be a valid number.");
             return false;
@@ -148,6 +167,7 @@ public partial class SettingsWindow : Window
         cfg.TokenHex = TokenBox.Text.Trim();
         cfg.SendHz = sendHz;
         cfg.SteamvrSuppressHandTracking = SteamvrSuppressBox.IsChecked == true;
+        cfg.SteamvrOverlayPulse = SteamvrOverlayPulseBox.IsChecked == true;
         cfg.SuppressHandTracking = NativeSuppressBox.IsChecked == true;
         cfg.AutoReleaseForHandTracking = AutoReleaseBox.IsChecked == true;
         cfg.DefaultMainHandRight = MainHandRightBox.IsChecked == true;
@@ -158,6 +178,7 @@ public partial class SettingsWindow : Window
         cfg.NoPoseGraceSec = noPose;
         cfg.BsSleepGraceSec = bsGrace;
         cfg.HeadTrackerIdleOffSec = headOff;
+        cfg.BodyTrackerIdleOffSec = bodyOffIdle;
         cfg.ControllerIdleOffSec = ctrlOff;
 
         if (ConfigEditor.Validate(cfg) is { } validationError)
@@ -186,10 +207,12 @@ public partial class SettingsWindow : Window
         }
         try
         {
-            ConfigEditor.Save(configPath, cfg);
+            bool changed = !cfg.ValueEquals(initialConfig) || !File.Exists(configPath);
+            if (changed) ConfigEditor.Save(configPath, cfg);
             if (!string.IsNullOrWhiteSpace(exePath))
                 StartupRegistration.SetEnabled(exePath, StartWithWindowsBox.IsChecked == true);
             Saved = true;
+            ConfigChanged = changed;
             NewStatusPort = cfg.StatusPort;
             StatusPortChanged = cfg.StatusPort != initialStatusPort;
             DialogResult = true;
@@ -212,6 +235,9 @@ public partial class SettingsWindow : Window
         try
         {
             DaemonFiles.OpenInShell(File.Exists(configPath) ? configPath : appDirectory);
+            // Close the modal so saving stale GUI values cannot overwrite manual JSON edits.
+            DialogResult = false;
+            Close();
         }
         catch (Exception ex)
         {

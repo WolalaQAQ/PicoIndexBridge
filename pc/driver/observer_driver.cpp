@@ -2,6 +2,7 @@
 #include "input_capture.hpp"
 #include <windows.h>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 
 namespace {
@@ -15,13 +16,17 @@ class Observer final : public vr::IServerTrackedDeviceProvider {
     Device devices_[vr::k_unMaxTrackedDeviceCount]{};
     vr::IVRProperties* properties_ = nullptr;
     vr::IVRServerDriverHost* host_ = nullptr;
+    vr::IVRDriverLog* log_ = nullptr;
     HANDLE mapping_ = nullptr;
     PibSteamVrInputSnapshot* shared_ = nullptr;
     pib::InputCapture capture_;
     pib::HandPreference preference_;
+    pib::PoseObserver pose_observer_;
+    pib::StaleControllerCleaner stale_cleaner_;
     std::chrono::steady_clock::time_point next_frame_{};
     uint64_t next_refresh_ = 0;
     bool any_previous_ = false;
+    bool pose_hooked_ = false;
 
     Device Identify(unsigned index) const {
         Device d;
@@ -41,18 +46,21 @@ public:
     vr::EVRInitError Init(vr::IVRDriverContext* context) override {
         properties_ = static_cast<vr::IVRProperties*>(context->GetGenericInterface(vr::IVRProperties_Version));
         host_ = static_cast<vr::IVRServerDriverHost*>(context->GetGenericInterface(vr::IVRServerDriverHost_Version));
-        auto log = static_cast<vr::IVRDriverLog*>(context->GetGenericInterface(vr::IVRDriverLog_Version));
-        if (!properties_ || !host_ || !log) return vr::VRInitError_Init_InterfaceNotFound;
+        log_ = static_cast<vr::IVRDriverLog*>(context->GetGenericInterface(vr::IVRDriverLog_Version));
+        if (!properties_ || !host_ || !log_) return vr::VRInitError_Init_InterfaceNotFound;
         mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
                                       sizeof(*shared_), PIB_SVR_INPUT_SECTION);
         if (!mapping_) return vr::VRInitError_Driver_Failed;
         shared_ = static_cast<PibSteamVrInputSnapshot*>(MapViewOfFile(mapping_, FILE_MAP_WRITE, 0, 0, sizeof(*shared_)));
         if (!shared_ || !capture_.Start(context)) {
-            log->Log("PIB observer: shared memory or driver input unavailable");
+            log_->Log("PIB observer: shared memory or driver input unavailable");
             Cleanup();
             return vr::VRInitError_Driver_Failed;
         }
-        log->Log("PIB observer: capturing controller components");
+        pose_hooked_ = pose_observer_.Start(context);
+        log_->Log(pose_hooked_
+            ? "PIB observer: capturing controller components (stale controller cleanup active)"
+            : "PIB observer: capturing controller components (pose hook unavailable)");
         return vr::VRInitError_None;
     }
     void RunFrame() override {
@@ -88,11 +96,43 @@ public:
         pib::WriteSteamVrSnapshot(*shared_, snap);
         const bool any = snap.controller_count != 0;
         if (refresh || any != any_previous_) preference_.Update(*properties_, any);
+        if (pose_hooked_) {
+            uint64_t knuckles_last_update_ms = 0;
+            for (unsigned i = 0; i < snap.controller_count; ++i) {
+                pib::StaleControllerCleaner::ObservedPose kobs{};
+                if (pose_observer_.Lookup(snap.controllers[i].tracked_device_index, kobs) &&
+                    kobs.last_update_ms > knuckles_last_update_ms) {
+                    knuckles_last_update_ms = kobs.last_update_ms;
+                }
+            }
+            stale_cleaner_.Update(*properties_, poses, any, knuckles_last_update_ms, now, host_,
+                [](void* ctx, uint32_t dev, pib::StaleControllerCleaner::ObservedPose& out) {
+                    return static_cast<Observer*>(ctx)->pose_observer_.Lookup(dev, out);
+                },
+                [](void* ctx, uint32_t dev) {
+                    static_cast<Observer*>(ctx)->pose_observer_.Invalidate(dev);
+                },
+                [](void* ctx, uint32_t dev, void* own_host, uint64_t expected_gen, uint64_t now_ms,
+                   uint64_t min_stale_ms, const vr::DriverPose_t& pose) {
+                    return static_cast<Observer*>(ctx)->pose_observer_.DisconnectIfStale(
+                        dev, own_host, expected_gen, now_ms, min_stale_ms, pose);
+                },
+                [](void* ctx, uint32_t dev) {
+                    auto* self = static_cast<Observer*>(ctx);
+                    if (self->log_) {
+                        char msg[96];
+                        std::snprintf(msg, sizeof(msg), "PIB observer: cleared stale oculus_touch controller device=%u", dev);
+                        self->log_->Log(msg);
+                    }
+                }, this);
+        }
         any_previous_ = any;
     }
     void Cleanup() override {
         if (shared_) pib::WriteSteamVrSnapshot(*shared_, {});
         if (properties_) preference_.Update(*properties_, false);
+        pose_observer_.Stop();
+        pose_hooked_ = false;
         capture_.Stop();
         if (shared_) UnmapViewOfFile(shared_);
         if (mapping_) CloseHandle(mapping_);

@@ -14,6 +14,8 @@ struct SteamVrTakeoverInputs {
     bool suppress_hand_tracking_cfg = false, auto_release_for_hand_tracking_cfg = false;
     double knuckles_putdown_sec = 1.0;
     bool steamvr_suppress_hand_tracking_cfg = true;
+    bool headset_hand_tracking_enabled = true;
+    bool enable_overlay_pulse = false;
 };
 
 struct SteamVrTakeoverDirective {
@@ -21,6 +23,8 @@ struct SteamVrTakeoverDirective {
     bool stream_active = false, pose_valid = false, suppress_hand = false, neutral_buttons = false;
     bool force_left_menu = false, force_right_home = false, force_l3_r3 = false;
     bool pass_through_inputs = false;
+    bool home_key_only = false;
+    bool system_ui_only = false;
     const char* reason = "idle";
 };
 PibControllerHand SteamVrHandForDirective(const SteamVrTakeoverDirective& d, PibControllerHand mapped, bool right);

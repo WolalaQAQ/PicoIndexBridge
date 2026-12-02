@@ -135,6 +135,7 @@ internal sealed class TrayHost : IDisposable
     private TrayMenuItem[] MenuItems()
     {
         bool online = snapshot is not null && !busy;
+        bool hasManagedStations = snapshot?.Stations.Any(s => s.Managed == true) == true;
         bool canStop = online && snapshot?.Pid is not null;
         string? exePath = StartupRegistration.CurrentExePath();
         bool startWithWindows = StartupRegistration.IsEnabled(exePath);
@@ -142,8 +143,8 @@ internal sealed class TrayHost : IDisposable
         [
             new(window.IsVisible ? L10n.T("隐藏状态面板", "Hide Status Panel") : L10n.T("打开状态面板", "Open Status Panel"), TogglePanel),
             new("", null),
-            new(L10n.T("唤醒基站", "Wake Base Stations"), () => RunBle(DaemonCommand.Wake), online),
-            new(L10n.T("休眠基站", "Sleep Base Stations"), () => RunBle(DaemonCommand.Sleep), online),
+            new(L10n.T("唤醒基站", "Wake Base Stations"), () => RunBle(DaemonCommand.Wake), online && hasManagedStations),
+            new(L10n.T("休眠基站", "Sleep Base Stations"), () => RunBle(DaemonCommand.Sleep), online && hasManagedStations),
             new(L10n.T("重启守护进程", "Restart Daemon"),
                 () => _ = DoAsync(L10n.T("重启守护进程", "Restarting daemon"), RestartAsync), canStop && daemon.IsInstalled),
             new("", null),
@@ -192,6 +193,11 @@ internal sealed class TrayHost : IDisposable
         {
             bool? ok = dlg.ShowDialog();
             if (ok != true || !dlg.Saved) return;
+            if (!dlg.ConfigChanged)
+            {
+                Feedback(L10n.T("启动项设置已更新。", "Startup setting updated."), false);
+                return;
+            }
             if (canRestart)
             {
                 int nextPort = dlg.NewStatusPort;
@@ -282,7 +288,8 @@ internal sealed class TrayHost : IDisposable
         }
         else if (snapshot is null)
             loggedDaemonPid = null;
-        window.SetControls(snapshot is not null, health.Mode == LinkMode.Offline, daemon.IsInstalled, busy);
+        bool hasManagedStations = snapshot?.Stations.Any(s => s.Managed == true) == true;
+        window.SetControls(snapshot is not null, health.Mode == LinkMode.Offline, daemon.IsInstalled, busy, hasManagedStations);
     }
 
     private void Launch()
@@ -305,9 +312,18 @@ internal sealed class TrayHost : IDisposable
         string action = command == DaemonCommand.Wake
             ? L10n.T("唤醒基站", "Wake base stations")
             : L10n.T("休眠基站", "Sleep base stations");
+        bool steamvrActive = snapshot?.SteamVr == true;
         _ = DoAsync(action, async () =>
         {
             await api.PostAsync(command, lifetime.Token);
+            if (command == DaemonCommand.Sleep)
+            {
+                return steamvrActive
+                    ? L10n.T("休眠基站请求已受理（SteamVR 运行期间仅休眠基站，退出 SteamVR 后可再次点击关闭设备）。",
+                             "Base-station sleep requested (SteamVR owns USB dongles, so devices stay on until SteamVR exits).")
+                    : L10n.T("休眠基站请求已受理，正在休眠基站并关闭运行中的基站设备。",
+                             "Sleep request accepted; sleeping base stations and powering off active Lighthouse devices.");
+            }
             return L10n.T($"{action}请求已受理，请查看基站状态。", $"{action} request accepted.");
         });
     }

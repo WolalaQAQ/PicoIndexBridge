@@ -140,6 +140,14 @@ internal sealed class DaemonFiles(string directory)
         }
         using var process = Process.Start(info) ??
             throw new InvalidOperationException(L10n.T("无法启动守护进程。", "Unable to start pib_daemon."));
+        if (process.WaitForExit(250))
+        {
+            throw new InvalidOperationException(process.ExitCode == 2
+                ? L10n.T("守护进程已退出：请打开“设置”填写正确的 64 位配对密钥 (token_hex)。",
+                         "Daemon exited immediately: open Settings and configure the 64-hex auth token (token_hex).")
+                : L10n.T($"守护进程启动后立即退出（退出码 {process.ExitCode}），请检查配置与运行环境。",
+                         $"Daemon exited immediately (exit code {process.ExitCode}); check pib_config.json and logs."));
+        }
     }
 
     public static void OpenInShell(string path)

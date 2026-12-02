@@ -144,19 +144,29 @@ static int tracking_state(void) {
     return state[0] >= '0' && state[0] <= '3' && !state[1] ? state[0] - '0' : HAND_UNKNOWN;
 }
 
+static bool g_stop_confirmed = false;
+static uint64_t g_last_recheck_ms = 0;
+
 static bool apply_suppress(uint32_t lease_ms) {
     if (lease_ms < 500u) lease_ms = 500u;
     if (lease_ms > PIB_MAX_LEASE_MS) lease_ms = PIB_MAX_LEASE_MS;
+    const uint64_t now = now_ms();
     const bool renewing = g_lease_deadline_ms != 0;
-    g_lease_deadline_ms = now_ms() + lease_ms;
-    if (renewing) return true;
+    g_lease_deadline_ms = now + lease_ms;
+    if (renewing) {
+        if (g_stop_confirmed || now - g_last_recheck_ms < 2500u) return true;
+    }
+    g_last_recheck_ms = now;
     const int enabled = tracking_enabled();
     const int state = tracking_state();
-    LOGI("SUPPRESS live baseline: enabled=%d state=%d", enabled, state);
-    if (enabled == 0 || (enabled == 1 && state == HAND_STOPPED)) return true;
+    if (!renewing) LOGI("SUPPRESS live baseline: enabled=%d state=%d", enabled, state);
+    if (enabled == 0 || (enabled == 1 && state == HAND_STOPPED)) {
+        if (g_stop_submitted && state == HAND_STOPPED) g_stop_confirmed = true;
+        return true;
+    }
     char reply[64];
     if (enabled != 1 || state != HAND_STARTED || !control("stop", reply)) {
-        g_lease_deadline_ms = 0;
+        if (!renewing) g_lease_deadline_ms = 0;
         LOGW("SUPPRESS not applied");
         return false;
     }
@@ -166,12 +176,14 @@ static bool apply_suppress(uint32_t lease_ms) {
     usleep(PIB_SETTLE_US);
     const int stopped = tracking_state();
     LOGI("SUPPRESS stop readback: state=%d", stopped);
-    return stopped == HAND_STOPPED;
+    g_stop_confirmed = (stopped == HAND_STOPPED);
+    return g_stop_confirmed;
 }
 
 static bool apply_restore(const char* reason) {
     const bool had_session = g_lease_deadline_ms != 0;
     g_lease_deadline_ms = 0;
+    g_stop_confirmed = false;
     if (!g_stop_submitted) {
         if (had_session) LOGI("RESTORE %s: no PIB pause", reason);
         return true;

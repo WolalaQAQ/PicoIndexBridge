@@ -17,6 +17,7 @@ internal sealed class EditableConfig
     public int SendHz { get; set; } = 120;
 
     public bool SteamvrSuppressHandTracking { get; set; } = true;
+    public bool SteamvrOverlayPulse { get; set; } = false;
     public bool SuppressHandTracking { get; set; } = false;
     public bool AutoReleaseForHandTracking { get; set; } = true;
     public double KnucklesPutdownSec { get; set; } = 1.0;
@@ -28,7 +29,29 @@ internal sealed class EditableConfig
     public int NoPoseGraceSec { get; set; } = 60;
     public int BsSleepGraceSec { get; set; } = 180;
     public int HeadTrackerIdleOffSec { get; set; } = 120;
+    public int BodyTrackerIdleOffSec { get; set; } = 300;
     public int ControllerIdleOffSec { get; set; } = 300;
+
+    public bool ValueEquals(EditableConfig o) =>
+        HeadsetIp.Trim() == o.HeadsetIp.Trim() &&
+        HeadsetPort == o.HeadsetPort &&
+        StatusPort == o.StatusPort &&
+        TokenHex.Trim() == o.TokenHex.Trim() &&
+        SendHz == o.SendHz &&
+        SteamvrSuppressHandTracking == o.SteamvrSuppressHandTracking &&
+        SteamvrOverlayPulse == o.SteamvrOverlayPulse &&
+        SuppressHandTracking == o.SuppressHandTracking &&
+        AutoReleaseForHandTracking == o.AutoReleaseForHandTracking &&
+        Math.Abs(Math.Round(KnucklesPutdownSec, 2) - Math.Round(o.KnucklesPutdownSec, 2)) < 1e-6 &&
+        DefaultMainHandRight == o.DefaultMainHandRight &&
+        EnableBlePower == o.EnableBlePower &&
+        PowerOffBodyTrackersOnSteamvrExit == o.PowerOffBodyTrackersOnSteamvrExit &&
+        AutoPowerOffUnknownTrackersOnExit == o.AutoPowerOffUnknownTrackersOnExit &&
+        NoPoseGraceSec == o.NoPoseGraceSec &&
+        BsSleepGraceSec == o.BsSleepGraceSec &&
+        HeadTrackerIdleOffSec == o.HeadTrackerIdleOffSec &&
+        BodyTrackerIdleOffSec == o.BodyTrackerIdleOffSec &&
+        ControllerIdleOffSec == o.ControllerIdleOffSec;
 }
 
 internal static class ConfigEditor
@@ -49,6 +72,7 @@ internal static class ConfigEditor
             : ReadInt(root, "poll_hz", cfg.SendHz);
 
         cfg.SteamvrSuppressHandTracking = ReadBool(root, "steamvr_suppress_hand_tracking", cfg.SteamvrSuppressHandTracking);
+        cfg.SteamvrOverlayPulse = ReadBool(root, "steamvr_overlay_pulse", cfg.SteamvrOverlayPulse);
         cfg.SuppressHandTracking = ReadBool(root, "suppress_hand_tracking", cfg.SuppressHandTracking);
         cfg.AutoReleaseForHandTracking = ReadBool(root, "auto_release_for_hand_tracking", cfg.AutoReleaseForHandTracking);
         cfg.KnucklesPutdownSec = ReadDouble(root, "knuckles_putdown_sec", cfg.KnucklesPutdownSec);
@@ -62,6 +86,7 @@ internal static class ConfigEditor
             : ReadInt(root, "hmd_no_pose_grace_sec", cfg.NoPoseGraceSec);
         cfg.BsSleepGraceSec = ReadInt(root, "bs_sleep_grace_sec", cfg.BsSleepGraceSec);
         cfg.HeadTrackerIdleOffSec = ReadInt(root, "head_tracker_idle_off_sec", cfg.HeadTrackerIdleOffSec);
+        cfg.BodyTrackerIdleOffSec = ReadInt(root, "body_tracker_idle_off_sec", cfg.BodyTrackerIdleOffSec);
         cfg.ControllerIdleOffSec = ReadInt(root, "controller_idle_off_sec", cfg.ControllerIdleOffSec);
         return cfg;
     }
@@ -70,16 +95,18 @@ internal static class ConfigEditor
     {
         if (cfg.HeadsetPort is < 1 or > 65535)
             return L10n.T("头显 UDP 端口必须在 1–65535 之间。", "Headset UDP port must be between 1 and 65535.");
-        if (cfg.StatusPort is < 0 or > 65535)
-            return L10n.T("本机状态端口必须在 0–65535 之间。", "Status API port must be between 0 and 65535.");
+        if (cfg.StatusPort is < 1 or > 65535)
+            return L10n.T("本机状态端口必须在 1–65535 之间（托盘面板依赖此端口）。", "Status API port must be between 1 and 65535 (required by the tray panel).");
         var token = cfg.TokenHex.Trim();
-        if (token.Length > 0 && (token.Length != 64 || !token.All(Uri.IsHexDigit)))
-            return L10n.T("配对密钥必须是 64 位十六进制字符（或留空）。", "Auth token must be 64 hex characters (or blank).");
+        if (token.Length != 64 || !token.All(Uri.IsHexDigit))
+            return L10n.T("配对密钥必须为 64 位十六进制字符（见头显 /data/adb/pico_index_bridge/token.txt）。",
+                "Auth token must be 64 hex characters (from headset /data/adb/pico_index_bridge/token.txt).");
         if (cfg.SendHz is < 30 or > 250)
             return L10n.T("发送频率必须在 30–250 Hz 之间。", "Send rate must be between 30 and 250 Hz.");
         if (!double.IsFinite(cfg.KnucklesPutdownSec) || cfg.KnucklesPutdownSec is < 0.2 or > 10.0)
             return L10n.T("放下静止判定时长必须在 0.2–10 秒之间。", "Put-down dwell must be between 0.2 and 10 seconds.");
-        if (cfg.NoPoseGraceSec < 0 || cfg.BsSleepGraceSec < 0 || cfg.HeadTrackerIdleOffSec < 0 || cfg.ControllerIdleOffSec < 0)
+        if (cfg.NoPoseGraceSec < 0 || cfg.BsSleepGraceSec < 0 || cfg.HeadTrackerIdleOffSec < 0 ||
+            cfg.BodyTrackerIdleOffSec < 0 || cfg.ControllerIdleOffSec < 0)
             return L10n.T("电源与空闲超时时间不能为负数。", "Power and idle timeouts cannot be negative.");
         return null;
     }
@@ -97,6 +124,7 @@ internal static class ConfigEditor
         root["send_hz"] = cfg.SendHz;
 
         root["steamvr_suppress_hand_tracking"] = cfg.SteamvrSuppressHandTracking;
+        root["steamvr_overlay_pulse"] = cfg.SteamvrOverlayPulse;
         root["suppress_hand_tracking"] = cfg.SuppressHandTracking;
         root["auto_release_for_hand_tracking"] = cfg.AutoReleaseForHandTracking;
         root["knuckles_putdown_sec"] = Math.Round(cfg.KnucklesPutdownSec, 2);
@@ -108,6 +136,7 @@ internal static class ConfigEditor
         root["no_pose_grace_sec"] = cfg.NoPoseGraceSec;
         root["bs_sleep_grace_sec"] = cfg.BsSleepGraceSec;
         root["head_tracker_idle_off_sec"] = cfg.HeadTrackerIdleOffSec;
+        root["body_tracker_idle_off_sec"] = cfg.BodyTrackerIdleOffSec;
         root["controller_idle_off_sec"] = cfg.ControllerIdleOffSec;
 
         var dir = Path.GetDirectoryName(path);

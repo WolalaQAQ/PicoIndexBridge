@@ -8,7 +8,8 @@ bool SystemFocusTracker::IsSystemUiPackage(const char* pkg) {
     return pkg && (std::strcmp(pkg, "com.picoxr.xrshell") == 0 ||
                    std::strcmp(pkg, "com.pvr.vrshell") == 0 ||
                    std::strcmp(pkg, "com.pvr.seethrough.setting") == 0 ||
-                   std::strcmp(pkg, "com.pico.guardian") == 0);
+                   std::strcmp(pkg, "com.pico.guardian") == 0 ||
+                   std::strcmp(pkg, "com.picovr.settings") == 0);
 }
 
 bool SystemFocusTracker::ObserveAppStateChange(const char* action, const char* pkg, const char* text) {

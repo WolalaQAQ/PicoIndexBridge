@@ -1,7 +1,16 @@
 param(
-    [string]$AdbPath = (Join-Path $env:USERPROFILE ".cache\pico-android\sdk\platform-tools\adb.exe")
+    [string]$AdbPath = ""
 )
 $ErrorActionPreference = "Continue"
+
+if (-not $AdbPath) {
+    $cmd = Get-Command adb.exe -ErrorAction SilentlyContinue
+    if ($cmd) {
+        $AdbPath = $cmd.Source
+    } else {
+        $AdbPath = Join-Path $env:USERPROFILE ".cache\pico-android\sdk\platform-tools\adb.exe"
+    }
+}
 
 $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $DaemonExe = "$Root\pc\build\pib_daemon.exe"
@@ -18,8 +27,13 @@ if (Test-Path $DaemonExe) {
 }
 
 Write-Host "`n[2/3] SteamVR powerOffOnExit Check (Read-Only)"
-$steamCfg = "C:\Program Files (x86)\Steam\config\steamvr.vrsettings"
-if (Test-Path $steamCfg) {
+$steamPath = (Get-ItemProperty -Path 'HKCU:\Software\Valve\Steam' -Name 'SteamPath' -ErrorAction SilentlyContinue).SteamPath
+$steamCandidates = @()
+if ($steamPath) { $steamCandidates += (Join-Path $steamPath 'config\steamvr.vrsettings') }
+$steamCandidates += 'C:\Program Files (x86)\Steam\config\steamvr.vrsettings'
+$steamCandidates += 'C:\Program Files\Steam\config\steamvr.vrsettings'
+$steamCfg = $steamCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if ($steamCfg) {
     $j = Get-Content $steamCfg -Raw | ConvertFrom-Json
     $po = $null
     if ($j.PSObject.Properties['power'] -and $j.power -and $j.power.PSObject.Properties['powerOffOnExit']) {

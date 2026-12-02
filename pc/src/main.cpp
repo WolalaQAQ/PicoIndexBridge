@@ -143,7 +143,9 @@ public:
     AsyncBleWorker(std::unique_ptr<pib::IBaseStationBleController> ctrl,
                    std::vector<pib::BaseStationConfig> stations, pib::StatusApi& status)
         : ctrl_(std::move(ctrl)), stations_(std::move(stations)), status_(status),
-          managed_(std::count_if(stations_.begin(), stations_.end(), [](const auto& s) { return s.managed; })) {
+          managed_(std::count_if(stations_.begin(), stations_.end(), [](const auto& s) { return s.managed; })),
+          has_v2_(std::any_of(stations_.begin(), stations_.end(),
+                              [](const auto& s) { return s.managed && s.version == pib::BaseStationVersion::V2_VALVE; })) {
         worker_ = std::thread([this]() { Run(); });
     }
 
@@ -156,26 +158,52 @@ public:
         if (worker_.joinable()) worker_.join();
     }
 
-    void Enqueue(pib::BaseStationPowerCommand cmd, std::string_view reason) {
+    void Enqueue(pib::BaseStationPowerCommand cmd, std::string_view reason, uint64_t expected_manual_gen) {
         {
             std::lock_guard<std::mutex> lk(mtx_);
-            pending_ = Request{cmd, reason};
+            if (expected_manual_gen != manual_gen_) return;
+            pending_ = Request{cmd, reason, false, expected_manual_gen};
         }
         cv_.notify_one();
     }
 
     bool EnqueueManual(pib::BaseStationPowerCommand cmd) {
         if (!ctrl_ || managed_ == 0) return false;
-        int empty = -1;
-        if (!manual_.compare_exchange_strong(empty, static_cast<int>(cmd))) return false;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            const uint64_t gen = ++manual_gen_;
+            pending_manual_ = Request{cmd, "manual", true, gen};
+            pending_.reset();
+            accepted_manual_cmd_ = cmd;
+            manual_sleep_completed_ = false;
+        }
         cv_.notify_one();
         return true;
+    }
+
+    void ConsumeManualEvent(bool& wake, bool& sleep, bool& sleep_completed, uint64_t& manual_gen) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        manual_gen = manual_gen_;
+        wake = accepted_manual_cmd_.has_value() && *accepted_manual_cmd_ == pib::BaseStationPowerCommand::Wake;
+        sleep = accepted_manual_cmd_.has_value() && *accepted_manual_cmd_ == pib::BaseStationPowerCommand::Sleep;
+        accepted_manual_cmd_.reset();
+        sleep_completed = std::exchange(manual_sleep_completed_, false);
+    }
+
+    void SetSteamVrActive(bool active) {
+        steamvr_active_hint_.store(active, std::memory_order_relaxed);
+    }
+
+    pib::ObservedBaseStationPower ConsumeObservedPower() {
+        return static_cast<pib::ObservedBaseStationPower>(observed_v2_power_.exchange(0, std::memory_order_acq_rel));
     }
 
 private:
     struct Request {
         pib::BaseStationPowerCommand cmd;
         std::string_view reason;
+        bool is_manual = false;
+        uint64_t manual_gen = 0;
     };
 
     void Log(std::string message) {
@@ -184,30 +212,68 @@ private:
         std::cout << line << std::endl;
     }
 
+    void PollV2PowerStatesOnce() {
+        if (!ctrl_ || !has_v2_ || steamvr_active_hint_.load(std::memory_order_relaxed)) return;
+        bool any_awake = false;
+        bool any_asleep = false;
+        for (size_t i = 0; i < stations_.size(); ++i) {
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                if (stopping_) return;
+            }
+            const auto& station = stations_[i];
+            if (!station.managed || station.version != pib::BaseStationVersion::V2_VALVE) continue;
+            const auto st = ctrl_->QueryPowerState(station);
+            status_.BleObserved(i, st);
+            if (st == pib::ObservedBaseStationPower::Awake) any_awake = true;
+            else if (st == pib::ObservedBaseStationPower::Asleep) any_asleep = true;
+        }
+        if (any_awake) observed_v2_power_.store(static_cast<int>(pib::ObservedBaseStationPower::Awake), std::memory_order_release);
+        else if (any_asleep) observed_v2_power_.store(static_cast<int>(pib::ObservedBaseStationPower::Asleep), std::memory_order_release);
+        else observed_v2_power_.store(static_cast<int>(pib::ObservedBaseStationPower::Unknown), std::memory_order_release);
+    }
+
     void Run() {
+        bool did_startup_poll = false;
         for (;;) {
             Request req{};
+            bool do_poll = false;
             {
                 std::unique_lock<std::mutex> lk(mtx_);
-                // Manual requests come from HTTP without sharing the tracking loop's mutex.
                 cv_.wait_for(lk, std::chrono::milliseconds(100),
-                             [&]() { return stopping_ || pending_.has_value() || manual_.load() != -1; });
+                             [&]() { return stopping_ || pending_.has_value() || pending_manual_.has_value(); });
                 if (stopping_) break;
-                if (const int manual = manual_.exchange(-1); manual != -1) {
-                    req = {static_cast<pib::BaseStationPowerCommand>(manual), "manual"};
+                if (pending_manual_) {
+                    req = *pending_manual_;
+                    pending_manual_.reset();
                 } else if (pending_) {
                     req = *pending_;
+                    pending_.reset();
+                } else if (has_v2_ && !did_startup_poll && !steamvr_active_hint_.load(std::memory_order_relaxed)) {
+                    did_startup_poll = true;
+                    do_poll = true;
                 } else {
                     continue;
                 }
-                pending_.reset();
             }
             if (!ctrl_ || managed_ == 0) continue;
+            if (do_poll) {
+                PollV2PowerStatesOnce();
+                continue;
+            }
             const std::string label = (req.cmd == pib::BaseStationPowerCommand::Wake) ? "WAKE" : "SLEEP";
             const std::string reason = " reason=" + std::string(req.reason);
             Log("Sending " + label + " to " + std::to_string(managed_) + " base station(s)" + reason);
             int ok_count = 0;
+            bool superseded = false;
             for (size_t i = 0; i < stations_.size(); ++i) {
+                {
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    if (stopping_ || req.manual_gen != manual_gen_) {
+                        superseded = true;
+                        break;
+                    }
+                }
                 const auto& station = stations_[i];
                 if (!station.managed) continue;
                 std::string err;
@@ -217,7 +283,11 @@ private:
                 Log(std::string(ok ? "  BLE OK: " : "  BLE FAIL: ") + station.name +
                     " (" + station.mac + ")" + (ok ? "" : ": " + err));
             }
-            Log(label + " completed (" + std::to_string(ok_count) + "/" +
+            if (req.is_manual && !superseded && req.cmd == pib::BaseStationPowerCommand::Sleep) {
+                std::lock_guard<std::mutex> lk(mtx_);
+                if (req.manual_gen == manual_gen_) manual_sleep_completed_ = true;
+            }
+            Log(label + (superseded ? " superseded (" : " completed (") + std::to_string(ok_count) + "/" +
                 std::to_string(managed_) + " succeeded)" + reason);
         }
     }
@@ -226,10 +296,16 @@ private:
     std::vector<pib::BaseStationConfig> stations_;
     pib::StatusApi& status_;
     size_t managed_;
+    bool has_v2_ = false;
     std::mutex mtx_;
     std::condition_variable cv_;
     std::optional<Request> pending_;
-    std::atomic<int> manual_{-1};
+    std::optional<Request> pending_manual_;
+    uint64_t manual_gen_ = 0;
+    std::optional<pib::BaseStationPowerCommand> accepted_manual_cmd_;
+    bool manual_sleep_completed_ = false;
+    std::atomic<int> observed_v2_power_{0};
+    std::atomic<bool> steamvr_active_hint_{false};
     bool stopping_ = false;
     std::thread worker_;
 };
@@ -299,12 +375,18 @@ int main(int argc, char** argv) {
 
     if (!init_config_path.empty()) {
         auto cfg = pib::BuildAutoDiscoveredConfig();
+        PrintDiscoveredSummary(cfg);
+        // Leave auto-discovered hardware lists empty in the initial template so future
+        // SpaceSync calibrations, Steam tracker changes, and OVRLighthouseManager stations stay live-synced.
+        cfg.head_tracker_serial.clear();
+        cfg.keep_on_serials.clear();
+        cfg.body_tracker_serials.clear();
+        cfg.base_stations.clear();
         std::string err;
         if (!pib::SaveBridgeConfig(init_config_path, cfg, &err)) {
             std::cerr << "Failed to save config: " << err << std::endl;
             return 1;
         }
-        PrintDiscoveredSummary(cfg);
         std::cout << "Saved config template to: " << init_config_path << std::endl;
         std::cout << "Next: paste the 64-hex token from headset /data/adb/pico_index_bridge/token.txt into token_hex." << std::endl;
         return 0;
@@ -372,8 +454,10 @@ int main(int argc, char** argv) {
     pib::LighthouseHost lh_host(cfg);
     pib::OpenVrRelay openvr_relay(cfg);
     pib::SteamVrTakeoverController steamvr_takeover;
+    const auto managed_stations = std::count_if(cfg.base_stations.begin(), cfg.base_stations.end(),
+                                                [](const auto& station) { return station.managed; });
     pib::StatusApi status_api(cfg.base_stations);
-    AsyncBleWorker ble_worker(cfg.enable_ble_power ? pib::CreateWinRtBleController() : nullptr,
+    AsyncBleWorker ble_worker(managed_stations > 0 ? pib::CreateWinRtBleController() : nullptr,
                               cfg.base_stations, status_api);
     const auto log = [&](const char* tag, std::string message, bool stamp_console = true) {
         auto line = LogPrefix(tag) + message;
@@ -383,10 +467,9 @@ int main(int argc, char** argv) {
     };
     log("[PWR]", "no_pose_grace=" + std::to_string(cfg.no_pose_grace_sec) +
         "s bs_sleep_grace=" + std::to_string(cfg.bs_sleep_grace_sec) + "s head_tracker_idle=" +
-        std::to_string(cfg.head_tracker_idle_off_sec) + "s controller_idle=" +
+        std::to_string(cfg.head_tracker_idle_off_sec) + "s body_tracker_idle=" +
+        std::to_string(cfg.body_tracker_idle_off_sec) + "s controller_idle=" +
         std::to_string(cfg.controller_idle_off_sec) + "s");
-    const auto managed_stations = std::count_if(cfg.base_stations.begin(), cfg.base_stations.end(),
-                                                [](const auto& station) { return station.managed; });
     log("[BLE]", std::string("Automatic power ") + (cfg.enable_ble_power ? "enabled" : "disabled") +
         ", managed_stations=" + std::to_string(managed_stations));
 
@@ -398,8 +481,10 @@ int main(int argc, char** argv) {
 
     bool prev_steamvr = false;
     uint64_t next_openvr_attempt = 0;
+    uint64_t next_lh_attempt_ms = 0;
     bool quit_acknowledged = false;
     std::string last_openvr_error;
+    std::string last_lh_error;
     auto prev_mode = pib::SteamVrTakeoverMode::Idle;
     std::string_view prev_focus = "unknown";
     bool prev_bridge_active = false;
@@ -458,6 +543,7 @@ int main(int argc, char** argv) {
         // 1. Monitor SteamVR (vrserver.exe + early vrstartup.exe / vrmonitor.exe) for clean USB HID handoff
         const pib::SteamVrProcessState svr = steamvr_snapshot.load(std::memory_order_relaxed);
         const bool steamvr_any = svr.any();
+        ble_worker.SetSteamVrActive(steamvr_any);
         if (steamvr_any && !prev_steamvr) {
             log("[HANDOFF]", std::string("SteamVR started (") + (svr.vrserver ? "vrserver" : "vrstartup/vrmonitor") +
                 ") -> releasing USB HID & pausing headset virtual controllers. reason=steamvr_handoff");
@@ -491,13 +577,18 @@ int main(int argc, char** argv) {
         prev_steamvr = steamvr_any;
 
         // Start liblh whenever SteamVR is NOT running (after brief HID settle delay)
-        if (!steamvr_any && !lh_host.IsRunning()) {
+        if (!steamvr_any && !lh_host.IsRunning() && now_ms >= next_lh_attempt_ms) {
             if (steamvr_exit_ms == 0 || (now_ms - steamvr_exit_ms) >= static_cast<uint64_t>(cfg.steamvr_handoff_delay_ms)) {
                 std::string lh_err;
                 if (lh_host.Start(&lh_err)) {
+                    last_lh_error.clear();
                     log("[LH]", "OpenHouse liblh session started.");
-                } else if (now_ms - last_status_log_ms > 5000) {
-                    std::cout << "[LH] Waiting for Lighthouse session: " << lh_err << std::endl;
+                } else {
+                    next_lh_attempt_ms = now_ms + 1000ull;
+                    if (lh_err != last_lh_error) {
+                        last_lh_error = lh_err;
+                        log("[LH]", "Waiting for Lighthouse session: " + lh_err);
+                    }
                 }
             }
         }
@@ -520,6 +611,7 @@ int main(int argc, char** argv) {
                         << "," << hmd_state.phys_right_connected << ", flags=0x" << std::hex << hmd_state.status_flags << ")";
                 log("[HMD]", message.str());
             } else {
+                reset_alignment(steamvr_any ? identity_mount : cfg.mount);
                 log("[HMD]", "Lost connection to headset.");
             }
         }
@@ -567,7 +659,7 @@ int main(int argc, char** argv) {
         if (steamvr_any) {
             hmd_freshness.PushReference(aligner, now_ms, vr_hmd, hmd_slam, headset_reachable && hmd_state.hmd_pose_valid,
                                         focus_known && system_ui);
-        } else if (head != lh_frame.trackers.end() && head->tracking_valid) {
+        } else if (cfg.mount.valid && head != lh_frame.trackers.end() && head->tracking_valid) {
             aligner.PushTrackerPose({head->pose_host_sec, head->world_from_head, head->ang_vel.norm()});
         } else {
             aligner.ClearTrackerHistory();
@@ -578,14 +670,21 @@ int main(int argc, char** argv) {
 
         const unsigned phys_pico_mask = headset_reachable ?
             (hmd_state.phys_left_connected ? 1u : 0u) | (hmd_state.phys_right_connected ? 2u : 0u) : 0u;
+        const bool hand_tracking_known = headset_reachable && (hmd_state.status_flags & PIB_STATUS_HAND_TRACKING_KNOWN) != 0;
+        // Fail closed for putdown when headset hand-tracking state is unknown so users on
+        // other PICO OS versions are never dropped into head-gaze mode while hand tracking is off.
+        const bool hand_tracking_enabled = hand_tracking_known && (hmd_state.status_flags & PIB_STATUS_HAND_TRACKING_ENABLED) != 0;
+        const bool hand_tracking_may_be_on = !hand_tracking_known || hand_tracking_enabled;
         const auto choice = arbiter.Evaluate({now_ms, steamvr_any, headset_reachable, aligner.IsLocked(),
             phys_pico_mask, (hmd_state.status_flags & PIB_STATUS_PHYS_USER_ACTIVE) != 0,
-            {pib::ToArbitrationHand(lh_frame.left), pib::ToArbitrationHand(lh_frame.right)}, prev_bridge_active});
+            {pib::ToArbitrationHand(lh_frame.left), pib::ToArbitrationHand(lh_frame.right)},
+            prev_bridge_active, hand_tracking_enabled});
         pib::SteamVrTakeoverDirective directive;
         if (steamvr_any && openvr_relay.IsRunning()) {
             directive = steamvr_takeover.Evaluate({now_ms, headset_reachable, hmd_state.hmd_pose_valid,
                 aligner.IsLocked(), focus_known, system_ui, lh_frame.left, lh_frame.right, cfg.suppress_hand_tracking,
-                cfg.auto_release_for_hand_tracking, cfg.knuckles_putdown_sec, cfg.steamvr_suppress_hand_tracking});
+                cfg.auto_release_for_hand_tracking, cfg.knuckles_putdown_sec, cfg.steamvr_suppress_hand_tracking,
+                hand_tracking_enabled, cfg.steamvr_overlay_pulse});
         }
         const char* mode_name = pib::TakeoverModeName(directive.mode);
         if (prev_mode != directive.mode || prev_focus != focus_name) {
@@ -605,6 +704,10 @@ int main(int argc, char** argv) {
         pin.hand_tracking_active = choice.source == pib::ControllerSource::Hand;
         pin.knuckles_prewake_requested = choice.prewake_knuckles;
         pin.devices = lh_frame.power_devices;
+        uint64_t ble_manual_gen = 0;
+        ble_worker.ConsumeManualEvent(pin.manual_ble_wake, pin.manual_ble_sleep, pin.manual_ble_sleep_completed, ble_manual_gen);
+        pin.ble_power_available = (managed_stations > 0);
+        pin.observed_bs_power = ble_worker.ConsumeObservedPower();
 
         const auto old_bs = power.bs_state();
         pib::PowerActions pact = power.Evaluate(pin);
@@ -617,18 +720,28 @@ int main(int argc, char** argv) {
             }
             log("[PWR]", std::move(message));
         }
-
-        if (pact.wake_base_stations) ble_worker.Enqueue(pib::BaseStationPowerCommand::Wake, pact.bs_reason);
-        for (const auto& device : pact.power_off_devices) {
-            auto it = last_power_off_sec.find(device.serial);
-            if ((it == last_power_off_sec.end() || now_sec - it->second >= pib::kPowerOffRetrySec) && lh_host.IsRunning()) {
-                last_power_off_sec[device.serial] = now_sec;
-                const bool queued = lh_host.PowerOff(device.serial);
-                log("[PWR]", "PowerOff " + device.serial + " reason=" + std::string(device.reason) +
-                    " result=" + (queued ? "queued" : "rejected") + (device.retry ? " retry=1" : ""));
-            }
+        if (!lh_frame.observed_base_ids.empty()) {
+            status_api.SyncOpticalBaseStations(lh_frame.observed_base_ids, false);
         }
-        if (pact.sleep_base_stations) ble_worker.Enqueue(pib::BaseStationPowerCommand::Sleep, pact.bs_reason);
+
+        if (pact.wake_base_stations) ble_worker.Enqueue(pib::BaseStationPowerCommand::Wake, pact.bs_reason, ble_manual_gen);
+        for (const auto& device : pact.power_off_devices) {
+            // Only steamvr_handoff re-emits on every tick during its 25s window and relies on
+            // this local throttle; all other power-off reasons are rate-limited per serial inside PowerManager.
+            auto it = last_power_off_sec.find(device.serial);
+            if (device.reason == "steamvr_handoff" &&
+                it != last_power_off_sec.end() && now_sec - it->second < pib::kPowerOffRetrySec) continue;
+            if (!lh_host.IsRunning()) {
+                power.ReportPowerOffRejected(device.serial, now_sec);
+                continue;
+            }
+            const bool queued = lh_host.PowerOff(device.serial);
+            if (!queued) power.ReportPowerOffRejected(device.serial, now_sec);
+            last_power_off_sec[device.serial] = queued ? now_sec : (now_sec - pib::kPowerOffRetrySec + 2.0);
+            log("[PWR]", "PowerOff " + device.serial + " reason=" + std::string(device.reason) +
+                " result=" + (queued ? "queued" : "rejected") + (device.retry ? " retry=1" : ""));
+        }
+        if (pact.sleep_base_stations) ble_worker.Enqueue(pib::BaseStationPowerCommand::Sleep, pact.bs_reason, ble_manual_gen);
 
         // 5. Grant the virtual lease only to the selected source. Old haptics
         // from the other source do not cross the handoff.
@@ -671,9 +784,18 @@ int main(int argc, char** argv) {
             prev_suppress_only = false;
             PibControllerFramePacket fp{};
             fp.lease_ms = static_cast<uint32_t>(cfg.lease_ms);
-            fp.flags = steamvr_any ? PIB_FLAG_ACTIVE | PIB_FLAG_PREFER_VIRTUAL : choice.ControllerFrameFlags();
-            if (steamvr_any ? directive.suppress_hand : cfg.suppress_hand_tracking) fp.flags |= PIB_FLAG_SUPPRESS_HAND;
-            if (cfg.use_explicit_grip) fp.flags |= PIB_FLAG_USE_EXPLICIT_GRIP;
+            const bool headset_home_key_cap = (hmd_state.status_flags & PIB_STATUS_CAP_HOME_KEY) != 0;
+            if (steamvr_any && directive.home_key_only && headset_home_key_cap) {
+                fp.flags = PIB_FLAG_HOME_KEY;
+                if (directive.suppress_hand) fp.flags |= PIB_FLAG_SUPPRESS_HAND;
+            } else {
+                fp.flags = steamvr_any ? PIB_FLAG_ACTIVE | PIB_FLAG_PREFER_VIRTUAL : choice.ControllerFrameFlags();
+                if (steamvr_any && directive.system_ui_only) fp.flags |= PIB_FLAG_SYSTEM_UI_ONLY;
+                if (steamvr_any ? directive.suppress_hand : (cfg.suppress_hand_tracking && hand_tracking_may_be_on)) {
+                    fp.flags |= PIB_FLAG_SUPPRESS_HAND;
+                }
+                if (cfg.use_explicit_grip) fp.flags |= PIB_FLAG_USE_EXPLICIT_GRIP;
+            }
 
             // Only a mapped pointer trigger can switch hands; shortcut chords consume it.
             if (!steamvr_any || directive.pass_through_inputs) {
@@ -690,6 +812,10 @@ int main(int argc, char** argv) {
             for (int i = 0; i < 2; ++i) {
                 fp.hands[i] = steamvr_any ? pib::SteamVrHandForDirective(directive, mapped[i], i != 0) : mapped[i];
             }
+            if (steamvr_any && directive.home_key_only && !headset_home_key_cap) {
+                // Legacy v1.0.1 headset receivers require a connected right virtual hand to emit Home on PIB_FLAG_ACTIVE.
+                fp.hands[1].connected = 1;
+            }
             active_mask = (fp.hands[0].connected ? 1u : 0u) | (fp.hands[1].connected ? 2u : 0u);
             if (udp.SendControllerFrame(fp)) ++tx_count;
         } else if (steamvr_any && udp.HasPeer() && headset_reachable && directive.suppress_hand) {
@@ -700,6 +826,7 @@ int main(int argc, char** argv) {
                 fp.lease_ms = cfg.lease_ms;
                 for (auto& hand : fp.hands) hand.pose_q[3] = hand.grip_q[3] = 1;
                 if (udp.SendControllerFrame(fp)) {
+                    if (prev_bridge_active) udp.SendControllerFrame(fp); // Guard transition against single UDP drop.
                     ++tx_count;
                     last_suppress_only_tx_ms = now_ms;
                     prev_suppress_only = true;
@@ -815,6 +942,7 @@ int main(int argc, char** argv) {
             if (lh_frame.right) right_serial = lh_frame.right->serial;
             const auto add_device = [&](const char* role, const std::string& serial) {
                 if (serial.empty()) return;
+                if (std::any_of(s.devices.begin(), s.devices.end(), [&](const auto& e) { return e.serial == serial; })) return;
                 const auto it = std::find_if(lh_frame.power_devices.begin(), lh_frame.power_devices.end(),
                     [&](const auto& d) { return d.serial == serial; });
                 pib::StatusDevice d{role, serial};
@@ -830,6 +958,9 @@ int main(int argc, char** argv) {
             add_device("left", left_serial);
             add_device("right", right_serial);
             for (const auto& serial : cfg.body_tracker_serials) add_device("body", serial);
+            for (const auto& pd : lh_frame.power_devices) {
+                if (pd.connected && pd.is_tracker && !pd.is_controller) add_device("body", pd.serial);
+            }
             status_api.Publish(std::move(s));
         }
 
