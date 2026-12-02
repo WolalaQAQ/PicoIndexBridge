@@ -3,11 +3,14 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
+#include <unordered_set>
 #include <nlohmann/json.hpp>
 
 #ifdef _WIN32
@@ -56,6 +59,29 @@ bool ParseHex32(const std::string& s, uint32_t& out) {
     return true;
 }
 
+// Strict hex parser for explicit pib_config.json id_hex: optional "0x"/"0X", then 1..8 hex digits only.
+bool ParseStrictHex32(const std::string& s, uint32_t& out) {
+    size_t start = 0, finish = s.size();
+    while (start < finish && std::isspace(static_cast<unsigned char>(s[start]))) ++start;
+    while (finish > start && std::isspace(static_cast<unsigned char>(s[finish - 1]))) --finish;
+    std::string_view view(s.data() + start, finish - start);
+    if (view.size() >= 2 && view[0] == '0' && (view[1] == 'x' || view[1] == 'X')) {
+        view.remove_prefix(2);
+    }
+    if (view.empty() || view.size() > 8) return false;
+    uint32_t acc = 0;
+    for (char c : view) {
+        uint32_t digit = 0;
+        if (c >= '0' && c <= '9') digit = static_cast<uint32_t>(c - '0');
+        else if (c >= 'a' && c <= 'f') digit = static_cast<uint32_t>(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') digit = static_cast<uint32_t>(c - 'A' + 10);
+        else return false;
+        acc = (acc << 4) | digit;
+    }
+    out = acc;
+    return true;
+}
+
 std::string ReadFileText(const fs::path& p) {
     std::ifstream ifs(p, std::ios::binary);
     if (!ifs) return {};
@@ -70,6 +96,30 @@ void AddUnique(std::vector<std::string>& vec, const std::string& val) {
         vec.push_back(val);
     }
 }
+
+struct DuplicateKeyDetector : nlohmann::json::json_sax_t {
+    std::vector<std::unordered_set<std::string>> scopes;
+    bool has_duplicate = false;
+    bool null() override { return true; }
+    bool boolean(bool) override { return true; }
+    bool number_integer(number_integer_t) override { return true; }
+    bool number_unsigned(number_unsigned_t) override { return true; }
+    bool number_float(number_float_t, const string_t&) override { return true; }
+    bool string(string_t&) override { return true; }
+    bool binary(binary_t&) override { return true; }
+    bool start_object(std::size_t) override { scopes.emplace_back(); return true; }
+    bool end_object() override { if (!scopes.empty()) scopes.pop_back(); return true; }
+    bool start_array(std::size_t) override { return true; }
+    bool end_array() override { return true; }
+    bool key(string_t& val) override {
+        if (!scopes.empty() && !scopes.back().insert(val).second) {
+            has_duplicate = true;
+            return false;
+        }
+        return true;
+    }
+    bool parse_error(std::size_t, const std::string&, const nlohmann::json::exception&) override { return false; }
+};
 
 } // namespace
 
@@ -132,23 +182,37 @@ bool ParseOvrLighthouseSettingsJson(const std::string& json_text, std::vector<Ba
     }
 }
 
-bool ParseSpaceSyncConfigJson(const std::string& json_text, MountCalibration& out) {
+bool ParseSpaceSyncConfigJson(const std::string& json_text, MountCalibration& out,
+                              const std::string& preferred_tracker_serial) {
     out = MountCalibration{};
     try {
         auto root = json::parse(StripUtf8Bom(json_text));
         json entry;
         if (root.is_array()) {
-            for (const auto& item : root) {
-                if (item.is_object() && item.value("validProfile", false)) {
-                    entry = item;
-                    break;
+            if (!preferred_tracker_serial.empty()) {
+                for (const auto& item : root) {
+                    if (item.is_object() && item.value("validProfile", false) &&
+                        item.value("tracker_serial", "") == preferred_tracker_serial) {
+                        entry = item;
+                        break;
+                    }
+                }
+            } else {
+                for (const auto& item : root) {
+                    if (item.is_object() && item.value("validProfile", false)) {
+                        entry = item;
+                        break;
+                    }
+                }
+                if (entry.is_null() && !root.empty() && root[0].is_object()) {
+                    entry = root[0];
                 }
             }
-            if (entry.is_null() && !root.empty() && root[0].is_object()) {
-                entry = root[0];
-            }
         } else if (root.is_object()) {
-            entry = root;
+            if (preferred_tracker_serial.empty() ||
+                root.value("tracker_serial", "") == preferred_tracker_serial) {
+                entry = root;
+            }
         }
         if (!entry.is_object()) return false;
 
@@ -191,7 +255,7 @@ bool DiscoverOvrBaseStations(std::vector<BaseStationConfig>& out) {
 #endif
 }
 
-bool DiscoverSpaceSyncMount(MountCalibration& out) {
+bool DiscoverSpaceSyncMount(MountCalibration& out, const std::string& preferred_tracker_serial) {
 #ifdef _WIN32
     DWORD type = 0;
     DWORD cb = 0;
@@ -204,9 +268,10 @@ bool DiscoverSpaceSyncMount(MountCalibration& out) {
         return false;
     }
     while (!buf.empty() && buf.back() == '\0') buf.pop_back();
-    return ParseSpaceSyncConfigJson(buf, out);
+    return ParseSpaceSyncConfigJson(buf, out, preferred_tracker_serial);
 #else
     (void)out;
+    (void)preferred_tracker_serial;
     return false;
 #endif
 }
@@ -243,7 +308,9 @@ void DiscoverSteamLighthouseRoles(std::string& head_tracker,
         std::error_code ec;
         if (!fs::is_directory(dir, ec)) continue;
         for (const auto& ent : fs::directory_iterator(dir, ec)) {
-            if (!ent.is_directory()) continue;
+            if (ec) break;
+            std::error_code dir_ec;
+            if (!ent.is_directory(dir_ec) || dir_ec) continue;
             std::string folder = ToUpperAscii(ent.path().filename().string());
             if (folder.rfind("LHR-", 0) != 0) continue;
             std::string cfg_txt = ReadFileText(ent.path() / "config.json");
@@ -288,59 +355,163 @@ BridgeConfig BuildAutoDiscoveredConfig() {
     return cfg;
 }
 
-bool LoadBridgeConfig(const std::string& path, BridgeConfig& out, std::string* err) {
-    out = BuildAutoDiscoveredConfig();
-    std::string text = ReadFileText(path);
-    if (text.empty()) {
-        if (err) *err = "failed to read config file: " + path;
-        return false;
-    }
+bool LoadBridgeConfigFromJson(const std::string& json_text, BridgeConfig& out, std::string* err) {
     try {
-        auto j = json::parse(StripUtf8Bom(text));
-        if (j.contains("headset_ip")) out.headset_ip = j["headset_ip"].get<std::string>();
-        if (j.contains("headset_port")) out.headset_port = j["headset_port"].get<uint16_t>();
-        const int status_port = j.value("status_port", static_cast<int>(out.status_port));
-        if (status_port < 0 || status_port > 65535) {
-            if (err) *err = "status_port must be between 0 and 65535";
+        BridgeConfig candidate = BuildAutoDiscoveredConfig();
+        if (json_text.empty()) {
+            if (err) *err = "config json is empty";
             return false;
         }
-        out.status_port = static_cast<uint16_t>(status_port);
-        if (j.contains("token_hex")) out.token_hex = j["token_hex"].get<std::string>();
-        if (j.contains("head_tracker_serial") && !j["head_tracker_serial"].get<std::string>().empty()) {
-            out.head_tracker_serial = j["head_tracker_serial"].get<std::string>();
-            out.mount.head_tracker_serial = out.head_tracker_serial;
+        const std::string stripped = StripUtf8Bom(json_text);
+        DuplicateKeyDetector dup_check;
+        json::sax_parse(stripped, &dup_check);
+        if (dup_check.has_duplicate) {
+            if (err) *err = "config json contains duplicate property";
+            return false;
         }
-        if (j.contains("keep_on_serials") && j["keep_on_serials"].is_array() && !j["keep_on_serials"].empty()) {
-            out.keep_on_serials = j["keep_on_serials"].get<std::vector<std::string>>();
+        auto j = json::parse(stripped);
+        if (!j.is_object()) {
+            if (err) *err = "config json root must be an object";
+            return false;
+        }
+        if (j.contains("headset_ip")) candidate.headset_ip = j["headset_ip"].get<std::string>();
+        auto parse_port = [&](const char* key, uint16_t& dst) -> bool {
+            if (!j.contains(key) || j[key].is_null()) return true;
+            const auto& v = j[key];
+            if (v.is_number_unsigned()) {
+                const uint64_t raw = v.get<uint64_t>();
+                if (raw > 65535ull) {
+                    if (err) *err = std::string(key) + " must be between 0 and 65535";
+                    return false;
+                }
+                dst = static_cast<uint16_t>(raw);
+                return true;
+            }
+            if (v.is_number_integer()) {
+                const int64_t raw = v.get<int64_t>();
+                if (raw < 0 || raw > 65535) {
+                    if (err) *err = std::string(key) + " must be between 0 and 65535";
+                    return false;
+                }
+                dst = static_cast<uint16_t>(raw);
+                return true;
+            }
+            if (err) *err = std::string(key) + " must be an integer between 0 and 65535";
+            return false;
+        };
+        if (!parse_port("headset_port", candidate.headset_port)) return false;
+        if (!parse_port("status_port", candidate.status_port)) return false;
+        if (j.contains("token_hex")) candidate.token_hex = j["token_hex"].get<std::string>();
+        const std::string auto_head = candidate.head_tracker_serial;
+        const std::string auto_left = candidate.left_controller_serial;
+        const std::string auto_right = candidate.right_controller_serial;
+        const bool explicit_keep_on = j.contains("keep_on_serials") && j["keep_on_serials"].is_array() && !j["keep_on_serials"].empty();
+        if (j.contains("head_tracker_serial") && j["head_tracker_serial"].is_string() && !j["head_tracker_serial"].get<std::string>().empty()) {
+            const std::string chosen_head = j["head_tracker_serial"].get<std::string>();
+            candidate.head_tracker_serial = chosen_head;
+            if (candidate.mount.head_tracker_serial != chosen_head) {
+                // Never apply another tracker's mount transform to a different head tracker:
+                // look up a SpaceSync profile for this exact serial, or leave mount invalid until calibrated/overridden.
+                MountCalibration matched_mount;
+                if (DiscoverSpaceSyncMount(matched_mount, chosen_head) &&
+                    matched_mount.valid && matched_mount.head_tracker_serial == chosen_head) {
+                    candidate.mount = std::move(matched_mount);
+                } else {
+                    candidate.mount = MountCalibration{};
+                    candidate.mount.head_tracker_serial = chosen_head;
+                }
+            }
+            if (!explicit_keep_on) {
+                if (!auto_head.empty() && auto_head != candidate.head_tracker_serial &&
+                    auto_head != auto_left && auto_head != auto_right) {
+                    std::erase(candidate.keep_on_serials, auto_head);
+                }
+                AddUnique(candidate.keep_on_serials, candidate.head_tracker_serial);
+            }
+        }
+        if (explicit_keep_on) {
+            candidate.keep_on_serials = j["keep_on_serials"].get<std::vector<std::string>>();
         }
         if (j.contains("body_tracker_serials") && j["body_tracker_serials"].is_array()) {
-            out.body_tracker_serials = j["body_tracker_serials"].get<std::vector<std::string>>();
+            candidate.body_tracker_serials = j["body_tracker_serials"].get<std::vector<std::string>>();
         }
-        if (!out.head_tracker_serial.empty()) {
-            std::erase(out.body_tracker_serials, out.head_tracker_serial);
+        if (!candidate.head_tracker_serial.empty()) {
+            std::erase(candidate.body_tracker_serials, candidate.head_tracker_serial);
         }
-        out.auto_power_off_unknown_trackers_on_exit = j.value("auto_power_off_unknown_trackers_on_exit", out.auto_power_off_unknown_trackers_on_exit);
-        out.enable_ble_power = j.value("enable_ble_power", out.enable_ble_power);
-        out.no_pose_grace_sec = j.contains("no_pose_grace_sec") ? j.at("no_pose_grace_sec").get<int>()
-            : j.value("hmd_no_pose_grace_sec", out.no_pose_grace_sec);
-        out.bs_sleep_grace_sec = j.value("bs_sleep_grace_sec", out.bs_sleep_grace_sec);
-        out.head_tracker_idle_off_sec = j.value("head_tracker_idle_off_sec", out.head_tracker_idle_off_sec);
-        out.body_tracker_idle_off_sec = j.value("body_tracker_idle_off_sec", out.body_tracker_idle_off_sec);
-        out.controller_idle_off_sec = j.value("controller_idle_off_sec", out.controller_idle_off_sec);
-        out.power_off_body_trackers_on_steamvr_exit = j.value("power_off_body_trackers_on_steamvr_exit", out.power_off_body_trackers_on_steamvr_exit);
-        out.steamvr_handoff_delay_ms = j.value("steamvr_handoff_delay_ms", out.steamvr_handoff_delay_ms);
-        out.lease_ms = j.value("lease_ms", out.lease_ms);
-        out.suppress_hand_tracking = j.value("suppress_hand_tracking", out.suppress_hand_tracking);
-        out.steamvr_suppress_hand_tracking = j.value("steamvr_suppress_hand_tracking", out.steamvr_suppress_hand_tracking);
-        out.steamvr_overlay_pulse = j.value("steamvr_overlay_pulse", out.steamvr_overlay_pulse);
-        out.auto_release_for_hand_tracking = j.value("auto_release_for_hand_tracking", out.auto_release_for_hand_tracking);
-        out.knuckles_putdown_sec = j.value("knuckles_putdown_sec", out.knuckles_putdown_sec);
-        out.default_main_hand_right = j.value("default_main_hand_right", out.default_main_hand_right);
-        out.use_explicit_grip = j.value("use_explicit_grip", out.use_explicit_grip);
-        out.send_hz = j.contains("send_hz") ? j.at("send_hz").get<int>() : j.value("poll_hz", out.send_hz);
-        out.room_map_path = j.value("room_map_path", out.room_map_path);
-        out.steam_db_path = j.value("steam_db_path", out.steam_db_path);
-        out.steam_config_dir = j.value("steam_config_dir", out.steam_config_dir);
+        if (!auto_left.empty()) std::erase(candidate.body_tracker_serials, auto_left);
+        if (!auto_right.empty()) std::erase(candidate.body_tracker_serials, auto_right);
+        if (!explicit_keep_on) {
+            for (const auto& body : candidate.body_tracker_serials) {
+                if (body == auto_left || body == auto_right) continue;
+                std::erase(candidate.keep_on_serials, body);
+            }
+        }
+        auto parse_int_range = [&](const char* key, int& dst, int64_t min_v, int64_t max_v) -> bool {
+            if (!j.contains(key)) return true;
+            const auto& v = j.at(key);
+            if (v.is_number_unsigned()) {
+                const uint64_t raw = v.get<uint64_t>();
+                if (raw > static_cast<uint64_t>(max_v) || static_cast<int64_t>(raw) < min_v) {
+                    if (err) *err = std::string(key) + " must be an integer between " + std::to_string(min_v) + " and " + std::to_string(max_v);
+                    return false;
+                }
+                dst = static_cast<int>(raw);
+                return true;
+            }
+            if (v.is_number_integer()) {
+                const int64_t raw = v.get<int64_t>();
+                if (raw < min_v || raw > max_v) {
+                    if (err) *err = std::string(key) + " must be an integer between " + std::to_string(min_v) + " and " + std::to_string(max_v);
+                    return false;
+                }
+                dst = static_cast<int>(raw);
+                return true;
+            }
+            if (err) *err = std::string(key) + " must be an integer between " + std::to_string(min_v) + " and " + std::to_string(max_v);
+            return false;
+        };
+        constexpr int64_t kMaxInt = std::numeric_limits<int>::max();
+        candidate.auto_power_off_unknown_trackers_on_exit = j.value("auto_power_off_unknown_trackers_on_exit", candidate.auto_power_off_unknown_trackers_on_exit);
+        candidate.enable_ble_power = j.value("enable_ble_power", candidate.enable_ble_power);
+        if (j.contains("no_pose_grace_sec")) {
+            if (!parse_int_range("no_pose_grace_sec", candidate.no_pose_grace_sec, 0, kMaxInt)) return false;
+        } else {
+            if (!parse_int_range("hmd_no_pose_grace_sec", candidate.no_pose_grace_sec, 0, kMaxInt)) return false;
+        }
+        if (!parse_int_range("bs_sleep_grace_sec", candidate.bs_sleep_grace_sec, 0, kMaxInt)) return false;
+        if (!parse_int_range("head_tracker_idle_off_sec", candidate.head_tracker_idle_off_sec, 0, kMaxInt)) return false;
+        if (!parse_int_range("body_tracker_idle_off_sec", candidate.body_tracker_idle_off_sec, 0, kMaxInt)) return false;
+        if (!parse_int_range("controller_idle_off_sec", candidate.controller_idle_off_sec, 0, kMaxInt)) return false;
+        candidate.power_off_body_trackers_on_steamvr_exit = j.value("power_off_body_trackers_on_steamvr_exit", candidate.power_off_body_trackers_on_steamvr_exit);
+        if (!parse_int_range("steamvr_handoff_delay_ms", candidate.steamvr_handoff_delay_ms, 0, kMaxInt)) return false;
+        if (!parse_int_range("lease_ms", candidate.lease_ms, 0, kMaxInt)) return false;
+        candidate.suppress_hand_tracking = j.value("suppress_hand_tracking", candidate.suppress_hand_tracking);
+        candidate.steamvr_suppress_hand_tracking = j.value("steamvr_suppress_hand_tracking", candidate.steamvr_suppress_hand_tracking);
+        candidate.steamvr_overlay_pulse = j.value("steamvr_overlay_pulse", candidate.steamvr_overlay_pulse);
+        candidate.auto_release_for_hand_tracking = j.value("auto_release_for_hand_tracking", candidate.auto_release_for_hand_tracking);
+        if (j.contains("knuckles_putdown_sec")) {
+            const auto& v = j.at("knuckles_putdown_sec");
+            if (!v.is_number()) {
+                if (err) *err = "knuckles_putdown_sec must be a finite number between 0.2 and 10.0";
+                return false;
+            }
+            const double val = v.get<double>();
+            if (!std::isfinite(val) || val < 0.2 || val > 10.0) {
+                if (err) *err = "knuckles_putdown_sec must be a finite number between 0.2 and 10.0";
+                return false;
+            }
+            candidate.knuckles_putdown_sec = val;
+        }
+        candidate.default_main_hand_right = j.value("default_main_hand_right", candidate.default_main_hand_right);
+        candidate.use_explicit_grip = j.value("use_explicit_grip", candidate.use_explicit_grip);
+        if (j.contains("send_hz")) {
+            if (!parse_int_range("send_hz", candidate.send_hz, 30, 250)) return false;
+        } else {
+            if (!parse_int_range("poll_hz", candidate.send_hz, 30, 250)) return false;
+        }
+        candidate.room_map_path = j.value("room_map_path", candidate.room_map_path);
+        candidate.steam_db_path = j.value("steam_db_path", candidate.steam_db_path);
+        candidate.steam_config_dir = j.value("steam_config_dir", candidate.steam_config_dir);
 
         auto load_offset = [&](const char* key, HandOffsetConfig& dst) {
             if (!j.contains(key) || !j[key].is_object()) return;
@@ -352,52 +523,122 @@ bool LoadBridgeConfig(const std::string& path, BridgeConfig& out, std::string* e
             dst.pitch_deg = o.value("pitch_deg", dst.pitch_deg);
             dst.roll_deg = o.value("roll_deg", dst.roll_deg);
         };
-        load_offset("left_aim_offset", out.left_aim_offset);
-        load_offset("right_aim_offset", out.right_aim_offset);
-        load_offset("left_grip_offset", out.left_grip_offset);
-        load_offset("right_grip_offset", out.right_grip_offset);
+        load_offset("left_aim_offset", candidate.left_aim_offset);
+        load_offset("right_aim_offset", candidate.right_aim_offset);
+        load_offset("left_grip_offset", candidate.left_grip_offset);
+        load_offset("right_grip_offset", candidate.right_grip_offset);
 
         if (j.contains("mount") && j["mount"].is_object()) {
             const auto& m = j["mount"];
             if (m.value("override_spacesync", false)) {
-                out.mount.rel_q = Quat{m.value("rel_qw", 1.0), m.value("rel_qx", 0.0),
-                                       m.value("rel_qy", 0.0), m.value("rel_qz", 0.0)}.normalized();
-                out.mount.rel_t = {m.value("rel_tx", 0.0), m.value("rel_ty", 0.0), m.value("rel_tz", 0.0)};
-                out.mount.hmd_scale = m.value("hmd_scale", 1.0);
-                out.mount.valid = true;
+                candidate.mount.rel_q = Quat{m.value("rel_qw", 1.0), m.value("rel_qx", 0.0),
+                                             m.value("rel_qy", 0.0), m.value("rel_qz", 0.0)}.normalized();
+                candidate.mount.rel_t = {m.value("rel_tx", 0.0), m.value("rel_ty", 0.0), m.value("rel_tz", 0.0)};
+                candidate.mount.hmd_scale = m.value("hmd_scale", 1.0);
+                candidate.mount.valid = true;
             }
         }
 
-        if (j.contains("base_stations") && j["base_stations"].is_array() && !j["base_stations"].empty()) {
-            out.base_stations.clear();
-            for (const auto& b : j["base_stations"]) {
-                BaseStationConfig bs;
-                bs.name = b.value("name", "");
-                bs.mac = b.value("mac", "");
-                bs.managed = b.value("managed", true);
-                bs.version = (b.value("version", 1) == 2) ? BaseStationVersion::V2_VALVE : BaseStationVersion::V1_HTC;
-                if (b.contains("id_hex")) {
-                    ParseHex32(b["id_hex"].get<std::string>(), bs.id);
+        if (j.contains("base_stations") && !j["base_stations"].is_null()) {
+            if (!j["base_stations"].is_array()) {
+                if (err) *err = "base_stations must be an array";
+                return false;
+            }
+            if (!j["base_stations"].empty()) {
+                candidate.base_stations.clear();
+                std::unordered_set<uint64_t> seen_macs;
+                for (size_t idx = 0; idx < j["base_stations"].size(); ++idx) {
+                    const auto& b = j["base_stations"][idx];
+                    if (!b.is_object()) {
+                        if (err) *err = "base_stations[" + std::to_string(idx) + "] must be an object";
+                        return false;
+                    }
+                    BaseStationConfig bs;
+                    bs.name = b.value("name", "");
+                    bs.mac = b.value("mac", "");
+                    bs.managed = b.value("managed", true);
+                    uint64_t parsed_mac = 0;
+                    if (!ParseBluetoothMac(bs.mac, parsed_mac)) {
+                        if (err) *err = "base_stations[" + std::to_string(idx) + "] has invalid Bluetooth MAC";
+                        return false;
+                    }
+                    if (!seen_macs.insert(parsed_mac).second) {
+                        if (err) *err = "base_stations[" + std::to_string(idx) + "] duplicates Bluetooth MAC";
+                        return false;
+                    }
+                    int ver = 1;
+                    if (b.contains("version") && !b["version"].is_null()) {
+                        if (b["version"].is_number_unsigned()) {
+                            const uint64_t raw_ver = b["version"].get<uint64_t>();
+                            if (raw_ver != 1 && raw_ver != 2) {
+                                if (err) *err = "base_stations[" + std::to_string(idx) + "] unsupported version (expected 1 or 2)";
+                                return false;
+                            }
+                            ver = static_cast<int>(raw_ver);
+                        } else if (b["version"].is_number_integer()) {
+                            const int64_t raw_ver = b["version"].get<int64_t>();
+                            if (raw_ver != 1 && raw_ver != 2) {
+                                if (err) *err = "base_stations[" + std::to_string(idx) + "] unsupported version (expected 1 or 2)";
+                                return false;
+                            }
+                            ver = static_cast<int>(raw_ver);
+                        } else {
+                            if (err) *err = "base_stations[" + std::to_string(idx) + "] version must be 1 or 2";
+                            return false;
+                        }
+                    }
+                    bs.version = (ver == 2) ? BaseStationVersion::V2_VALVE : BaseStationVersion::V1_HTC;
+                    if (b.contains("id_hex") && !b["id_hex"].is_null()) {
+                        if (!b["id_hex"].is_string()) {
+                            if (err) *err = "base_stations[" + std::to_string(idx) + "] id_hex must be a string";
+                            return false;
+                        }
+                        std::string id_str = b["id_hex"].get<std::string>();
+                        const size_t first = id_str.find_first_not_of(" \t\r\n");
+                        if (first != std::string::npos) {
+                            const size_t last = id_str.find_last_not_of(" \t\r\n");
+                            id_str = id_str.substr(first, last - first + 1);
+                            if (!ParseStrictHex32(id_str, bs.id)) {
+                                if (err) *err = "base_stations[" + std::to_string(idx) + "] has invalid id_hex";
+                                return false;
+                            }
+                        }
+                    }
+                    if (bs.managed && bs.version == BaseStationVersion::V1_HTC && bs.id == 0) {
+                        if (err) *err = "base_stations[" + std::to_string(idx) + "] managed HTC V1 station requires non-zero id_hex";
+                        return false;
+                    }
+                    candidate.base_stations.push_back(bs);
                 }
-                out.base_stations.push_back(bs);
             }
         }
-        if (!out.steam_config_dir.empty() && out.left_controller_serial.empty() && out.right_controller_serial.empty()) {
+        if (!candidate.steam_config_dir.empty() && candidate.left_controller_serial.empty() && candidate.right_controller_serial.empty()) {
             std::vector<std::string> controllers, body_trackers;
-            DiscoverSteamLighthouseRoles(out.head_tracker_serial, controllers, body_trackers,
-                                         out.left_controller_serial, out.right_controller_serial, out.steam_config_dir);
-            if (!j.contains("keep_on_serials")) {
-                for (const auto& c : controllers) AddUnique(out.keep_on_serials, c);
+            DiscoverSteamLighthouseRoles(candidate.head_tracker_serial, controllers, body_trackers,
+                                         candidate.left_controller_serial, candidate.right_controller_serial, candidate.steam_config_dir);
+            for (const auto& c : controllers) std::erase(candidate.body_tracker_serials, c);
+            if (!explicit_keep_on) {
+                for (const auto& c : controllers) AddUnique(candidate.keep_on_serials, c);
             }
             if (!j.contains("body_tracker_serials")) {
-                for (const auto& t : body_trackers) AddUnique(out.body_tracker_serials, t);
+                for (const auto& t : body_trackers) AddUnique(candidate.body_tracker_serials, t);
             }
         }
+        out = std::move(candidate);
         return true;
     } catch (const std::exception& e) {
         if (err) *err = e.what();
         return false;
     }
+}
+
+bool LoadBridgeConfig(const std::string& path, BridgeConfig& out, std::string* err) {
+    std::string text = ReadFileText(path);
+    if (text.empty()) {
+        if (err) *err = "failed to read config file: " + path;
+        return false;
+    }
+    return LoadBridgeConfigFromJson(text, out, err);
 }
 
 bool SaveBridgeConfig(const std::string& path, const BridgeConfig& cfg, std::string* err) {

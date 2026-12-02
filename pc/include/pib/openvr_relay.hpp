@@ -23,6 +23,7 @@ class OpenVrRelay {
 public:
     explicit OpenVrRelay(const BridgeConfig& cfg);
     ~OpenVrRelay();
+    void UpdateConfig(const BridgeConfig& cfg) { cfg_ = cfg; }
     bool Start(std::string* err = nullptr);
     bool IsRunning() const;
     bool ObserverActive() const;

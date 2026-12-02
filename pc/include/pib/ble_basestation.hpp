@@ -20,6 +20,17 @@ std::array<uint8_t, 20> BuildHtcV1PowerPacket(BaseStationPowerCommand cmd, uint3
 uint8_t BuildValveV2PowerByte(BaseStationPowerCommand cmd);
 ObservedBaseStationPower DecodeValveV2PowerByte(uint8_t value);
 
+// Flatten CR/LF inside station names or BLE error strings so every BLE log record stays single-line.
+inline std::string SanitizeBleLogToken(std::string_view input) {
+    std::string out;
+    out.reserve(input.size());
+    for (char c : input) {
+        if (c == '\r' || c == '\n') out.push_back(' ');
+        else out.push_back(c);
+    }
+    return out;
+}
+
 namespace detail {
 
 // An unpaired device may be absent from the WinRT cache until an advertisement is received.

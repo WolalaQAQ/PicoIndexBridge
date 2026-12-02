@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <filesystem>
+#include <random>
 #include <nlohmann/json.hpp>
 
 namespace pib {
@@ -37,10 +39,83 @@ const char* StationStateName(BaseStationState state) {
     }
 }
 
+bool SameStation(const BaseStationConfig& a, const BaseStationConfig& b) {
+    uint64_t mac_a = 0, mac_b = 0;
+    if (!a.mac.empty() && !b.mac.empty() && ParseBluetoothMac(a.mac, mac_a) && ParseBluetoothMac(b.mac, mac_b)) {
+        return mac_a == mac_b;
+    }
+    if (a.id != 0 && b.id != 0) return a.id == b.id;
+    return !a.name.empty() && a.name == b.name;
+}
+
+std::string GenerateInstanceId() {
+    std::random_device rd;
+    uint32_t words[4]{rd(), rd(), rd(), rd()};
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(32, '0');
+    for (size_t i = 0; i < 4; ++i) {
+        for (size_t j = 0; j < 8; ++j) {
+            out[i * 8 + j] = kHex[(words[i] >> ((7 - j) * 4)) & 0xFu];
+        }
+    }
+    return out;
+}
+
+std::string UrlDecodeUtf8(std::string_view in) {
+    auto hex = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '%' && i + 2 < in.size()) {
+            const int hi = hex(in[i + 1]);
+            const int lo = hex(in[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(in[i]);
+    }
+    return out;
+}
+
+std::wstring Utf8ToWide(const std::string& utf8) {
+    if (utf8.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), n);
+    return out;
+}
+
+bool SameConfigPath(const std::string& a_utf8, const std::string& b_utf8) {
+    if (a_utf8.empty() || b_utf8.empty()) return false;
+    const std::filesystem::path pa(Utf8ToWide(a_utf8));
+    const std::filesystem::path pb(Utf8ToWide(b_utf8));
+    std::error_code ec;
+    if (std::filesystem::equivalent(pa, pb, ec) && !ec) return true;
+    const auto na = pa.lexically_normal().wstring();
+    const auto nb = pb.lexically_normal().wstring();
+    return !na.empty() && _wcsicmp(na.c_str(), nb.c_str()) == 0;
+}
+
 } // namespace
 
-StatusApi::StatusApi(const std::vector<BaseStationConfig>& stations)
-    : snapshot_(std::make_shared<Published>()) {
+StatusApi::StatusApi(const std::vector<BaseStationConfig>& stations,
+                     bool no_ble_override,
+                     std::string config_path,
+                     bool config_explicit)
+    : snapshot_(std::make_shared<Published>()),
+      instance_id_(GenerateInstanceId()),
+      no_ble_override_(no_ble_override),
+      config_path_(std::move(config_path)),
+      config_explicit_(config_explicit) {
     for (const auto& station : stations) stations_.push_back({station});
 }
 
@@ -63,7 +138,7 @@ void StatusApi::Stop() {
     }
 }
 
-bool StatusApi::Start(uint16_t port, BleRequest request, std::string& error) {
+bool StatusApi::Start(uint16_t port, BleRequest request, std::string& error, ReloadRequest reload_request) {
     const auto fail = [&](const char* op, int code) {
         error = std::string(op) + " failed (Winsock " + std::to_string(code) + ")";
         return false;
@@ -88,6 +163,7 @@ bool StatusApi::Start(uint16_t port, BleRequest request, std::string& error) {
         return fail("getsockname", WSAGetLastError());
     port_ = ntohs(addr.sin_port);
     ble_request_ = std::move(request);
+    reload_request_ = std::move(reload_request);
     worker_ = std::jthread([this](std::stop_token stop) { Run(stop); });
     return true;
 }
@@ -113,6 +189,25 @@ void StatusApi::Publish(StatusSnapshot snapshot) {
     if (lock) snapshot_.swap(next);
 }
 
+void StatusApi::UpdateBaseStations(const std::vector<BaseStationConfig>& stations) {
+    std::lock_guard lock(ble_mutex_);
+    std::vector<Station> next;
+    next.reserve(stations.size());
+    for (const auto& cfg : stations) {
+        Station entry{cfg};
+        for (const auto& prev : stations_) {
+            if (SameStation(prev.config, cfg)) {
+                entry.awake = prev.awake;
+                entry.last_ok = prev.last_ok;
+                entry.last_sleep_ok = prev.last_sleep_ok;
+                break;
+            }
+        }
+        next.push_back(std::move(entry));
+    }
+    stations_ = std::move(next);
+}
+
 void StatusApi::BleLog(std::string line) {
     std::lock_guard lock(ble_mutex_);
     Append(ble_logs_, std::move(line));
@@ -120,6 +215,7 @@ void StatusApi::BleLog(std::string line) {
 
 void StatusApi::BleResult(size_t index, BaseStationPowerCommand cmd, bool ok) {
     std::lock_guard lock(ble_mutex_);
+    if (index >= stations_.size()) return;
     auto& station = stations_[index];
     station.last_ok = ok;
     if (ok) {
@@ -130,11 +226,36 @@ void StatusApi::BleResult(size_t index, BaseStationPowerCommand cmd, bool ok) {
     }
 }
 
+void StatusApi::BleResultByStation(const BaseStationConfig& target, BaseStationPowerCommand cmd, bool ok) {
+    std::lock_guard lock(ble_mutex_);
+    for (auto& station : stations_) {
+        if (!SameStation(station.config, target)) continue;
+        station.last_ok = ok;
+        if (ok) {
+            station.awake = cmd == BaseStationPowerCommand::Wake;
+            station.last_sleep_ok = (cmd == BaseStationPowerCommand::Sleep)
+                ? std::chrono::steady_clock::now()
+                : std::chrono::steady_clock::time_point{};
+        }
+        return;
+    }
+}
+
 void StatusApi::BleObserved(size_t index, ObservedBaseStationPower state) {
     if (state == ObservedBaseStationPower::Unknown) return;
     std::lock_guard lock(ble_mutex_);
     if (index >= stations_.size()) return;
     stations_[index].awake = (state == ObservedBaseStationPower::Awake);
+}
+
+void StatusApi::BleObservedByStation(const BaseStationConfig& target, ObservedBaseStationPower state) {
+    if (state == ObservedBaseStationPower::Unknown) return;
+    std::lock_guard lock(ble_mutex_);
+    for (auto& station : stations_) {
+        if (!SameStation(station.config, target)) continue;
+        station.awake = (state == ObservedBaseStationPower::Awake);
+        return;
+    }
 }
 
 void StatusApi::SyncOpticalBaseStations(const std::vector<uint32_t>& seen_ids, bool mark_all_asleep) {
@@ -182,8 +303,9 @@ std::string StatusApi::StatusJson() {
     for (const auto& station : stations) {
         char id[9];
         std::snprintf(id, sizeof(id), "%08X", static_cast<unsigned>(station.config.id));
-        stations_json.push_back({{"name", station.config.name}, {"id_hex", id}, {"managed", station.config.managed},
-                                 {"awake", station.awake},
+        stations_json.push_back({{"name", station.config.name}, {"mac", station.config.mac}, {"id_hex", id},
+                                 {"version", station.config.version == BaseStationVersion::V2_VALVE ? 2 : 1},
+                                 {"managed", station.config.managed}, {"awake", station.awake},
                                  {"last_ok", station.last_ok.has_value() ? json(*station.last_ok) : json(nullptr)}});
     }
     const auto& s = snap->data;
@@ -193,7 +315,10 @@ std::string StatusApi::StatusJson() {
                                 {"tracking", d.tracking}, {"battery_pct", d.battery_pct}, {"charging", d.charging}});
     }
     return json{
-        {"pid", s.pid}, {"uptime_sec", s.uptime_sec}, {"loop_hz", s.loop_hz}, {"tx_hz", s.tx_hz},
+        {"service", "pico_index_bridge"},
+        {"pid", s.pid}, {"instance_id", instance_id_}, {"no_ble", no_ble_override_},
+        {"config_path", config_path_}, {"config_explicit", config_explicit_},
+        {"uptime_sec", s.uptime_sec}, {"loop_hz", s.loop_hz}, {"tx_hz", s.tx_hz},
         {"steamvr_running", s.steamvr.any()}, {"vrserver_running", s.steamvr.vrserver},
         {"vrmonitor_running", s.steamvr.vrmonitor}, {"lh_active", s.lh_active},
         {"openvr_active", s.openvr_active}, {"observer_active", s.observer_active},
@@ -259,6 +384,9 @@ void StatusApi::Serve(uintptr_t socket) {
     const std::string origin = "http://" + host;
     bool host_seen = false;
     bool allowed = true;
+    std::string_view expected_config_sha256;
+    std::string_view expected_config_path_encoded;
+    std::string_view expected_instance_id;
     for (size_t pos = line_end + 2; pos < headers_end;) {
         const size_t end = req.find("\r\n", pos);
         const auto header = req.substr(pos, end - pos);
@@ -275,6 +403,12 @@ void StatusApi::Serve(uintptr_t socket) {
             host_seen = true;
         } else if (colon == 6 && _strnicmp(header.data(), "Origin", 6) == 0) {
             allowed &= value == origin;
+        } else if (colon == 19 && _strnicmp(header.data(), "X-PIB-Config-Sha256", 19) == 0) {
+            expected_config_sha256 = value;
+        } else if (colon == 17 && _strnicmp(header.data(), "X-PIB-Config-Path", 17) == 0) {
+            expected_config_path_encoded = value;
+        } else if (colon == 17 && _strnicmp(header.data(), "X-PIB-Instance-Id", 17) == 0) {
+            expected_instance_id = value;
         }
         pos = end + 2;
     }
@@ -283,12 +417,81 @@ void StatusApi::Serve(uintptr_t socket) {
     } else if (line == "GET /api/status") {
         Reply(socket, "200 OK", StatusJson());
     } else if (line == "POST /api/shutdown") {
-        Reply(socket, "200 OK", R"({"ok":true})");
-        shutdown_requested_.store(true, std::memory_order_relaxed);
+        if (!expected_instance_id.empty() && expected_instance_id != instance_id_) {
+            Reply(socket, "409 Conflict", R"({"ok":false,"instance_mismatch":true,"message":"daemon instance id mismatch"})");
+        } else {
+            Reply(socket, "200 OK", R"({"ok":true})");
+            shutdown_requested_.store(true, std::memory_order_relaxed);
+        }
+    } else if (line.starts_with("POST /api/shutdown/")) {
+        const auto target_id = line.substr(sizeof("POST /api/shutdown/") - 1);
+        if (target_id.empty() || target_id != instance_id_ ||
+            (!expected_instance_id.empty() && expected_instance_id != instance_id_)) {
+            Reply(socket, "409 Conflict", R"({"ok":false,"instance_mismatch":true,"message":"daemon instance id mismatch"})");
+        } else {
+            Reply(socket, "200 OK", R"({"ok":true})");
+            shutdown_requested_.store(true, std::memory_order_relaxed);
+        }
     } else if (line == "POST /api/ble/wake" || line == "POST /api/ble/sleep") {
-        const auto cmd = line.ends_with("wake") ? BaseStationPowerCommand::Wake : BaseStationPowerCommand::Sleep;
-        if (ble_request_ && ble_request_(cmd)) Reply(socket, "200 OK", R"({"ok":true})");
-        else Reply(socket, "503 Service Unavailable", R"({"ok":false})");
+        if (!expected_instance_id.empty() && expected_instance_id != instance_id_) {
+            Reply(socket, "409 Conflict", R"({"ok":false,"instance_mismatch":true,"message":"daemon instance id mismatch"})");
+        } else {
+            const auto cmd = line.ends_with("wake") ? BaseStationPowerCommand::Wake : BaseStationPowerCommand::Sleep;
+            if (ble_request_ && ble_request_(cmd)) Reply(socket, "200 OK", R"({"ok":true})");
+            else Reply(socket, "503 Service Unavailable", R"({"ok":false})");
+        }
+    } else if (line.starts_with("POST /api/ble/wake/") || line.starts_with("POST /api/ble/sleep/")) {
+        const bool is_wake = line.starts_with("POST /api/ble/wake/");
+        const auto target_id = line.substr(is_wake ? sizeof("POST /api/ble/wake/") - 1 : sizeof("POST /api/ble/sleep/") - 1);
+        if (target_id.empty() || target_id != instance_id_ ||
+            (!expected_instance_id.empty() && expected_instance_id != instance_id_)) {
+            Reply(socket, "409 Conflict", R"({"ok":false,"instance_mismatch":true,"message":"daemon instance id mismatch"})");
+        } else {
+            const auto cmd = is_wake ? BaseStationPowerCommand::Wake : BaseStationPowerCommand::Sleep;
+            if (ble_request_ && ble_request_(cmd)) Reply(socket, "200 OK", R"({"ok":true})");
+            else Reply(socket, "503 Service Unavailable", R"({"ok":false})");
+        }
+    } else if (line == "POST /api/reload") {
+        if (!reload_request_) {
+            Reply(socket, "503 Service Unavailable", R"({"ok":false,"restart_required":false,"error":"reload unsupported"})");
+        } else if (!expected_instance_id.empty() && expected_instance_id != instance_id_) {
+            Reply(socket, "409 Conflict", R"({"ok":false,"instance_mismatch":true,"message":"daemon instance id mismatch"})");
+        } else {
+            try {
+                ReloadResult res{};
+                if (!expected_config_path_encoded.empty() &&
+                    !SameConfigPath(UrlDecodeUtf8(expected_config_path_encoded), config_path_)) {
+                    res = {false, false, true, false, "daemon is bound to a different config path"};
+                } else {
+                    res = reload_request_(expected_config_sha256);
+                }
+                const std::string payload = json{
+                    {"ok", res.ok},
+                    {"restart_required", res.restart_required},
+                    {"config_mismatch", res.config_mismatch},
+                    {"indeterminate", res.indeterminate},
+                    {"pid", static_cast<uint32_t>(GetCurrentProcessId())},
+                    {"instance_id", instance_id_},
+                    {"no_ble", no_ble_override_},
+                    {"config_path", config_path_},
+                    {"config_explicit", config_explicit_},
+                    {"message", res.message}
+                }.dump(-1, ' ', false, json::error_handler_t::replace);
+                if (res.ok) Reply(socket, "200 OK", payload);
+                else if (res.config_mismatch) Reply(socket, "412 Precondition Failed", payload);
+                else if (res.indeterminate) Reply(socket, "504 Gateway Timeout", payload);
+                else if (res.restart_required) Reply(socket, "409 Conflict", payload);
+                else Reply(socket, "400 Bad Request", payload);
+            } catch (const std::exception& e) {
+                const std::string payload = json{
+                    {"ok", false}, {"restart_required", false}, {"config_mismatch", false},
+                    {"indeterminate", false}, {"message", e.what()}
+                }.dump(-1, ' ', false, json::error_handler_t::replace);
+                Reply(socket, "500 Internal Server Error", payload);
+            } catch (...) {
+                Reply(socket, "500 Internal Server Error", R"({"ok":false,"restart_required":false,"message":"reload failed"})");
+            }
+        }
     } else {
         Reply(socket, "404 Not Found", R"({"ok":false})");
     }

@@ -49,6 +49,11 @@ ControllerArbiter::ControllerArbiter(const BridgeConfig& cfg)
     : auto_release_for_hand_tracking_(cfg.auto_release_for_hand_tracking),
       knuckles_putdown_ms_(cfg.knuckles_putdown_sec * 1000.0) {}
 
+void ControllerArbiter::UpdateConfig(const BridgeConfig& cfg) {
+    auto_release_for_hand_tracking_ = cfg.auto_release_for_hand_tracking;
+    knuckles_putdown_ms_ = cfg.knuckles_putdown_sec * 1000.0;
+}
+
 ArbitrationDecision ControllerArbiter::Evaluate(const ArbitrationInputs& in) {
     constexpr uint64_t kTrackingLossGraceMs = 300;
     constexpr uint64_t kPendingIntentMs = 10'000; // Bounded wait for optics/alignment after a prewake.
@@ -171,6 +176,10 @@ void PowerManager::UpdateConfig(const BridgeConfig& cfg) {
     if (!cfg_.head_tracker_serial.empty()) keep_on_set_.insert(cfg_.head_tracker_serial);
     for (const auto& s : cfg_.keep_on_serials) keep_on_set_.insert(s);
     for (const auto& s : cfg_.body_tracker_serials) body_tracker_set_.insert(s);
+    if (!cfg_.power_off_body_trackers_on_steamvr_exit) {
+        pending_post_steamvr_body_off_ = false;
+        post_steamvr_body_off_deadline_ = 0.0;
+    }
 }
 
 bool PowerManager::IsKeepOnSerial(const std::string& serial) const {
@@ -390,23 +399,24 @@ PowerActions PowerManager::Evaluate(const PowerInputs& in) {
     //    Power off all connected body trackers (non-allowlisted trackers) while keeping
     //    the head tracker + Knuckles ON so user seamlessly resumes PICO OS control.
     //    If head_tracker_serial is unconfigured, only power off explicit body_tracker_serials.
-    if (pending_post_steamvr_body_off_) {
+    if (pending_post_steamvr_body_off_ && cfg_.power_off_body_trackers_on_steamvr_exit) {
         if (in.now_sec > post_steamvr_body_off_deadline_) {
             pending_post_steamvr_body_off_ = false;
         } else {
             for (const auto& d : in.devices) {
-                if (!d.connected || d.charging) continue;
+                if (!live_tracker(d)) continue;
                 if (IsKeepOnSerial(d.serial)) continue;
                 if (sleep_sync_ && sleep_sync_->targets.contains(d.serial)) continue;
                 const bool unknown_allowed = cfg_.auto_power_off_unknown_trackers_on_exit &&
                                              !cfg_.head_tracker_serial.empty();
-                bool is_body = IsExplicitBodyTracker(d.serial) ||
-                               (unknown_allowed && d.is_tracker && !d.is_controller);
+                bool is_body = IsExplicitBodyTracker(d.serial) || unknown_allowed;
                 if (is_body) {
                     act.power_off_devices.push_back({d.serial, "steamvr_handoff"});
                 }
             }
         }
+    } else if (pending_post_steamvr_body_off_) {
+        pending_post_steamvr_body_off_ = false;
     }
 
     // 3. Track each controller's and tracker's idle deadline independently of base station state.
@@ -621,6 +631,11 @@ PowerActions PowerManager::Evaluate(const PowerInputs& in) {
             else grace_reason_ = "controllers_offline";
         }
 
+        if (bs_state_ == BaseStationState::GraceCountdown && !grace_start_sec_) {
+            grace_start_sec_ = in.now_sec;
+            if (grace_reason_.empty()) grace_reason_ = "controllers_offline";
+        }
+
         if (grace_start_sec_) {
             act.bs_reason = grace_reason_;
             const double elapsed = in.now_sec - *grace_start_sec_;
@@ -642,6 +657,9 @@ PowerActions PowerManager::Evaluate(const PowerInputs& in) {
             }
         }
     } else {
+        if (bs_state_ == BaseStationState::GraceCountdown) {
+            bs_state_ = BaseStationState::Awake;
+        }
         grace_start_sec_.reset();
         if (sleep_sync_ && sleep_sync_->reason != "manual_bs_sleep") sleep_sync_.reset();
     }

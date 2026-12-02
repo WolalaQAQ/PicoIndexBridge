@@ -16,9 +16,15 @@ public partial class MainWindow : Window
     private StationRow[] stationRows = [];
     private string[] logs = [];
     private VisualStatus? lastHealth;
+    private string? pendingUpdateUrl;
+    private string? pendingUpdateTag;
+    private int? renderedPid;
+    private string? renderedInstanceId;
     internal event Action? StartRequested;
     internal event Action? OpenConfigRequested;
-    internal event Action<DaemonCommand>? CommandRequested;
+    internal event Action? ExportDiagnosticsRequested;
+    internal event Action<string>? OpenUpdateRequested;
+    internal event Action<DaemonCommand, int?, string?>? CommandRequested;
     internal bool AllowClose { get; set; }
 
     public MainWindow()
@@ -63,7 +69,12 @@ public partial class MainWindow : Window
         WakeButton.Content = L10n.T("唤醒基站", "Wake Stations");
         SleepButton.Content = L10n.T("休眠基站", "Sleep Stations");
         LogTitle.Text = L10n.T($"实时日志 · {logs.Length} 条", $"Live Logs · {logs.Length}");
+        ExportDiagnosticsButton.Content = L10n.T("导出诊断包", "Export Diagnostics");
         CopyButton.Content = L10n.T("复制日志", "Copy Logs");
+        UpdateOpenButton.Content = L10n.T("前往下载", "Download");
+        UpdateDismissButton.Content = L10n.T("忽略", "Dismiss");
+        if (pendingUpdateTag is not null)
+            UpdateBannerText.Text = FormatUpdateBanner(pendingUpdateTag);
         LogCaption.Text = L10n.T("最近 80 条 · 保留守护进程时间戳", "Last 80 lines · daemon timestamps preserved");
         LastSample.Text = L10n.T("本机状态 · —", "Local · —");
         Feedback.Text = L10n.T("关闭窗口后继续在托盘运行。", "Closing this window keeps PicoIndexBridge running in the tray.");
@@ -105,6 +116,7 @@ public partial class MainWindow : Window
     internal void SetControls(bool apiReady, bool mayStart, bool installed, bool busy, bool hasManagedStations = true)
     {
         WakeButton.IsEnabled = SleepButton.IsEnabled = apiReady && hasManagedStations && !busy;
+        OpenConfigButton.IsEnabled = !busy;
         StartButton.Visibility = mayStart ? Visibility.Visible : Visibility.Collapsed;
         StartButton.IsEnabled = installed && !busy;
         StartButton.ToolTip = installed
@@ -115,8 +127,29 @@ public partial class MainWindow : Window
 
     internal void SetFeedback(string message) => Feedback.Text = message;
 
+    internal void ShowUpdateBanner(string tagName, string releaseUrl)
+    {
+        pendingUpdateTag = tagName;
+        pendingUpdateUrl = releaseUrl;
+        UpdateBannerText.Text = FormatUpdateBanner(tagName);
+        UpdateBanner.Visibility = Visibility.Visible;
+    }
+
+    internal void HideUpdateBanner()
+    {
+        pendingUpdateTag = null;
+        pendingUpdateUrl = null;
+        UpdateBanner.Visibility = Visibility.Collapsed;
+    }
+
+    private static string FormatUpdateBanner(string tagName) =>
+        L10n.T($"发现新版本 {tagName}（当前 v{UpdateChecker.FormatVersion(UpdateChecker.CurrentVersion())}）。",
+               $"Update {tagName} available (current v{UpdateChecker.FormatVersion(UpdateChecker.CurrentVersion())}).");
+
     internal void RenderStatus(BridgeStatus? status, VisualStatus health)
     {
+        renderedPid = status?.Pid;
+        renderedInstanceId = string.IsNullOrWhiteSpace(status?.InstanceId) ? null : status.InstanceId.Trim();
         if (lastHealth != health)
         {
             lastHealth = health;
@@ -231,6 +264,13 @@ public partial class MainWindow : Window
 
     private void OnStart(object sender, RoutedEventArgs e) => StartRequested?.Invoke();
     private void OnOpenConfig(object sender, RoutedEventArgs e) => OpenConfigRequested?.Invoke();
-    private void OnWake(object sender, RoutedEventArgs e) => CommandRequested?.Invoke(DaemonCommand.Wake);
-    private void OnSleep(object sender, RoutedEventArgs e) => CommandRequested?.Invoke(DaemonCommand.Sleep);
+    private void OnExportDiagnostics(object sender, RoutedEventArgs e) => ExportDiagnosticsRequested?.Invoke();
+    private void OnOpenUpdate(object sender, RoutedEventArgs e)
+    {
+        if (!string.IsNullOrWhiteSpace(pendingUpdateUrl))
+            OpenUpdateRequested?.Invoke(pendingUpdateUrl);
+    }
+    private void OnDismissUpdate(object sender, RoutedEventArgs e) => HideUpdateBanner();
+    private void OnWake(object sender, RoutedEventArgs e) => CommandRequested?.Invoke(DaemonCommand.Wake, renderedPid, renderedInstanceId);
+    private void OnSleep(object sender, RoutedEventArgs e) => CommandRequested?.Invoke(DaemonCommand.Sleep, renderedPid, renderedInstanceId);
 }

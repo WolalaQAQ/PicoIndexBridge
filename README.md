@@ -42,7 +42,7 @@ Verified on **PICO 4 Pro** (PICO OS 5.13.7, Android 10, Magisk + ReZygisk, SELin
 
 ### Decoupled Base-Station Power & Tray Panel
 - **WinRT BLE power management**: Wakes and sleeps HTC Base Station 1.0 (`0xCB00`/`0xCB01`) and Valve Base Station 2.0 (`0x1525`) directly from Windows Bluetooth, including pre-wake on controller/tracker activity before putting on the headset.
-- **Windows tray UI (`pib_gui.exe`)**: Shows bridge health, headset SLAM, Knuckles battery/pose, Lighthouse base-station status, manual wake/sleep controls (manual sleep also powers off active Lighthouse controllers and trackers outside SteamVR), and live logs over loopback HTTP (`127.0.0.1:29756`).
+- **Windows tray UI (`pib_gui.exe`)**: Shows bridge health, headset SLAM, Knuckles battery/pose, Lighthouse base-station status, manual wake/sleep controls (manual sleep also powers off active Lighthouse controllers and trackers outside SteamVR), hot-reload settings without restarting the daemon, visual device-role & base-station management, GitHub update checks, one-click sanitized diagnostics export, and live logs over loopback HTTP (`127.0.0.1:29756`).
 
 ## Requirements
 
@@ -125,7 +125,7 @@ After the headset reboots, launch **PicoIndexBridge** from the Start Menu (or ru
 | `status_port` | `29756` | Loopback HTTP status API port used by `pib_gui.exe` |
 | `suppress_hand_tracking` | `false` | Pause `pvrtracking` while virtual controllers are active in PICO native OS |
 | `steamvr_suppress_hand_tracking` | `true` | Pause `pvrtracking` during active Knuckles gameplay in SteamVR and restore after putdown |
-| `steamvr_overlay_pulse` | `false` | Enable `L3 + R3` performance-overlay pulse in SteamVR (Virtual Desktop only; off by default to avoid spawning ghost controllers in VD) |
+| `steamvr_overlay_pulse` | `false` | Enable `L3 + R3` performance-overlay pulse in SteamVR (Virtual Desktop only; any stale PICO controllers are cleared automatically) |
 | `auto_release_for_hand_tracking` | `true` | Release virtual Knuckles on putdown when headset hand tracking is enabled |
 | `knuckles_putdown_sec` | `1.0` | Stationary untouched duration (seconds) before switching to hand tracking |
 | `default_main_hand_right` | `true` | Initial primary pointer hand when both Knuckles are connected |

@@ -87,9 +87,9 @@ int IBaseStationBleController::SendCommandAll(const std::vector<BaseStationConfi
         bool ok = SendCommand(bs, cmd, &err);
         if (ok) {
             ++ok_count;
-            if (logs) logs->push_back("BLE OK: " + bs.name + " (" + bs.mac + ")");
+            if (logs) logs->push_back("BLE OK: " + SanitizeBleLogToken(bs.name) + " (" + SanitizeBleLogToken(bs.mac) + ")");
         } else if (logs) {
-            logs->push_back("BLE FAIL: " + bs.name + " (" + bs.mac + "): " + err);
+            logs->push_back("BLE FAIL: " + SanitizeBleLogToken(bs.name) + " (" + SanitizeBleLogToken(bs.mac) + "): " + SanitizeBleLogToken(err));
         }
     }
     return ok_count;

@@ -42,7 +42,7 @@ PicoIndexBridge 让你无需启动 SteamVR，就能用 Valve Index 指虎（Knuc
 
 ### 基站蓝牙电源与托盘控制面板
 - **WinRT BLE 基站电源**：直接通过 Windows 蓝牙唤醒/休眠 HTC 1.0（`0xCB00`/`0xCB01`）和 Valve 2.0（`0x1525`）基站，支持戴头显前拿起指虎自动预唤醒。
-- **Windows 托盘面板（`pib_gui.exe`）**：通过本机回环 HTTP（`127.0.0.1:29756`）查看桥接、头显 6DoF、指虎电量与位姿、基站状态、手动唤醒/休眠（非 SteamVR 状态下手动休眠会一并关闭运行中的指虎与定位器）及实时日志。
+- **Windows 托盘面板（`pib_gui.exe`）**：通过本机回环 HTTP（`127.0.0.1:29756`）查看桥接、头显 6DoF、指虎电量与位姿、基站状态、手动唤醒/休眠（非 SteamVR 状态下手动休眠会一并关闭运行中的指虎与定位器）、免重启配置热生效、设备角色与基站管理开关、GitHub 版本更新检查、一键导出脱敏诊断包及实时日志。
 
 ## 使用要求
 
@@ -125,7 +125,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install-pico-index-bridge.
 | `status_port` | `29756` | 本机回环 HTTP 状态接口端口（供 `pib_gui.exe` 使用） |
 | `suppress_hand_tracking` | `false` | PICO 原生桌面虚拟手柄激活时是否停掉 `pvrtracking` |
 | `steamvr_suppress_hand_tracking` | `true` | SteamVR 游玩拿起指虎时暂停系统手追，放下后自动恢复 |
-| `steamvr_overlay_pulse` | `false` | 是否启用 SteamVR 下的 `L3 + R3` 性能浮窗快捷键（仅 Virtual Desktop，默认关闭以避免在 VD 中引入浮空原厂手柄） |
+| `steamvr_overlay_pulse` | `false` | 是否启用 SteamVR 下的 `L3 + R3` 性能浮窗快捷键（仅 Virtual Desktop；残留浮空原厂手柄会自动清理） |
 | `auto_release_for_hand_tracking` | `true` | 头显开启手追时，放下指虎静止自动释放虚拟手柄切回裸手 |
 | `knuckles_putdown_sec` | `1.0` | 松开触摸板且静止多少秒后切换回手追 |
 | `default_main_hand_right` | `true` | 双指虎同时在线时的默认主手 |

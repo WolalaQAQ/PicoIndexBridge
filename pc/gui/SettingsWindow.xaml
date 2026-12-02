@@ -107,7 +107,7 @@
                         <CheckBox x:Name="AutoReleaseBox" Content="放下指虎静止后自动切回裸手"/>
                         <CheckBox x:Name="MainHandRightBox" Content="默认主手为右手"/>
                         <CheckBox x:Name="SteamvrOverlayPulseBox" Content="启用 SteamVR 双摇杆 (L3+R3) 性能浮窗快捷键"/>
-                        <TextBlock x:Name="SteamvrOverlayPulseHint" Text="仅 Virtual Desktop 使用；开启后按 L3+R3 可能会触发浮空原厂手柄。" Style="{StaticResource FieldHint}" Margin="28,-2,0,6"/>
+                        <TextBlock x:Name="SteamvrOverlayPulseHint" Text="仅 Virtual Desktop 使用；残留的浮空原厂手柄会自动清理。" Style="{StaticResource FieldHint}" Margin="28,-2,0,6"/>
 
                         <Border BorderBrush="{StaticResource Divider}" BorderThickness="0,1,0,0" Margin="0,6,0,0" Padding="0,12,0,0">
                             <Grid>
@@ -123,12 +123,13 @@
                 </Border>
 
                 <!-- Base Stations & Power -->
-                <Border Style="{StaticResource SettingsCard}" Margin="0,0,0,8">
+                <Border Style="{StaticResource SettingsCard}">
                     <StackPanel>
                         <TextBlock x:Name="PowerTitle" Text="基站与电源管理" Style="{StaticResource SectionTitle}"/>
                         <CheckBox x:Name="EnableBleBox" Content="启用基站蓝牙自动唤醒与休眠"/>
                         <CheckBox x:Name="BodyOffBox" Content="退出 SteamVR 时自动关闭身体定位器"/>
-                        <CheckBox x:Name="UnknownOffBox" Content="退出时自动关闭未在白名单的定位器"/>
+                        <CheckBox x:Name="UnknownOffBox" Content="退出时自动关闭未在白名单的定位器"
+                                  Checked="OnUnknownOffToggled" Unchecked="OnUnknownOffToggled"/>
 
                         <Grid Margin="0,12,0,0">
                             <Grid.ColumnDefinitions>
@@ -164,6 +165,74 @@
                                 <TextBox x:Name="CtrlOffBox"/>
                             </StackPanel>
                         </Grid>
+                    </StackPanel>
+                </Border>
+
+                <!-- Devices & Base Stations -->
+                <Border Style="{StaticResource SettingsCard}" Margin="0,0,0,8">
+                    <StackPanel>
+                        <TextBlock x:Name="DevicesConfigTitle" Text="设备角色与基站管理" Style="{StaticResource SectionTitle}"/>
+
+                        <TextBlock x:Name="HeadTrackerLabel" Text="头戴定位器序列号" Style="{StaticResource FieldLabel}" Margin="0,0,0,5"/>
+                        <ComboBox x:Name="HeadTrackerBox" IsEditable="True" SelectionChanged="OnHeadTrackerChanged"/>
+                        <TextBlock x:Name="HeadTrackerHint" Text="留空或选择“自动跟随 SpaceSync”时自动同步标定；手动指定后优先作为头戴定位器。" Style="{StaticResource FieldHint}"/>
+
+                        <Border BorderBrush="{StaticResource Divider}" BorderThickness="0,1,0,0" Margin="0,12,0,0" Padding="0,10,0,0">
+                            <StackPanel>
+                                <CheckBox x:Name="CustomBodyTrackersBox" Content="自定义身体定位器列表（关闭则自动从 Steam 识别）"
+                                          Checked="OnCustomBodyToggled" Unchecked="OnCustomBodyToggled"/>
+                                <TextBlock x:Name="BodyTrackersHint" Text="勾选需要随退出 SteamVR 或空闲时自动关机的身体 Tracker。" Style="{StaticResource FieldHint}" Margin="28,-2,0,6"/>
+                                <ItemsControl x:Name="BodyTrackersList" Margin="24,0,0,0">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <CheckBox Content="{Binding Label}" IsChecked="{Binding Selected, Mode=TwoWay}"
+                                                      Click="OnBodyTrackerItemClicked" Margin="0,2,0,2"/>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                                <Border x:Name="BodyUnknownWarningPanel" Visibility="Collapsed" Margin="24,6,0,4"
+                                        Background="#22D9A05B" BorderBrush="#55D9A05B" BorderThickness="1" CornerRadius="9" Padding="10,7">
+                                    <DockPanel>
+                                        <Button x:Name="DisableUnknownOffButton" DockPanel.Dock="Right" Content="关闭该项"
+                                                Click="OnDisableUnknownOff" Padding="10,4" MinHeight="28" Margin="8,0,0,0" VerticalAlignment="Center"/>
+                                        <TextBlock x:Name="BodyUnknownWarningText" Foreground="#E9C28B" FontSize="11.5"
+                                                   TextWrapping="Wrap" VerticalAlignment="Center"/>
+                                    </DockPanel>
+                                </Border>
+                                <TextBlock x:Name="ExtraBodyLabel" Text="补充离线身体定位器序列号（逗号分隔，可选）" Style="{StaticResource FieldLabel}" Margin="24,6,0,4" FontSize="12"/>
+                                <TextBox x:Name="ExtraBodyTrackersBox" Margin="24,0,0,0" FontFamily="{StaticResource Mono}" FontSize="12"/>
+                            </StackPanel>
+                        </Border>
+
+                        <Border BorderBrush="{StaticResource Divider}" BorderThickness="0,1,0,0" Margin="0,12,0,0" Padding="0,10,0,0">
+                            <StackPanel>
+                                <CheckBox x:Name="CustomStationsBox" Content="自定义基站管理开关（关闭则自动跟随 OVRLighthouseManager）"
+                                          Checked="OnCustomStationsToggled" Unchecked="OnCustomStationsToggled"/>
+                                <TextBlock x:Name="StationsManageEmpty" Text="连接守护进程后可自动列出已发现的基站。" Style="{StaticResource FieldHint}" Margin="28,2,0,0"/>
+                                <ItemsControl x:Name="StationsManageList" Margin="24,4,0,0">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <CheckBox Content="{Binding Label}" IsChecked="{Binding Managed, Mode=TwoWay}"
+                                                      Click="OnStationItemClicked" Margin="0,3,0,3"/>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                                <StackPanel x:Name="ExtraStationsPanel" Visibility="Collapsed" Margin="24,6,0,0">
+                                    <TextBlock x:Name="ExtraStationsHint" Style="{StaticResource FieldHint}" Margin="0,0,0,4"/>
+                                    <ItemsControl x:Name="ExtraStationsList">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <DockPanel Margin="0,2,0,2">
+                                                    <Button DockPanel.Dock="Right" Content="{Binding AddLabel}" Tag="{Binding}"
+                                                            Click="OnAddExtraStation" Padding="10,3" MinHeight="26" Margin="8,0,0,0"/>
+                                                    <TextBlock Text="{Binding Label}" Style="{StaticResource Subtle}" VerticalAlignment="Center"/>
+                                                </DockPanel>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
                     </StackPanel>
                 </Border>
 

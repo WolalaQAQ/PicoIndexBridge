@@ -35,6 +35,7 @@
 #include "pib_live_state.h"
 #include "pib/aligner.hpp"
 #include "pib/ble_basestation.hpp"
+#include "pib/ble_worker.hpp"
 #include "pib/config.hpp"
 #include "pib/lighthouse_host.hpp"
 #include "pib/openvr_relay.hpp"
@@ -2592,15 +2593,22 @@ void TestHandPreference() {
     observer.Record(4, &oculus_host, mock_pose_fn, sizeof(vr::DriverPose_t), 4200);
     cleaner.Update(props, poses, true, 4400, 4400, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
     observer.Record(4, &oculus_host, mock_pose_fn, sizeof(vr::DriverPose_t), 4500);
-    cleaner.Update(props, poses, true, 4999, 4999, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
+    // One-sided 400ms Touch pose stall while Knuckles continuously advance (4550..4899 = 349ms > 300ms, < 500ms):
+    // Touch resumes at 4900 -> MUST NOT disconnect! (Distinguishes 500ms guard from 300ms.)
+    cleaner.Update(props, poses, true, 4550, 4550, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
+    cleaner.Update(props, poses, true, 4700, 4700, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
+    cleaner.Update(props, poses, true, 4899, 4899, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
     EXPECT_TRUE(oculus_host.cleared.empty());
-    // Process-wide vrserver stall recovery: both pause at 4999, Knuckles jumps first to 5600 (gap=601ms > 250ms)
+    observer.Record(4, &oculus_host, mock_pose_fn, sizeof(vr::DriverPose_t), 4900);
+    cleaner.Update(props, poses, true, 4950, 4950, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
+    EXPECT_TRUE(oculus_host.cleared.empty());
+    // Process-wide vrserver stall recovery: both pause at 4950, Knuckles jumps first to 5600 (gap=650ms > 250ms)
     // before Touch resumes -> must NOT disconnect on a single post-stall Knuckles sample!
-    // Also test backward timestamp regression when switching to another Knuckles controller (5600 -> 4600):
-    // must reset BOTH endpoints so 5600 - 4600 cannot falsely satisfy the 500ms guard!
-    cleaner.Update(props, poses, true, 4999, 5600, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
+    // Also test backward timestamp regression when switching to another Knuckles controller (5600 -> 4950):
+    // must reset BOTH endpoints so 5600 - 4950 cannot falsely satisfy the 500ms guard!
+    cleaner.Update(props, poses, true, 4950, 5600, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
     cleaner.Update(props, poses, true, 5600, 5600, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
-    cleaner.Update(props, poses, true, 4600, 5650, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
+    cleaner.Update(props, poses, true, 4950, 5650, &own_host, lookup, invalidate, disconnect_if_stale, on_cleared, &ctx);
     EXPECT_TRUE(oculus_host.cleared.empty());
     // Oculus stays silent while Knuckles delivers an unbroken 500ms stream of advancing poses ->
     // ONLY device 4 (oculus/oculus_touch) cleared via oculus_host!
@@ -3066,12 +3074,24 @@ void TestStatusHttpLoopback() {
     using Cmd = pib::BaseStationPowerCommand;
     std::atomic<unsigned> command_mask{0};
     pib::StatusApi api({{"Station \"1\"", "02:00:00:00:00:03", 0x123ABCu}, {"Unmanaged", "", 0,
-                         pib::BaseStationVersion::V1_HTC, false}});
+                         pib::BaseStationVersion::V1_HTC, false}},
+                       false, R"(C:\pib\expected\pib_config.json)", true);
     std::string error;
+    std::atomic<int> reload_mode{0};
+    std::string seen_sha;
     const bool started = api.Start(0, [&](Cmd cmd) {
         command_mask.fetch_or(cmd == Cmd::Wake ? 1u : 2u);
         return true;
-    }, error);
+    }, error, [&](std::string_view expected_sha) -> pib::ReloadResult {
+        seen_sha = std::string(expected_sha);
+        const int mode = reload_mode.load();
+        if (mode == 0) return {true, false, false, false, ""};
+        if (mode == 1) return {false, true, false, false, "restart required"};
+        if (mode == 2) return {false, false, false, false, "invalid config"};
+        if (mode == 3) return {false, false, true, false, "config file mismatch"};
+        if (mode == 4) return {false, false, false, true, "indeterminate"};
+        throw std::runtime_error("simulated reload exception");
+    });
     EXPECT_TRUE(started && api.port() != 0);
     if (!started) return;
     const std::string host = "127.0.0.1:" + std::to_string(api.port());
@@ -3129,10 +3149,12 @@ void TestStatusHttpLoopback() {
     EXPECT_TRUE(response.starts_with("HTTP/1.1 200 OK\r\n"));
     EXPECT_TRUE(response.find("\r\nContent-Type: application/json\r\n") != std::string::npos);
     const auto j = body(response);
-    check_keys(j, {"pid", "uptime_sec", "loop_hz", "tx_hz", "steamvr_running", "vrserver_running",
-                   "vrmonitor_running", "lh_active", "hmd_reachable", "hmd_6dof", "headset_ip",
-                   "openvr_active", "observer_active", "hand_suppressed", "focus_state", "steamvr_takeover",
+    check_keys(j, {"service", "pid", "instance_id", "no_ble", "config_path", "config_explicit", "uptime_sec", "loop_hz", "tx_hz",
+                   "steamvr_running", "vrserver_running", "vrmonitor_running", "lh_active", "hmd_reachable", "hmd_6dof",
+                   "headset_ip", "openvr_active", "observer_active", "hand_suppressed", "focus_state", "steamvr_takeover",
                    "virtual_active", "active_mask", "phys_pico_mask", "active_source", "align", "power", "base_stations", "devices", "logs"});
+    EXPECT_TRUE(j.value("service", std::string{}) == "pico_index_bridge" &&
+                j.value("instance_id", std::string{}) == api.instance_id() && !j.value("no_ble", true));
     if (j.is_object() && j.contains("align") && j.contains("power") && j.contains("devices") &&
         j.contains("base_stations") && j.contains("logs")) {
         check_keys(j.at("align"), {"locked", "pos_err_mm", "rot_err_deg", "hmd_scale", "mount_valid",
@@ -3156,21 +3178,88 @@ void TestStatusHttpLoopback() {
         EXPECT_TRUE(j["base_stations"].is_array() && j["base_stations"].size() == 2);
         if (j["base_stations"].size() == 2) {
             const auto& station = j["base_stations"][0];
-            check_keys(station, {"name", "id_hex", "managed", "awake", "last_ok"});
-            EXPECT_TRUE(station["name"] == "Station \"1\"" && station["id_hex"] == "00123ABC");
+            check_keys(station, {"name", "mac", "id_hex", "version", "managed", "awake", "last_ok"});
+            EXPECT_TRUE(station["name"] == "Station \"1\"" && station["mac"] == "02:00:00:00:00:03" &&
+                        station["id_hex"] == "00123ABC" && station["version"] == 1);
             EXPECT_TRUE(station["awake"] == true && station["last_ok"] == false);
             EXPECT_TRUE(j["base_stations"][1]["managed"] == false && j["base_stations"][1]["last_ok"].is_null());
         }
         EXPECT_TRUE(j["logs"].size() == 80 && j["logs"].front() == "01:02:03 [STAT] line 6" &&
                     j["logs"].back() == "01:02:04 [BLE] write failed");
     }
+    // Hot-updating base stations preserves awake/last_ok for matching stations and supports BleResultByStation
+    api.UpdateBaseStations({{"Station \"1\" Renamed", "02:00:00:00:00:03", 0x123ABCu,
+                             pib::BaseStationVersion::V1_HTC, false},
+                            {"Station 2", "02:00:00:00:00:04", 0xABCDEF01u,
+                             pib::BaseStationVersion::V2_VALVE, true}});
+    api.BleObservedByStation({"", "02:00:00:00:00:04", 0xABCDEF01u, pib::BaseStationVersion::V2_VALVE, true},
+                             pib::ObservedBaseStationPower::Awake);
+    const auto updated = body(request("GET /api/status"));
+    EXPECT_TRUE(updated["base_stations"].size() == 2 &&
+                updated["base_stations"][0]["awake"] == true &&
+                updated["base_stations"][0]["managed"] == false &&
+                updated["base_stations"][1]["version"] == 2 &&
+                updated["base_stations"][1]["awake"] == true);
+
+    // POST /api/reload responses: 200 ok + header, 409 restart_required, 400 error, 412 mismatch, 504 indeterminate, 500 exception, 403 cross-origin
+    EXPECT_TRUE(request("POST /api/reload", "Origin: https://example.invalid\r\n").starts_with("HTTP/1.1 403 "));
+    const auto reload_ok = request("POST /api/reload", "X-PIB-Config-Sha256: abcdef012345\r\n");
+    EXPECT_TRUE(reload_ok.starts_with("HTTP/1.1 200 OK\r\n") && body(reload_ok).value("ok", false) &&
+                !body(reload_ok).value("restart_required", true) && seen_sha == "abcdef012345");
+    reload_mode.store(1);
+    const auto reload_restart = request("POST /api/reload");
+    const auto reload_restart_body = body(reload_restart);
+    EXPECT_TRUE(reload_restart.starts_with("HTTP/1.1 409 Conflict\r\n") &&
+                !reload_restart_body.value("ok", true) && reload_restart_body.value("restart_required", false) &&
+                reload_restart_body.value("pid", 0u) > 0u &&
+                reload_restart_body.value("instance_id", std::string{}) == api.instance_id() &&
+                !reload_restart_body.value("no_ble", true));
+    reload_mode.store(2);
+    const auto reload_err = request("POST /api/reload");
+    EXPECT_TRUE(reload_err.starts_with("HTTP/1.1 400 Bad Request\r\n") &&
+                !body(reload_err).value("ok", true) && !body(reload_err).value("restart_required", true));
+    reload_mode.store(3);
+    const auto reload_mismatch = request("POST /api/reload");
+    EXPECT_TRUE(reload_mismatch.starts_with("HTTP/1.1 412 Precondition Failed\r\n") &&
+                body(reload_mismatch).value("config_mismatch", false));
+    reload_mode.store(4);
+    const auto reload_indet = request("POST /api/reload");
+    EXPECT_TRUE(reload_indet.starts_with("HTTP/1.1 504 Gateway Timeout\r\n") &&
+                body(reload_indet).value("indeterminate", false));
+    reload_mode.store(5);
+    const auto reload_ex = request("POST /api/reload");
+    EXPECT_TRUE(reload_ex.starts_with("HTTP/1.1 500 Internal Server Error\r\n") &&
+                !body(reload_ex).value("ok", true));
+    // X-PIB-Config-Path mismatch must return 412 Precondition Failed BEFORE invoking reload callback
+    reload_mode.store(0);
+    const auto wrong_path = request("POST /api/reload", "X-PIB-Config-Path: C%3A%5Cpib%5Cother%5Cpib_config.json\r\n");
+    EXPECT_TRUE(wrong_path.starts_with("HTTP/1.1 412 Precondition Failed\r\n") &&
+                body(wrong_path).value("config_mismatch", false));
+    const auto right_path = request("POST /api/reload", "X-PIB-Config-Path: C%3A%5Cpib%5Cexpected%5Cpib_config.json\r\n");
+    EXPECT_TRUE(right_path.starts_with("HTTP/1.1 200 OK\r\n") &&
+                body(right_path).value("ok", false) &&
+                body(right_path).value("config_explicit", false));
+    // X-PIB-Instance-Id mismatch on /api/reload must return 409 without reloading
+    const auto wrong_reload_inst = request("POST /api/reload", "X-PIB-Instance-Id: deadbeef0000\r\n");
+    EXPECT_TRUE(wrong_reload_inst.starts_with("HTTP/1.1 409 Conflict\r\n") &&
+                body(wrong_reload_inst).value("instance_mismatch", false));
+
     EXPECT_TRUE(request("GET /api/shutdown").starts_with("HTTP/1.1 404 "));
     EXPECT_TRUE(request("POST /api/shutdown", "Origin: https://example.invalid\r\n").starts_with("HTTP/1.1 403 "));
     EXPECT_TRUE(request("POST /api/shutdown", "host: example.invalid\r\n").starts_with("HTTP/1.1 403 "));
+    // Instance-specific shutdown route rejects wrong ID with 409 without stopping, and accepts matching ID with 200
+    const auto wrong_inst = request("POST /api/shutdown/deadbeef0000");
+    EXPECT_TRUE(wrong_inst.starts_with("HTTP/1.1 409 Conflict\r\n") && !api.shutdown_requested());
+    const auto wrong_hdr = request("POST /api/shutdown", "X-PIB-Instance-Id: deadbeef0000\r\n");
+    EXPECT_TRUE(wrong_hdr.starts_with("HTTP/1.1 409 Conflict\r\n") && !api.shutdown_requested());
     EXPECT_TRUE(!api.shutdown_requested() && command_mask == 0);
-    EXPECT_TRUE(body(request("POST /api/ble/wake")).value("ok", false) && command_mask == 1);
-    EXPECT_TRUE(body(request("POST /api/ble/sleep")).value("ok", false) && command_mask == 3);
-    const auto shutdown = request("POST /api/shutdown");
+    // Instance-specific BLE wake/sleep routes reject wrong IDs with 409 without enqueueing, and accept matching IDs with 200
+    EXPECT_TRUE(request("POST /api/ble/wake/deadbeef0000").starts_with("HTTP/1.1 409 Conflict\r\n") && command_mask == 0);
+    EXPECT_TRUE(request("POST /api/ble/sleep/deadbeef0000").starts_with("HTTP/1.1 409 Conflict\r\n") && command_mask == 0);
+    EXPECT_TRUE(request("POST /api/ble/wake", "X-PIB-Instance-Id: deadbeef0000\r\n").starts_with("HTTP/1.1 409 Conflict\r\n") && command_mask == 0);
+    EXPECT_TRUE(body(request("POST /api/ble/wake/" + api.instance_id(), "X-PIB-Instance-Id: " + api.instance_id() + "\r\n")).value("ok", false) && command_mask == 1);
+    EXPECT_TRUE(body(request("POST /api/ble/sleep/" + api.instance_id(), "X-PIB-Instance-Id: " + api.instance_id() + "\r\n")).value("ok", false) && command_mask == 3);
+    const auto shutdown = request("POST /api/shutdown/" + api.instance_id(), "X-PIB-Instance-Id: " + api.instance_id() + "\r\n");
     EXPECT_TRUE(shutdown.starts_with("HTTP/1.1 200 OK\r\n") && body(shutdown).value("ok", false));
     EXPECT_TRUE(api.shutdown_requested());
 }
@@ -3551,6 +3640,439 @@ void TestPowerManagerChargingAndExternalSync() {
     auto reclaimed = arb.Evaluate(ain);
     EXPECT_TRUE(reclaimed.source == pib::ControllerSource::Knuckles &&
                 std::string_view(reclaimed.reason) == "knuckles_intent");
+
+    // 8. ControllerArbiter::UpdateConfig applies auto_release_for_hand_tracking and knuckles_putdown_sec live.
+    pib::BridgeConfig hot_cfg{};
+    hot_cfg.auto_release_for_hand_tracking = true;
+    hot_cfg.knuckles_putdown_sec = 0.4;
+    arb.UpdateConfig(hot_cfg);
+    ain.knuckles_streaming = true;
+    ain.now_ms = 5000;
+    EXPECT_TRUE(arb.Evaluate(ain).source == pib::ControllerSource::Knuckles);
+    ain.now_ms = 5450;
+    EXPECT_TRUE(arb.Evaluate(ain).source == pib::ControllerSource::Hand);
+    hot_cfg.auto_release_for_hand_tracking = false;
+    arb.UpdateConfig(hot_cfg);
+    ain.now_ms = 5500;
+    EXPECT_TRUE(arb.Evaluate(ain).source == pib::ControllerSource::Knuckles);
+
+    // 9. Disabling power_off_body_trackers_on_steamvr_exit cancels an already-armed exit shutdown window,
+    //    and a controller serial accidentally listed in body_tracker_serials is never powered off on exit.
+    pib::BridgeConfig exit_cfg{};
+    exit_cfg.head_tracker_serial = "head";
+    exit_cfg.body_tracker_serials = {"body1", "left_ctl"};
+    exit_cfg.power_off_body_trackers_on_steamvr_exit = true;
+    pib::PowerManager pm_exit(exit_cfg);
+    pib::PowerInputs ein{};
+    ein.steamvr_running = true;
+    ein.now_sec = 10.0;
+    pm_exit.Evaluate(ein);
+    ein.steamvr_running = false;
+    ein.devices = {
+        {"left_ctl", true, false, true, false, true, false, 80, false, true},
+        {"body1", false, true, true, false, true, false, 80, false, true}
+    };
+    ein.now_sec = 11.0;
+    auto exit_act = pm_exit.Evaluate(ein);
+    EXPECT_TRUE(exit_act.power_off_devices.size() == 1 && exit_act.power_off_devices[0].serial == "body1");
+    // Now hot-disable power_off_body_trackers_on_steamvr_exit within the 25s window: a newly appearing body2 must NOT power off!
+    exit_cfg.power_off_body_trackers_on_steamvr_exit = false;
+    pm_exit.UpdateConfig(exit_cfg);
+    ein.devices.push_back({"body2", false, true, true, false, true, false, 80, false, true});
+    ein.now_sec = 15.0;
+    EXPECT_TRUE(pm_exit.Evaluate(ein).power_off_devices.empty());
+
+    // 10. Disabling and re-enabling BLE (or losing/restoring managed stations) during GraceCountdown
+    //     without intervening device activity must re-arm a fresh countdown and eventually sleep bases.
+    pib::BridgeConfig ble_cfg{};
+    ble_cfg.enable_ble_power = true;
+    ble_cfg.bs_sleep_grace_sec = 30;
+    pib::PowerManager pm_ble(ble_cfg);
+    pib::PowerInputs bin{};
+    bin.ble_power_available = true;
+    bin.steamvr_running = true;
+    bin.now_sec = 10.0;
+    EXPECT_TRUE(pm_ble.Evaluate(bin).wake_base_stations);
+    EXPECT_TRUE(pm_ble.bs_state() == pib::BaseStationState::Awake);
+    // Enter GraceCountdown
+    bin.steamvr_running = false;
+    bin.now_sec = 20.0;
+    EXPECT_TRUE(!pm_ble.Evaluate(bin).sleep_base_stations);
+    EXPECT_TRUE(pm_ble.bs_state() == pib::BaseStationState::GraceCountdown);
+    // Disable BLE power mid-countdown
+    ble_cfg.enable_ble_power = false;
+    pm_ble.UpdateConfig(ble_cfg);
+    bin.now_sec = 25.0;
+    EXPECT_TRUE(!pm_ble.Evaluate(bin).sleep_base_stations);
+    EXPECT_TRUE(pm_ble.bs_state() == pib::BaseStationState::Awake);
+    // Re-enable BLE power while still idle -> must establish a fresh 30s countdown and sleep at t=60
+    ble_cfg.enable_ble_power = true;
+    pm_ble.UpdateConfig(ble_cfg);
+    bin.now_sec = 30.0;
+    EXPECT_TRUE(!pm_ble.Evaluate(bin).sleep_base_stations);
+    EXPECT_TRUE(pm_ble.bs_state() == pib::BaseStationState::GraceCountdown);
+    bin.now_sec = 60.0;
+    EXPECT_TRUE(pm_ble.Evaluate(bin).sleep_base_stations);
+    EXPECT_TRUE(pm_ble.bs_state() == pib::BaseStationState::UnknownAsleep);
+    // Same sequence for removing and restoring the last managed station (ble_power_available false -> true)
+    bin.steamvr_running = true;
+    bin.now_sec = 100.0;
+    EXPECT_TRUE(pm_ble.Evaluate(bin).wake_base_stations);
+    bin.steamvr_running = false;
+    bin.now_sec = 110.0;
+    pm_ble.Evaluate(bin);
+    EXPECT_TRUE(pm_ble.bs_state() == pib::BaseStationState::GraceCountdown);
+    bin.ble_power_available = false;
+    bin.now_sec = 115.0;
+    pm_ble.Evaluate(bin);
+    EXPECT_TRUE(pm_ble.bs_state() == pib::BaseStationState::Awake);
+    bin.ble_power_available = true;
+    bin.now_sec = 120.0;
+    pm_ble.Evaluate(bin);
+    EXPECT_TRUE(pm_ble.bs_state() == pib::BaseStationState::GraceCountdown);
+    bin.now_sec = 150.0;
+    EXPECT_TRUE(pm_ble.Evaluate(bin).sleep_base_stations);
+
+    // 11. LoadBridgeConfigFromJson parses a single buffer atomically, validates explicit base_stations,
+    //     and leaves `out` untouched on failure
+    pib::BridgeConfig parsed_buf{};
+    parsed_buf.send_hz = 144;
+    std::string buf_err;
+    EXPECT_TRUE(!pib::LoadBridgeConfigFromJson("{bad json", parsed_buf, &buf_err));
+    EXPECT_TRUE(parsed_buf.send_hz == 144);
+    EXPECT_TRUE(!pib::LoadBridgeConfigFromJson(
+        R"({"base_stations":[{"name":"Future","mac":"02:00:00:00:00:01","id_hex":"11223344","version":3,"managed":true}]})",
+        parsed_buf, &buf_err));
+    EXPECT_TRUE(!pib::LoadBridgeConfigFromJson(
+        R"({"base_stations":[{"name":"BadMac","mac":"not-a-mac","id_hex":"11223344","version":1,"managed":true}]})",
+        parsed_buf, &buf_err));
+    EXPECT_TRUE(!pib::LoadBridgeConfigFromJson(
+        R"({"base_stations":[{"name":"V1ZeroId","mac":"02:00:00:00:00:01","id_hex":"00000000","version":1,"managed":true}]})",
+        parsed_buf, &buf_err));
+    EXPECT_TRUE(!pib::LoadBridgeConfigFromJson(
+        R"({"base_stations":{"name":"Only this one"}})",
+        parsed_buf, &buf_err));
+    // Duplicate normalized MACs across colon and compact forms must be rejected
+    EXPECT_TRUE(!pib::LoadBridgeConfigFromJson(
+        R"({"base_stations":[{"name":"A","mac":"02:00:00:00:00:01","version":2,"managed":false},{"name":"B","mac":"020000000001","version":2,"managed":true}]})",
+        parsed_buf, &buf_err));
+    // Repeated base_stations key (e.g. explicit list followed by empty []) must be rejected instead of falling back to discovery
+    EXPECT_TRUE(!pib::LoadBridgeConfigFromJson(
+        R"({"base_stations":[{"name":"A","mac":"02:00:00:00:00:01","version":2,"managed":true}],"base_stations":[]})",
+        parsed_buf, &buf_err));
+    // Large 64-bit ports wrapping to 0 in 16/32-bit int must be rejected
+    EXPECT_TRUE(!pib::LoadBridgeConfigFromJson(R"({"status_port":4294967296})", parsed_buf, &buf_err));
+    EXPECT_TRUE(!pib::LoadBridgeConfigFromJson(R"({"headset_port":65536})", parsed_buf, &buf_err));
+    EXPECT_TRUE(!pib::LoadBridgeConfigFromJson(R"({"headset_port":-1})", parsed_buf, &buf_err));
+    // Large 64-bit versions wrapping to 1/2 in 32-bit int must be rejected
+    EXPECT_TRUE(!pib::LoadBridgeConfigFromJson(
+        R"({"base_stations":[{"name":"Wrap1","mac":"02:00:00:00:00:01","version":4294967297,"managed":true}]})",
+        parsed_buf, &buf_err));
+    EXPECT_TRUE(!pib::LoadBridgeConfigFromJson(
+        R"({"base_stations":[{"name":"Wrap2","mac":"02:00:00:00:00:01","version":18446744073709551615,"managed":true}]})",
+        parsed_buf, &buf_err));
+    EXPECT_TRUE(!pib::LoadBridgeConfigFromJson(
+        R"({"base_stations":[{"name":"BadIdChars","mac":"02:00:00:00:00:01","id_hex":"12zz34","version":2,"managed":true}]})",
+        parsed_buf, &buf_err));
+    EXPECT_TRUE(!pib::LoadBridgeConfigFromJson(
+        R"({"base_stations":[{"name":"V1WhitespaceId","mac":"02:00:00:00:00:01","id_hex":"   ","version":1,"managed":true}]})",
+        parsed_buf, &buf_err));
+    // Fractional or out-of-range timing/rate values must be rejected (never silently truncated to int)
+    EXPECT_TRUE(!pib::LoadBridgeConfigFromJson(R"({"send_hz": 120.9})", parsed_buf, &buf_err));
+    EXPECT_TRUE(!pib::LoadBridgeConfigFromJson(R"({"bs_sleep_grace_sec": 0.75})", parsed_buf, &buf_err));
+    EXPECT_TRUE(!pib::LoadBridgeConfigFromJson(R"({"no_pose_grace_sec": -1})", parsed_buf, &buf_err));
+    EXPECT_TRUE(!pib::LoadBridgeConfigFromJson(R"({"send_hz": 10})", parsed_buf, &buf_err));
+    EXPECT_TRUE(!pib::LoadBridgeConfigFromJson(R"({"knuckles_putdown_sec": 0.05})", parsed_buf, &buf_err));
+    EXPECT_TRUE(pib::LoadBridgeConfigFromJson(
+        R"({"send_hz": 90, "status_port": 29756, "base_stations":[{"name":"V1HexPrefix","mac":"02:00:00:00:00:01","id_hex":"0x12345678","version":1,"managed":true},{"name":"V2WhitespaceId","mac":"02:00:00:00:00:02","id_hex":"   ","version":2,"managed":true},{"name":"V1Unmanaged","mac":"02:00:00:00:00:03","id_hex":"00000000","version":1,"managed":false}]})",
+        parsed_buf, &buf_err));
+    EXPECT_TRUE(parsed_buf.send_hz == 90 && parsed_buf.base_stations.size() == 3 &&
+                parsed_buf.base_stations[0].id == 0x12345678u && parsed_buf.base_stations[1].id == 0u);
+
+    // 12. Selecting a different head tracker never reuses the previous tracker's SpaceSync mount calibration
+    const std::string two_profiles = R"([
+        {"tracker_serial":"LHR-HEAD-A","hmd_serial":"HMD1","validProfile":true,"hmdScale":1.01,"rel_qw":1,"rel_qx":0,"rel_qy":0,"rel_qz":0,"rel_tx":0.1,"rel_ty":0.2,"rel_tz":0.3},
+        {"tracker_serial":"LHR-HEAD-B","hmd_serial":"HMD1","validProfile":true,"hmdScale":1.02,"rel_qw":1,"rel_qx":0,"rel_qy":0,"rel_qz":0,"rel_tx":-0.1,"rel_ty":0.0,"rel_tz":0.05}
+    ])";
+    pib::MountCalibration matched_b{};
+    EXPECT_TRUE(pib::ParseSpaceSyncConfigJson(two_profiles, matched_b, "LHR-HEAD-B"));
+    EXPECT_TRUE(matched_b.valid && matched_b.head_tracker_serial == "LHR-HEAD-B" && std::abs(matched_b.rel_t.x + 0.1) < 1e-6);
+    pib::MountCalibration unmatched_c{};
+    EXPECT_TRUE(!pib::ParseSpaceSyncConfigJson(two_profiles, unmatched_c, "LHR-HEAD-C") && !unmatched_c.valid);
+    pib::BridgeConfig other_head{};
+    EXPECT_TRUE(pib::LoadBridgeConfigFromJson(R"({"head_tracker_serial":"LHR-UNMATCHED-TEST-999"})", other_head, &buf_err));
+    EXPECT_TRUE(other_head.head_tracker_serial == "LHR-UNMATCHED-TEST-999" && !other_head.mount.valid);
+
+    // 13. AsyncBleWorker concurrency:
+    //     (a) Older in-flight Wake unwinding after BLE disable must NEVER erase a newer queued Sleep.
+    //     (b) Newly managed station added while BLE is disabled is woken on re-enable when Awake.
+    struct MockBleRecord {
+        std::string mac;
+        pib::BaseStationPowerCommand cmd;
+    };
+    struct BlockingMockBle final : pib::IBaseStationBleController {
+        std::mutex m;
+        std::condition_variable cv;
+        bool hold_first_write = false;
+        bool in_first_write = false;
+        bool release_first_write = false;
+        std::vector<MockBleRecord> calls;
+
+        bool SendCommand(const pib::BaseStationConfig& bs, pib::BaseStationPowerCommand cmd, std::string*) override {
+            std::unique_lock<std::mutex> lk(m);
+            calls.push_back({bs.mac, cmd});
+            if (hold_first_write && calls.size() == 1) {
+                in_first_write = true;
+                cv.notify_all();
+                cv.wait(lk, [&] { return release_first_write; });
+            }
+            cv.notify_all();
+            return true;
+        }
+        pib::ObservedBaseStationPower QueryPowerState(const pib::BaseStationConfig&, std::string*) override {
+            return pib::ObservedBaseStationPower::Unknown;
+        }
+    };
+
+    const pib::BaseStationConfig st_a{"BS-A", "02:00:00:00:00:01", 0x11111111u, pib::BaseStationVersion::V1_HTC, true};
+    const pib::BaseStationConfig st_b{"BS-B", "02:00:00:00:00:02", 0x22222222u, pib::BaseStationVersion::V1_HTC, true};
+    {
+        auto ctrl_owner = std::make_unique<BlockingMockBle>();
+        auto* mock = ctrl_owner.get();
+        mock->hold_first_write = true;
+        pib::StatusApi st_api({st_a, st_b});
+        pib::AsyncBleWorker worker(std::move(ctrl_owner), {st_a, st_b}, true, st_api);
+        worker.Enqueue(pib::BaseStationPowerCommand::Wake, "test_wake", 0);
+        {
+            std::unique_lock<std::mutex> lk(mock->m);
+            EXPECT_TRUE(mock->cv.wait_for(lk, std::chrono::seconds(2), [&] { return mock->in_first_write; }));
+        }
+        // Queue newer Sleep, then disable automatic BLE BEFORE releasing Wake on station A
+        worker.Enqueue(pib::BaseStationPowerCommand::Sleep, "test_sleep", 0);
+        worker.UpdateConfig({st_a, st_b}, false, pib::BaseStationState::UnknownAsleep, false);
+        {
+            std::lock_guard<std::mutex> lk(mock->m);
+            mock->release_first_write = true;
+        }
+        mock->cv.notify_all();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        // Re-enable automatic BLE while UnknownAsleep -> must replay the newer Sleep for BOTH A and B!
+        worker.UpdateConfig({st_a, st_b}, true, pib::BaseStationState::UnknownAsleep, false);
+        {
+            std::unique_lock<std::mutex> lk(mock->m);
+            EXPECT_TRUE(mock->cv.wait_for(lk, std::chrono::seconds(2), [&] { return mock->calls.size() >= 3; }));
+            int sleep_a = 0, sleep_b = 0;
+            for (const auto& c : mock->calls) {
+                if (c.cmd == pib::BaseStationPowerCommand::Sleep && c.mac == st_a.mac) ++sleep_a;
+                if (c.cmd == pib::BaseStationPowerCommand::Sleep && c.mac == st_b.mac) ++sleep_b;
+            }
+            EXPECT_TRUE(sleep_a == 1 && sleep_b == 1);
+        }
+    }
+    {
+        auto ctrl_owner = std::make_unique<BlockingMockBle>();
+        auto* mock = ctrl_owner.get();
+        pib::BaseStationConfig st_b_off = st_b;
+        st_b_off.managed = false;
+        pib::StatusApi st_api({st_a, st_b_off});
+        pib::AsyncBleWorker worker(std::move(ctrl_owner), {st_a, st_b_off}, false, st_api);
+        // Enable station B while automatic BLE is disabled and bases are Awake
+        worker.UpdateConfig({st_a, st_b}, false, pib::BaseStationState::Awake, false);
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        {
+            std::lock_guard<std::mutex> lk(mock->m);
+            EXPECT_TRUE(mock->calls.empty());
+        }
+        // Re-enable automatic BLE without changing station list -> station B must be woken without cycling A
+        worker.UpdateConfig({st_a, st_b}, true, pib::BaseStationState::Awake, false);
+        {
+            std::unique_lock<std::mutex> lk(mock->m);
+            EXPECT_TRUE(mock->cv.wait_for(lk, std::chrono::seconds(2), [&] { return mock->calls.size() == 1; }));
+            EXPECT_TRUE(mock->calls[0].mac == st_b.mac && mock->calls[0].cmd == pib::BaseStationPowerCommand::Wake);
+        }
+    }
+    // 14. Station enabled during GraceCountdown:
+    //     (a) Resuming Awake wakes the newly managed station.
+    //     (b) Resolving to UnknownAsleep discards the pending wake.
+    {
+        auto ctrl_owner = std::make_unique<BlockingMockBle>();
+        auto* mock = ctrl_owner.get();
+        pib::BaseStationConfig st_b_off = st_b;
+        st_b_off.managed = false;
+        pib::StatusApi st_api({st_a, st_b_off});
+        pib::AsyncBleWorker worker(std::move(ctrl_owner), {st_a, st_b_off}, true, st_api);
+        worker.UpdateConfig({st_a, st_b}, true, pib::BaseStationState::GraceCountdown, false);
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        {
+            std::lock_guard<std::mutex> lk(mock->m);
+            EXPECT_TRUE(mock->calls.empty());
+        }
+        worker.OnPowerState(pib::BaseStationState::Awake, false);
+        {
+            std::unique_lock<std::mutex> lk(mock->m);
+            EXPECT_TRUE(mock->cv.wait_for(lk, std::chrono::seconds(2), [&] { return mock->calls.size() == 1; }));
+            EXPECT_TRUE(mock->calls[0].mac == st_b.mac && mock->calls[0].cmd == pib::BaseStationPowerCommand::Wake);
+        }
+    }
+    {
+        auto ctrl_owner = std::make_unique<BlockingMockBle>();
+        auto* mock = ctrl_owner.get();
+        pib::BaseStationConfig st_b_off = st_b;
+        st_b_off.managed = false;
+        pib::StatusApi st_api({st_a, st_b_off});
+        pib::AsyncBleWorker worker(std::move(ctrl_owner), {st_a, st_b_off}, true, st_api);
+        worker.UpdateConfig({st_a, st_b}, true, pib::BaseStationState::GraceCountdown, false);
+        worker.OnPowerState(pib::BaseStationState::UnknownAsleep, false);
+        worker.OnPowerState(pib::BaseStationState::Awake, false);
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        {
+            std::lock_guard<std::mutex> lk(mock->m);
+            EXPECT_TRUE(mock->calls.empty());
+        }
+        // Multiline station name in BLE log token must be flattened to single line
+        EXPECT_TRUE(pib::SanitizeBleLogToken("Study\nPrivate\rBedroom") == "Study Private Bedroom");
+    }
+    // 15. Pending v2 power observation interrupted MID-QUERY by SteamVR must invalidate that result and re-run after SteamVR exits
+    {
+        struct V2QueryMockBle final : pib::IBaseStationBleController {
+            std::mutex m;
+            std::condition_variable cv;
+            int queries = 0;
+            bool in_first_query = false;
+            bool release_first_query = false;
+            bool SendCommand(const pib::BaseStationConfig&, pib::BaseStationPowerCommand, std::string*) override { return true; }
+            pib::ObservedBaseStationPower QueryPowerState(const pib::BaseStationConfig&, std::string*) override {
+                std::unique_lock<std::mutex> lk(m);
+                const int q = ++queries;
+                if (q == 1) {
+                    in_first_query = true;
+                    cv.notify_all();
+                    cv.wait(lk, [&] { return release_first_query; });
+                }
+                cv.notify_all();
+                return pib::ObservedBaseStationPower::Awake;
+            }
+        };
+        const pib::BaseStationConfig st_v2{"LHB-TEST", "02:00:00:00:00:09", 0x99999999u, pib::BaseStationVersion::V2_VALVE, true};
+        auto ctrl_owner = std::make_unique<V2QueryMockBle>();
+        auto* mock = ctrl_owner.get();
+        pib::StatusApi st_api({st_v2});
+        pib::AsyncBleWorker worker(std::move(ctrl_owner), {st_v2}, true, st_api);
+        // Wait until first v2 QueryPowerState is held open in-flight
+        {
+            std::unique_lock<std::mutex> lk(mock->m);
+            EXPECT_TRUE(mock->cv.wait_for(lk, std::chrono::seconds(2), [&] { return mock->in_first_query; }));
+        }
+        // SteamVR starts while the final v2 query is blocked -> must invalidate that observation and keep poll armed
+        worker.SetSteamVrActive(true);
+        {
+            std::lock_guard<std::mutex> lk(mock->m);
+            mock->release_first_query = true;
+        }
+        mock->cv.notify_all();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        EXPECT_TRUE(worker.ConsumeObservedPower() == pib::ObservedBaseStationPower::Unknown);
+        // Exiting SteamVR must re-run the pending v2 poll and publish ObservedBaseStationPower::Awake
+        worker.SetSteamVrActive(false);
+        {
+            std::unique_lock<std::mutex> lk(mock->m);
+            EXPECT_TRUE(mock->cv.wait_for(lk, std::chrono::seconds(2), [&] { return mock->queries == 2; }));
+        }
+        bool published = false;
+        for (int attempt = 0; attempt < 50; ++attempt) {
+            if (worker.ConsumeObservedPower() == pib::ObservedBaseStationPower::Awake) {
+                published = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        EXPECT_TRUE(published);
+    }
+    // 16. Constructing AsyncBleWorker while SteamVR is ALREADY active must NOT start any v2 query until SteamVR exits
+    {
+        struct StartupSteamVrMockBle final : pib::IBaseStationBleController {
+            std::mutex m;
+            std::condition_variable cv;
+            int queries = 0;
+            bool SendCommand(const pib::BaseStationConfig&, pib::BaseStationPowerCommand, std::string*) override { return true; }
+            pib::ObservedBaseStationPower QueryPowerState(const pib::BaseStationConfig&, std::string*) override {
+                std::lock_guard<std::mutex> lk(m);
+                ++queries;
+                cv.notify_all();
+                return pib::ObservedBaseStationPower::Awake;
+            }
+        };
+        const pib::BaseStationConfig st_v2{"LHB-INIT", "02:00:00:00:00:0A", 0xAAAAAAAAu, pib::BaseStationVersion::V2_VALVE, true};
+        auto ctrl_owner = std::make_unique<StartupSteamVrMockBle>();
+        auto* mock = ctrl_owner.get();
+        pib::StatusApi st_api({st_v2});
+        pib::AsyncBleWorker worker(std::move(ctrl_owner), {st_v2}, true, st_api, {}, /*initial_steamvr_active=*/true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        {
+            std::lock_guard<std::mutex> lk(mock->m);
+            EXPECT_TRUE(mock->queries == 0);
+        }
+        worker.SetSteamVrActive(false);
+        {
+            std::unique_lock<std::mutex> lk(mock->m);
+            EXPECT_TRUE(mock->cv.wait_for(lk, std::chrono::seconds(2), [&] { return mock->queries == 1; }));
+        }
+        bool published = false;
+        for (int attempt = 0; attempt < 50; ++attempt) {
+            if (worker.ConsumeObservedPower() == pib::ObservedBaseStationPower::Awake) {
+                published = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        EXPECT_TRUE(published);
+    }
+    // 17. Adding a new managed v2 station via UpdateConfig must install its StatusApi row BEFORE
+    //     the worker's first fast v2 observation / wake result runs so StatusApi never discards it.
+    {
+        struct FastReloadMockBle final : pib::IBaseStationBleController {
+            std::mutex m;
+            std::condition_variable cv;
+            int queries = 0;
+            int wakes = 0;
+            bool SendCommand(const pib::BaseStationConfig&, pib::BaseStationPowerCommand cmd, std::string*) override {
+                std::lock_guard<std::mutex> lk(m);
+                if (cmd == pib::BaseStationPowerCommand::Wake) ++wakes;
+                cv.notify_all();
+                return true;
+            }
+            pib::ObservedBaseStationPower QueryPowerState(const pib::BaseStationConfig&, std::string*) override {
+                std::lock_guard<std::mutex> lk(m);
+                ++queries;
+                cv.notify_all();
+                return pib::ObservedBaseStationPower::Awake;
+            }
+        };
+        const pib::BaseStationConfig st_new{"LHB-NEW", "02:00:00:00:00:0B", 0xBBBBBBBBu, pib::BaseStationVersion::V2_VALVE, true};
+        auto ctrl_owner = std::make_unique<FastReloadMockBle>();
+        auto* mock = ctrl_owner.get();
+        pib::StatusApi st_api({});
+        pib::AsyncBleWorker worker(std::move(ctrl_owner), {}, true, st_api);
+        worker.UpdateConfig({st_new}, true, pib::BaseStationState::Awake, false);
+        {
+            std::unique_lock<std::mutex> lk(mock->m);
+            EXPECT_TRUE(mock->cv.wait_for(lk, std::chrono::seconds(2), [&] { return mock->queries >= 1 && mock->wakes >= 1; }));
+        }
+        // Poll StatusApi JSON until the fast result is reflected (wait briefly for BleResultByStation after SendCommand returns)
+        bool row_awake_and_ok = false;
+        for (int attempt = 0; attempt < 50; ++attempt) {
+            auto j = nlohmann::json::parse(st_api.StatusJson());
+            if (j.contains("base_stations") && j["base_stations"].is_array() && j["base_stations"].size() == 1 &&
+                j["base_stations"][0].value("name", "") == "LHB-NEW" &&
+                j["base_stations"][0]["awake"].is_boolean() && j["base_stations"][0]["awake"].get<bool>() &&
+                j["base_stations"][0]["last_ok"].is_boolean() && j["base_stations"][0]["last_ok"].get<bool>()) {
+                row_awake_and_ok = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        EXPECT_TRUE(row_awake_and_ok);
+    }
 }
 
 } // namespace

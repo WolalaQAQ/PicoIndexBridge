@@ -1,33 +1,111 @@
 using System;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Interop;
 
 namespace PicoIndexBridgeGui;
 
 public partial class SettingsWindow : Window
 {
+    private sealed class TrackerToggleItem : INotifyPropertyChanged
+    {
+        private bool selected;
+        public string Serial { get; }
+        public string Label { get; }
+        public bool Selected
+        {
+            get => selected;
+            set
+            {
+                if (selected == value) return;
+                selected = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Selected)));
+            }
+        }
+        public TrackerToggleItem(string serial, string label, bool selected)
+        {
+            Serial = serial;
+            Label = label;
+            this.selected = selected;
+        }
+        public event PropertyChangedEventHandler? PropertyChanged;
+    }
+
+    private sealed class StationToggleItem : INotifyPropertyChanged
+    {
+        private bool managed;
+        public EditableBaseStation Station { get; }
+        public string Label { get; }
+        public bool Managed
+        {
+            get => managed;
+            set
+            {
+                if (managed == value) return;
+                managed = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Managed)));
+            }
+        }
+        public StationToggleItem(EditableBaseStation station, string label)
+        {
+            Station = station;
+            Label = label;
+            managed = station.Managed;
+        }
+        public EditableBaseStation ToConfig() => Station with { Managed = managed };
+        public event PropertyChangedEventHandler? PropertyChanged;
+    }
+
+    private sealed class ExtraStationItem(EditableBaseStation station, string label, string addLabel)
+    {
+        public EditableBaseStation Station { get; } = station;
+        public string Label { get; } = label;
+        public string AddLabel { get; } = addLabel;
+    }
+
     private readonly string configPath;
     private readonly string appDirectory;
     private readonly string? exePath;
     private readonly bool daemonRunning;
+    private readonly BridgeStatus? liveStatus;
+    private readonly ObservableCollection<TrackerToggleItem> bodyTrackerItems = [];
+    private readonly ObservableCollection<StationToggleItem> stationItems = [];
+    private readonly ObservableCollection<ExtraStationItem> extraStationItems = [];
+    private readonly HashSet<string> userEditedFields = new(StringComparer.Ordinal);
+    private bool initializing;
 
     internal bool Saved { get; private set; }
     internal bool ConfigChanged { get; private set; }
+    internal bool RequiresRestart { get; private set; }
     internal bool StatusPortChanged { get; private set; }
     internal int NewStatusPort { get; private set; }
+    internal string? SavedConfigSha256 { get; private set; }
     private EditableConfig initialConfig = new();
+    private bool configPersisted;
     private int initialStatusPort;
+    private bool hasLegacyStationsOnly;
 
-    public SettingsWindow(string configPath, string appDirectory, string? exePath, bool daemonRunning)
+    private static string AutoHeadOption => L10n.T("(自动跟随 SpaceSync)", "(Auto from SpaceSync)");
+
+    internal SettingsWindow(string configPath, string appDirectory, string? exePath, bool daemonRunning, BridgeStatus? liveStatus = null)
     {
         this.configPath = configPath;
         this.appDirectory = appDirectory;
         this.exePath = exePath;
         this.daemonRunning = daemonRunning;
+        this.liveStatus = liveStatus;
         InitializeComponent();
+        WireUserEditTracking();
+        BodyTrackersList.ItemsSource = bodyTrackerItems;
+        StationsManageList.ItemsSource = stationItems;
+        ExtraStationsList.ItemsSource = extraStationItems;
         ApplyLanguage();
         LoadValues();
         Width = Math.Min(Width, Math.Max(MinWidth, SystemParameters.WorkArea.Width - 40));
@@ -74,8 +152,8 @@ public partial class SettingsWindow : Window
             "启用 SteamVR 双摇杆 (L3+R3) 性能浮窗快捷键",
             "Enable L3+R3 performance overlay shortcut in SteamVR");
         SteamvrOverlayPulseHint.Text = L10n.T(
-            "仅 Virtual Desktop 使用；开启后按 L3+R3 可能会触发浮空原厂手柄。",
-            "Virtual Desktop only; enabling may spawn ghost PICO controllers when L3+R3 is pressed.");
+            "仅 Virtual Desktop 使用；残留的浮空原厂手柄会自动清理。",
+            "Virtual Desktop only; any stale PICO controllers are cleared automatically.");
         PutdownLabel.Text = L10n.T("放下静止判定时长（秒）", "Put-down dwell (seconds)");
 
         PowerTitle.Text = L10n.T("基站与电源管理", "Base Stations & Power");
@@ -88,53 +166,373 @@ public partial class SettingsWindow : Window
         BodyOffIdleLabel.Text = L10n.T("身体 Tracker 空闲关机（秒，0=关闭）", "Body tracker idle off (s, 0=off)");
         CtrlOffLabel.Text = L10n.T("指虎空闲关机（秒，0=关闭）", "Controller idle off (s, 0=off)");
 
+        DevicesConfigTitle.Text = L10n.T("设备角色与基站管理", "Devices & Base Stations");
+        HeadTrackerLabel.Text = L10n.T("头戴定位器序列号", "Head Tracker Serial");
+        HeadTrackerHint.Text = L10n.T(
+            "留空或选择“自动跟随 SpaceSync”时自动同步标定；手动指定后优先作为头戴定位器。",
+            "Leave blank or choose Auto to follow SpaceSync; specify a serial to override.");
+        CustomBodyTrackersBox.Content = L10n.T(
+            "自定义身体定位器列表（关闭则自动从 Steam 识别）",
+            "Customize body tracker list (off = auto-discover from Steam)");
+        BodyTrackersHint.Text = L10n.T(
+            "勾选需要随退出 SteamVR 或空闲时自动关机的身体 Tracker。",
+            "Select body trackers to power off when exiting SteamVR or when idle.");
+        BodyUnknownWarningText.Text = L10n.T(
+            "上方「退出时自动关闭未在白名单的定位器」已开启，未勾选的定位器仍会被关闭；若需保留未勾选的定位器，请关闭该项。",
+            "'Power off unknown trackers on exit' is ON, so unchecked trackers will still power off. Disable it to protect unchecked trackers.");
+        DisableUnknownOffButton.Content = L10n.T("关闭该项", "Turn Off");
+        ExtraBodyLabel.Text = L10n.T(
+            "补充离线身体定位器序列号（逗号分隔，可选）",
+            "Additional offline body tracker serials (comma-separated, optional)");
+        CustomStationsBox.Content = L10n.T(
+            "自定义基站管理开关（关闭则自动跟随 OVRLighthouseManager）",
+            "Customize base station management (off = follow OVRLighthouseManager)");
+        StationsManageEmpty.Text = hasLegacyStationsOnly
+            ? L10n.T("检测到旧版守护进程未上报基站 MAC/版本，请先重启更新守护进程后再自定义基站管理。",
+                     "Legacy daemon did not report base-station MAC/version; restart/update the daemon before customizing stations.")
+            : L10n.T("连接守护进程后可自动列出已发现的基站。",
+                     "Connect the daemon to list discovered base stations.");
+
         OpenJsonButton.Content = L10n.T("高级 JSON", "Raw JSON");
         OpenFolderButton.Content = L10n.T("打开目录", "Open Folder");
         CancelButton.Content = L10n.T("取消", "Cancel");
         SaveButton.Content = daemonRunning
-            ? L10n.T("保存并重启生效", "Save & Restart Daemon")
+            ? L10n.T("保存并应用", "Save & Apply")
             : L10n.T("保存设置", "Save Settings");
     }
 
     private void LoadValues()
     {
-        StartWithWindowsBox.IsEnabled = !string.IsNullOrWhiteSpace(exePath);
-        StartWithWindowsBox.IsChecked = StartupRegistration.IsEnabled(exePath);
-
-        EditableConfig cfg;
-        try { cfg = ConfigEditor.Load(configPath); }
-        catch (Exception e)
+        initializing = true;
+        try
         {
-            cfg = new EditableConfig();
-            ShowValidation(L10n.T($"读取配置失败，已加载默认值：{e.Message}", $"Failed to read config, loaded defaults: {e.Message}"));
+            StartWithWindowsBox.IsEnabled = !string.IsNullOrWhiteSpace(exePath);
+            StartWithWindowsBox.IsChecked = StartupRegistration.IsEnabled(exePath);
+
+            EditableConfig cfg;
+            try { cfg = ConfigEditor.Load(configPath); }
+            catch (Exception e)
+            {
+                cfg = new EditableConfig();
+                ShowValidation(L10n.T($"读取配置失败，已加载默认值：{e.Message}", $"Failed to read config, loaded defaults: {e.Message}"));
+            }
+            initialConfig = cfg;
+            initialStatusPort = cfg.StatusPort;
+            ApplyConfigToControls(cfg);
+            if (cfg.InvalidDiskFieldErrors.Count > 0)
+                ShowValidation(cfg.InvalidDiskFieldErrors.Values.First());
         }
-        initialConfig = cfg;
-        initialStatusPort = cfg.StatusPort;
+        finally
+        {
+            initializing = false;
+        }
+    }
 
-        HeadsetIpBox.Text = cfg.HeadsetIp;
-        HeadsetPortBox.Text = cfg.HeadsetPort.ToString(CultureInfo.InvariantCulture);
-        HeadsetPortBox.ToolTip = L10n.T(
-            "须与头显 /data/adb/modules/pico_index_bridge/config/bridge.conf 中 udp_port 一致。",
-            "Must match udp_port in headset /data/adb/modules/pico_index_bridge/config/bridge.conf.");
-        StatusPortBox.Text = cfg.StatusPort.ToString(CultureInfo.InvariantCulture);
-        TokenBox.Text = cfg.TokenHex;
-        SendHzBox.Text = cfg.SendHz.ToString(CultureInfo.InvariantCulture);
+    private void WireUserEditTracking()
+    {
+        void TrackText(TextBox box, string key, string? alias = null) =>
+            box.TextChanged += (_, _) =>
+            {
+                if (initializing) return;
+                userEditedFields.Add(key);
+                if (alias is not null) userEditedFields.Add(alias);
+            };
+        void TrackCheck(CheckBox box, string key)
+        {
+            void Mark(object sender, RoutedEventArgs e) { if (!initializing) userEditedFields.Add(key); }
+            box.Checked += Mark;
+            box.Unchecked += Mark;
+        }
+        TrackText(HeadsetIpBox, "headset_ip");
+        TrackText(HeadsetPortBox, "headset_port");
+        TrackText(StatusPortBox, "status_port");
+        TrackText(TokenBox, "token_hex");
+        TrackText(SendHzBox, "send_hz", "poll_hz");
+        TrackText(PutdownBox, "knuckles_putdown_sec");
+        TrackText(NoPoseGraceBox, "no_pose_grace_sec", "hmd_no_pose_grace_sec");
+        TrackText(BsGraceBox, "bs_sleep_grace_sec");
+        TrackText(HeadOffBox, "head_tracker_idle_off_sec");
+        TrackText(BodyOffIdleBox, "body_tracker_idle_off_sec");
+        TrackText(CtrlOffBox, "controller_idle_off_sec");
+        TrackCheck(SteamvrSuppressBox, "steamvr_suppress_hand_tracking");
+        TrackCheck(SteamvrOverlayPulseBox, "steamvr_overlay_pulse");
+        TrackCheck(NativeSuppressBox, "suppress_hand_tracking");
+        TrackCheck(AutoReleaseBox, "auto_release_for_hand_tracking");
+        TrackCheck(MainHandRightBox, "default_main_hand_right");
+        TrackCheck(EnableBleBox, "enable_ble_power");
+        TrackCheck(BodyOffBox, "power_off_body_trackers_on_steamvr_exit");
+        TrackCheck(UnknownOffBox, "auto_power_off_unknown_trackers_on_exit");
+        HeadTrackerBox.SelectionChanged += (_, _) => { if (!initializing) userEditedFields.Add("head_tracker_serial"); };
+        TrackCheck(CustomBodyTrackersBox, "body_tracker_serials");
+        TrackText(ExtraBodyTrackersBox, "body_tracker_serials");
+        TrackCheck(CustomStationsBox, "base_stations");
+    }
 
-        SteamvrSuppressBox.IsChecked = cfg.SteamvrSuppressHandTracking;
-        SteamvrOverlayPulseBox.IsChecked = cfg.SteamvrOverlayPulse;
-        NativeSuppressBox.IsChecked = cfg.SuppressHandTracking;
-        AutoReleaseBox.IsChecked = cfg.AutoReleaseForHandTracking;
-        MainHandRightBox.IsChecked = cfg.DefaultMainHandRight;
-        PutdownBox.Text = cfg.KnucklesPutdownSec.ToString("0.##", CultureInfo.InvariantCulture);
+    private static string FieldText(EditableConfig cfg, string key, string formatted, string? alias = null) =>
+        cfg.InvalidDiskFieldRawTexts.TryGetValue(key, out var raw) ? raw :
+        (alias is not null && cfg.InvalidDiskFieldRawTexts.TryGetValue(alias, out var aliasRaw) ? aliasRaw : formatted);
 
-        EnableBleBox.IsChecked = cfg.EnableBlePower;
-        BodyOffBox.IsChecked = cfg.PowerOffBodyTrackersOnSteamvrExit;
-        UnknownOffBox.IsChecked = cfg.AutoPowerOffUnknownTrackersOnExit;
-        NoPoseGraceBox.Text = cfg.NoPoseGraceSec.ToString(CultureInfo.InvariantCulture);
-        BsGraceBox.Text = cfg.BsSleepGraceSec.ToString(CultureInfo.InvariantCulture);
-        HeadOffBox.Text = cfg.HeadTrackerIdleOffSec.ToString(CultureInfo.InvariantCulture);
-        BodyOffIdleBox.Text = cfg.BodyTrackerIdleOffSec.ToString(CultureInfo.InvariantCulture);
-        CtrlOffBox.Text = cfg.ControllerIdleOffSec.ToString(CultureInfo.InvariantCulture);
+    private void ApplyConfigToControls(EditableConfig cfg)
+    {
+        bool prevInit = initializing;
+        initializing = true;
+        userEditedFields.Clear();
+        try
+        {
+            HeadsetIpBox.Text = FieldText(cfg, "headset_ip", cfg.HeadsetIp);
+            HeadsetPortBox.Text = FieldText(cfg, "headset_port", cfg.HeadsetPort.ToString(CultureInfo.InvariantCulture));
+            HeadsetPortBox.ToolTip = L10n.T(
+                "须与头显 /data/adb/modules/pico_index_bridge/config/bridge.conf 中 udp_port 一致。",
+                "Must match udp_port in headset /data/adb/modules/pico_index_bridge/config/bridge.conf.");
+            StatusPortBox.Text = FieldText(cfg, "status_port", cfg.StatusPort.ToString(CultureInfo.InvariantCulture));
+            TokenBox.Text = FieldText(cfg, "token_hex", cfg.TokenHex);
+            SendHzBox.Text = FieldText(cfg, "send_hz", cfg.SendHz.ToString(CultureInfo.InvariantCulture), "poll_hz");
+
+            SteamvrSuppressBox.IsChecked = cfg.SteamvrSuppressHandTracking;
+            SteamvrOverlayPulseBox.IsChecked = cfg.SteamvrOverlayPulse;
+            NativeSuppressBox.IsChecked = cfg.SuppressHandTracking;
+            AutoReleaseBox.IsChecked = cfg.AutoReleaseForHandTracking;
+            MainHandRightBox.IsChecked = cfg.DefaultMainHandRight;
+            PutdownBox.Text = FieldText(cfg, "knuckles_putdown_sec", cfg.KnucklesPutdownSec.ToString("G15", CultureInfo.InvariantCulture));
+
+            EnableBleBox.IsChecked = cfg.EnableBlePower;
+            BodyOffBox.IsChecked = cfg.PowerOffBodyTrackersOnSteamvrExit;
+            UnknownOffBox.IsChecked = cfg.AutoPowerOffUnknownTrackersOnExit;
+            NoPoseGraceBox.Text = FieldText(cfg, "no_pose_grace_sec", cfg.NoPoseGraceSec.ToString(CultureInfo.InvariantCulture), "hmd_no_pose_grace_sec");
+            BsGraceBox.Text = FieldText(cfg, "bs_sleep_grace_sec", cfg.BsSleepGraceSec.ToString(CultureInfo.InvariantCulture));
+            HeadOffBox.Text = FieldText(cfg, "head_tracker_idle_off_sec", cfg.HeadTrackerIdleOffSec.ToString(CultureInfo.InvariantCulture));
+            BodyOffIdleBox.Text = FieldText(cfg, "body_tracker_idle_off_sec", cfg.BodyTrackerIdleOffSec.ToString(CultureInfo.InvariantCulture));
+            CtrlOffBox.Text = FieldText(cfg, "controller_idle_off_sec", cfg.ControllerIdleOffSec.ToString(CultureInfo.InvariantCulture));
+
+            PopulateDevicesAndStations(cfg);
+        }
+        finally
+        {
+            initializing = prevInit;
+        }
+    }
+
+    private void PopulateDevicesAndStations(EditableConfig cfg)
+    {
+        var knownTrackers = new List<(string Serial, string RoleHint)>();
+        void AddTracker(string? serial, string roleHint)
+        {
+            var s = serial?.Trim() ?? "";
+            if (s.Length == 0 || knownTrackers.Any(t => string.Equals(t.Serial, s, StringComparison.Ordinal)))
+                return;
+            knownTrackers.Add((s, roleHint));
+        }
+
+        if (liveStatus?.Devices is not null)
+        {
+            foreach (var d in liveStatus.Devices)
+            {
+                var roleKey = TextFormat.RoleKey(d.Role);
+                if (roleKey is "head" or "body")
+                    AddTracker(d.Serial, roleKey == "head" ? L10n.T("当前头戴", "Current head") : L10n.T("当前身体", "Current body"));
+            }
+        }
+        AddTracker(cfg.HeadTrackerSerial, L10n.T("配置头戴", "Configured head"));
+        foreach (var s in cfg.BodyTrackerSerials) AddTracker(s, L10n.T("配置身体", "Configured body"));
+
+        HeadTrackerBox.Items.Clear();
+        HeadTrackerBox.Items.Add(AutoHeadOption);
+        foreach (var (serial, _) in knownTrackers) HeadTrackerBox.Items.Add(serial);
+        HeadTrackerBox.Text = string.IsNullOrWhiteSpace(cfg.HeadTrackerSerial) ? AutoHeadOption : cfg.HeadTrackerSerial.Trim();
+
+        CustomBodyTrackersBox.IsChecked = cfg.BodyTrackersExplicit;
+        bodyTrackerItems.Clear();
+        var selectedBodySet = new HashSet<string>(
+            cfg.BodyTrackersExplicit
+                ? cfg.BodyTrackerSerials
+                : (liveStatus?.Devices ?? [])
+                    .Where(d => TextFormat.RoleKey(d.Role) == "body" && !string.IsNullOrWhiteSpace(d.Serial))
+                    .Select(d => d.Serial!),
+            StringComparer.Ordinal);
+        foreach (var (serial, hint) in knownTrackers)
+        {
+            bodyTrackerItems.Add(new TrackerToggleItem(serial, $"{serial} · {hint}", selectedBodySet.Contains(serial)));
+        }
+        ExtraBodyTrackersBox.Text = "";
+        UpdateBodyControlsEnabled();
+
+        // Populate base stations: when config has an explicit list, keep disk authoritative and offer
+        // status-only live stations as explicit opt-in additions so unrelated saves never resurrect removed rows.
+        static string FormatStationLabel(EditableBaseStation bs)
+        {
+            var ver = bs.Version is 1 or 2 ? $"v{bs.Version}" : $"v{bs.Version}?";
+            var macPart = string.IsNullOrWhiteSpace(bs.Mac) ? "" : $" · {bs.Mac}";
+            var idPart = string.IsNullOrWhiteSpace(bs.IdHex) || bs.IdHex == "00000000" ? "" : $" · {bs.IdHex}";
+            return $"{bs.Name} ({ver}{idPart}{macPart})";
+        }
+
+        var primaryStations = new List<EditableBaseStation>();
+        var extraLiveStations = new List<EditableBaseStation>();
+        var seenKeys = new HashSet<string>(StringComparer.Ordinal);
+        bool diskExplicit = cfg.BaseStationsExplicit && cfg.BaseStations.Count > 0;
+        if (diskExplicit)
+        {
+            foreach (var bs in cfg.BaseStations)
+            {
+                primaryStations.Add(bs);
+                seenKeys.Add(ConfigEditor.StationKey(bs.Mac, bs.IdHex, bs.Name));
+            }
+        }
+        bool sawLegacyStation = false;
+        if (liveStatus?.Stations is not null)
+        {
+            foreach (var s in liveStatus.Stations)
+            {
+                // Require complete BLE identity (valid MAC + protocol version) before materializing a station override.
+                if (string.IsNullOrWhiteSpace(s.Mac) || !ConfigEditor.IsValidMac(s.Mac) || s.Version is not (1 or 2))
+                {
+                    sawLegacyStation = true;
+                    continue;
+                }
+                var bs = new EditableBaseStation(
+                    s.Name ?? s.Id ?? "Base Station",
+                    s.Mac.Trim(),
+                    s.Id ?? "00000000",
+                    s.Version.Value,
+                    s.Managed ?? true);
+                if (seenKeys.Add(ConfigEditor.StationKey(bs.Mac, bs.IdHex, bs.Name)))
+                {
+                    if (diskExplicit) extraLiveStations.Add(bs);
+                    else primaryStations.Add(bs);
+                }
+            }
+        }
+
+        hasLegacyStationsOnly = sawLegacyStation && primaryStations.Count == 0;
+        stationItems.Clear();
+        foreach (var bs in primaryStations)
+        {
+            stationItems.Add(new StationToggleItem(bs, FormatStationLabel(bs)));
+        }
+        extraStationItems.Clear();
+        var addLabel = L10n.T("+ 添加到配置", "+ Add to config");
+        foreach (var bs in extraLiveStations)
+        {
+            extraStationItems.Add(new ExtraStationItem(bs, FormatStationLabel(bs), addLabel));
+        }
+        ExtraStationsHint.Text = L10n.T(
+            "以下在线基站不在当前自定义配置中（点击添加后才会写入配置）：",
+            "Live stations not in your custom config (click Add to include):");
+        ExtraStationsPanel.Visibility = extraStationItems.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        CustomStationsBox.IsChecked = cfg.BaseStationsExplicit && stationItems.Count > 0;
+        CustomStationsBox.IsEnabled = stationItems.Count > 0;
+        StationsManageEmpty.Text = hasLegacyStationsOnly
+            ? L10n.T("检测到旧版守护进程未上报基站 MAC/版本，请先重启更新守护进程后再自定义基站管理。",
+                     "Legacy daemon did not report base-station MAC/version; restart/update the daemon before customizing stations.")
+            : L10n.T("连接守护进程后可自动列出已发现的基站。",
+                     "Connect the daemon to list discovered base stations.");
+        StationsManageEmpty.Visibility = stationItems.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        UpdateStationControlsVisual();
+        UpdateBodyUnknownWarning();
+    }
+
+    private void UpdateBodyControlsEnabled()
+    {
+        bool custom = CustomBodyTrackersBox.IsChecked == true;
+        BodyTrackersList.Opacity = custom ? 1.0 : 0.65;
+        ExtraBodyTrackersBox.IsEnabled = custom;
+        ExtraBodyLabel.Opacity = custom ? 1.0 : 0.6;
+        UpdateBodyUnknownWarning();
+    }
+
+    private string ResolveEffectiveHeadTrackerSerial()
+    {
+        var explicitHead = ResolveHeadTrackerSerial();
+        if (explicitHead.Length > 0) return explicitHead;
+        return liveStatus?.Devices
+            .FirstOrDefault(d => TextFormat.RoleKey(d.Role) == "head" && !string.IsNullOrWhiteSpace(d.Serial))
+            ?.Serial?.Trim() ?? "";
+    }
+
+    private void UpdateBodyUnknownWarning()
+    {
+        var head = ResolveEffectiveHeadTrackerSerial();
+        bool hasUncheckedNonHead = bodyTrackerItems.Any(i => !i.Selected && !string.Equals(i.Serial, head, StringComparison.Ordinal));
+        bool show = CustomBodyTrackersBox.IsChecked == true && UnknownOffBox.IsChecked == true && hasUncheckedNonHead;
+        BodyUnknownWarningPanel.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void UpdateStationControlsVisual()
+    {
+        bool custom = CustomStationsBox.IsChecked == true;
+        StationsManageList.Opacity = custom ? 1.0 : 0.65;
+        ExtraStationsPanel.Visibility = custom && extraStationItems.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void OnAddExtraStation(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: ExtraStationItem item }) return;
+        extraStationItems.Remove(item);
+        stationItems.Add(new StationToggleItem(item.Station, item.Label));
+        CustomStationsBox.IsEnabled = stationItems.Count > 0;
+        CustomStationsBox.IsChecked = true;
+        StationsManageEmpty.Visibility = Visibility.Collapsed;
+        UpdateStationControlsVisual();
+    }
+
+    private void OnHeadTrackerChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (initializing) return;
+        var chosen = ResolveHeadTrackerSerial();
+        if (chosen.Length > 0)
+        {
+            foreach (var item in bodyTrackerItems)
+            {
+                if (string.Equals(item.Serial, chosen, StringComparison.Ordinal))
+                    item.Selected = false;
+            }
+        }
+        UpdateBodyUnknownWarning();
+    }
+
+    private void OnUnknownOffToggled(object sender, RoutedEventArgs e)
+    {
+        if (!initializing) UpdateBodyUnknownWarning();
+    }
+
+    private void OnDisableUnknownOff(object sender, RoutedEventArgs e)
+    {
+        UnknownOffBox.IsChecked = false;
+        UpdateBodyUnknownWarning();
+    }
+
+    private void OnCustomBodyToggled(object sender, RoutedEventArgs e)
+    {
+        if (!initializing) UpdateBodyControlsEnabled();
+    }
+
+    private void OnBodyTrackerItemClicked(object sender, RoutedEventArgs e)
+    {
+        if (!initializing && CustomBodyTrackersBox.IsChecked != true)
+            CustomBodyTrackersBox.IsChecked = true;
+        if (!initializing) UpdateBodyUnknownWarning();
+    }
+
+    private void OnCustomStationsToggled(object sender, RoutedEventArgs e)
+    {
+        if (!initializing) UpdateStationControlsVisual();
+    }
+
+    private void OnStationItemClicked(object sender, RoutedEventArgs e)
+    {
+        if (initializing) return;
+        if (sender is CheckBox { DataContext: StationToggleItem item } && item.Station.DiskIndex is int idx)
+            userEditedFields.Add($"base_stations[{idx}].managed");
+        if (CustomStationsBox.IsChecked != true)
+            CustomStationsBox.IsChecked = true;
+    }
+
+    private string ResolveHeadTrackerSerial()
+    {
+        var raw = (HeadTrackerBox.SelectedItem as string ?? HeadTrackerBox.Text ?? "").Trim();
+        if (raw.Length == 0 || string.Equals(raw, AutoHeadOption, StringComparison.Ordinal))
+            return "";
+        return raw;
     }
 
     private bool TryBuildConfig(out EditableConfig cfg, out string error)
@@ -181,6 +579,38 @@ public partial class SettingsWindow : Window
         cfg.BodyTrackerIdleOffSec = bodyOffIdle;
         cfg.ControllerIdleOffSec = ctrlOff;
 
+        cfg.HeadTrackerSerial = ResolveHeadTrackerSerial();
+        cfg.BodyTrackersExplicit = CustomBodyTrackersBox.IsChecked == true;
+        if (cfg.BodyTrackersExplicit)
+        {
+            var body = bodyTrackerItems.Where(i => i.Selected).Select(i => i.Serial).ToList();
+            if (!string.IsNullOrWhiteSpace(ExtraBodyTrackersBox.Text))
+            {
+                body.AddRange(ExtraBodyTrackersBox.Text.Split([',', ';', ' ', '\r', '\n'],
+                    StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+            }
+            cfg.BodyTrackerSerials = EditableConfig.NormalizeSerials(body, cfg.HeadTrackerSerial);
+        }
+
+        cfg.BaseStationsExplicit = CustomStationsBox.IsChecked == true && stationItems.Count > 0;
+        if (cfg.BaseStationsExplicit)
+        {
+            cfg.BaseStations = stationItems.Select(s => s.ToConfig()).ToList();
+        }
+
+        // Carry forward any invalid disk field errors for fields the user did NOT explicitly edit in this session,
+        // so rebuilding the form for an unrelated save never silently treats an untouched invalid field as corrected.
+        // For base_stations, per-row controls clear only their exact property (e.g. base_stations[i].managed);
+        // disabling CustomStationsBox removes the whole base_stations property so its sub-errors no longer apply.
+        bool removingBaseStations = !cfg.BaseStationsExplicit && userEditedFields.Contains("base_stations");
+        foreach (var kv in initialConfig.InvalidDiskFieldErrors)
+        {
+            bool edited = userEditedFields.Contains(kv.Key) ||
+                          (removingBaseStations && kv.Key.StartsWith("base_stations", StringComparison.Ordinal));
+            if (!edited)
+                cfg.InvalidDiskFieldErrors[kv.Key] = kv.Value;
+        }
+
         if (ConfigEditor.Validate(cfg) is { } validationError)
         {
             error = validationError;
@@ -208,20 +638,49 @@ public partial class SettingsWindow : Window
         try
         {
             bool changed = !cfg.ValueEquals(initialConfig) || !File.Exists(configPath);
-            if (changed) ConfigEditor.Save(configPath, cfg);
-            if (!string.IsNullOrWhiteSpace(exePath))
-                StartupRegistration.SetEnabled(exePath, StartWithWindowsBox.IsChecked == true);
-            Saved = true;
-            ConfigChanged = changed;
-            NewStatusPort = cfg.StatusPort;
-            StatusPortChanged = cfg.StatusPort != initialStatusPort;
-            DialogResult = true;
-            Close();
+            if (changed)
+            {
+                var prevBaseline = initialConfig;
+                var saveRes = ConfigEditor.SaveCommitted(configPath, cfg, baseline: prevBaseline);
+                SavedConfigSha256 = saveRes.Sha256;
+                var committed = saveRes.Committed;
+                configPersisted = true;
+                ConfigChanged = true;
+                RequiresRestart = RequiresRestart || committed.RequiresRestartComparedTo(prevBaseline);
+                NewStatusPort = committed.StatusPort;
+                StatusPortChanged = StatusPortChanged || committed.StatusPort != initialStatusPort;
+                // Advance BOTH baseline and form controls to the exact committed bytes so retrying after
+                // a StartupRegistration error neither overwrites merged external edits nor self-conflicts.
+                initialConfig = committed;
+                ApplyConfigToControls(committed);
+            }
         }
         catch (Exception ex)
         {
             ShowValidation(L10n.T($"保存配置失败：{ex.Message}", $"Failed to save settings: {ex.Message}"));
+            return;
         }
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(exePath))
+                StartupRegistration.SetEnabled(exePath, StartWithWindowsBox.IsChecked == true);
+        }
+        catch (Exception ex)
+        {
+            ShowValidation(configPersisted
+                ? L10n.T($"配置已保存，但更新开机自启失败：{ex.Message}（可重试保存，或点击取消直接应用已保存配置）",
+                         $"Config saved, but updating Windows startup failed: {ex.Message} (retry Save or Cancel to apply the saved config)")
+                : L10n.T($"更新开机自启失败：{ex.Message}", $"Failed to update Windows startup: {ex.Message}"));
+            return;
+        }
+        Saved = true;
+        if (!ConfigChanged)
+        {
+            NewStatusPort = cfg.StatusPort;
+            StatusPortChanged = cfg.StatusPort != initialStatusPort;
+        }
+        DialogResult = true;
+        Close();
     }
 
     private void OnCancel(object sender, RoutedEventArgs e)

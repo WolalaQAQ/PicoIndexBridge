@@ -82,6 +82,7 @@ struct ArbitrationDecision {
 class ControllerArbiter {
 public:
     explicit ControllerArbiter(const BridgeConfig& cfg = {});
+    void UpdateConfig(const BridgeConfig& cfg);
     ArbitrationDecision Evaluate(const ArbitrationInputs& in);
 
 private:
@@ -157,6 +158,7 @@ public:
     void ReportPowerOffRejected(const std::string& serial, double now_sec);
 
     BaseStationState bs_state() const { return bs_state_; }
+    bool manual_sleep_hold() const { return manual_sleep_hold_; }
     double NoPoseSeconds(double now_sec) const;
     double BaseStationGraceRemaining(double now_sec) const;
     bool steamvr_was_running() const { return prev_steamvr_running_; }

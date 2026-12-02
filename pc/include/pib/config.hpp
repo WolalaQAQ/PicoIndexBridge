@@ -80,7 +80,7 @@ struct BridgeConfig {
     int      lease_ms = 2000;
     bool     suppress_hand_tracking = false;
     bool     steamvr_suppress_hand_tracking = true;
-    bool     steamvr_overlay_pulse = false;     // Opt-in L3+R3 OpenXR pulse under SteamVR (off by default to avoid ghost VD controllers)
+    bool     steamvr_overlay_pulse = false;     // Opt-in L3+R3 OpenXR pulse under SteamVR (Virtual Desktop performance overlay; stale PICO controllers are auto-cleared)
     bool     auto_release_for_hand_tracking = true;
     double   knuckles_putdown_sec = 1.0;
     bool     default_main_hand_right = true;
@@ -94,11 +94,12 @@ struct BridgeConfig {
 
 // Pure JSON parsers (exposed for unit tests)
 bool ParseOvrLighthouseSettingsJson(const std::string& json_text, std::vector<BaseStationConfig>& out);
-bool ParseSpaceSyncConfigJson(const std::string& json_text, MountCalibration& out);
+bool ParseSpaceSyncConfigJson(const std::string& json_text, MountCalibration& out,
+                              const std::string& preferred_tracker_serial = {});
 
 // Live Windows read-only discovery (never writes to SteamVR/SpaceSync/OVRLighthouseManager)
 bool DiscoverOvrBaseStations(std::vector<BaseStationConfig>& out);
-bool DiscoverSpaceSyncMount(MountCalibration& out);
+bool DiscoverSpaceSyncMount(MountCalibration& out, const std::string& preferred_tracker_serial = {});
 void DiscoverSteamLighthouseRoles(std::string& head_tracker,
                                   std::vector<std::string>& controllers,
                                   std::vector<std::string>& trackers,
@@ -109,6 +110,7 @@ void DiscoverSteamLighthouseRoles(std::string& head_tracker,
 BridgeConfig BuildAutoDiscoveredConfig();
 
 // Load/save pib_config.json (auto-merges discovered values if fields are omitted)
+bool LoadBridgeConfigFromJson(const std::string& json_text, BridgeConfig& out, std::string* err = nullptr);
 bool LoadBridgeConfig(const std::string& path, BridgeConfig& out, std::string* err = nullptr);
 bool SaveBridgeConfig(const std::string& path, const BridgeConfig& cfg, std::string* err = nullptr);
 

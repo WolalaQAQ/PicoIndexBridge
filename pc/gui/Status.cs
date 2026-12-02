@@ -12,7 +12,8 @@ internal sealed record Alignment(bool? Locked, double? PosError, double? RotErro
 internal sealed record PowerState(string? State, int? StateCode, double? NoPose, double? NoPoseGrace,
     double? SleepRemaining, double? SleepGrace, string? Reason);
 
-internal sealed record BaseStation(string? Name, string? Id, bool? Managed, bool? Awake, bool? LastOk);
+internal sealed record BaseStation(string? Name, string? Id, bool? Managed, bool? Awake, bool? LastOk,
+    string? Mac = null, int? Version = null);
 
 internal sealed record Device(string? Role, string? Serial, bool? Connected, bool? Tracking,
     int? Battery, bool? Charging);
@@ -21,8 +22,43 @@ internal sealed record BridgeStatus(int? Pid, double? Uptime, double? LoopHz, do
     bool? SteamVr, bool? VrServer, bool? VrMonitor, bool? Lighthouse, bool? OpenVrActive,
     bool? ObserverActive, bool? HandSuppressed, string? FocusState, string? SteamVrTakeover,
     bool? HmdReachable, bool? Hmd6Dof, string? HeadsetIp, bool? VirtualActive, int? ActiveMask,
-    int? PhysicalMask, Alignment Align, PowerState Power, BaseStation[] Stations, Device[] Devices, string[] Logs)
+    int? PhysicalMask, Alignment Align, PowerState Power, BaseStation[] Stations, Device[] Devices, string[] Logs,
+    string? InstanceId = null, bool NoBleOverride = false, string? ConfigPath = null, bool? ConfigExplicit = null)
 {
+    public static bool LooksLikePibStatus(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object) return false;
+        if (root.Int("pid") is not > 0) return false;
+        if (root.Number("uptime_sec") is not >= 0) return false;
+
+        var align = root.Field("align");
+        var power = root.Field("power");
+        bool hasTypedAlign = align.ValueKind == JsonValueKind.Object &&
+                             align.Bool("locked").HasValue &&
+                             align.Bool("mount_valid").HasValue;
+        bool hasTypedPower = power.ValueKind == JsonValueKind.Object &&
+                             !string.IsNullOrEmpty(power.Text("bs_state")) &&
+                             power.Number("no_pose_sec").HasValue;
+
+        // Modern PIB daemons emit an explicit service discriminator + instance_id alongside align/power.
+        if (root.TryGetProperty("service", out var svc))
+        {
+            return svc.ValueKind == JsonValueKind.String &&
+                   string.Equals(svc.GetString(), "pico_index_bridge", StringComparison.Ordinal) &&
+                   !string.IsNullOrWhiteSpace(root.Text("instance_id")) &&
+                   hasTypedAlign && hasTypedPower;
+        }
+
+        // Legacy PIB v1.0.x daemons lack "service"/"instance_id" but always emit the full typed PIB schema.
+        return root.Bool("steamvr_running").HasValue &&
+               root.Bool("lh_active").HasValue &&
+               root.Bool("hmd_reachable").HasValue &&
+               hasTypedAlign &&
+               hasTypedPower &&
+               root.Field("base_stations").ValueKind == JsonValueKind.Array &&
+               root.Field("devices").ValueKind == JsonValueKind.Array;
+    }
+
     public static BridgeStatus Parse(JsonElement root)
     {
         if (root.ValueKind != JsonValueKind.Object)
@@ -44,11 +80,16 @@ internal sealed record BridgeStatus(int? Pid, double? Uptime, double? LoopHz, do
                 power.Number("no_pose_grace_sec"), power.Number("bs_grace_remaining_sec"),
                 power.Number("bs_sleep_grace_sec"), power.Text("last_reason")),
             root.Array("base_stations").Where(IsObject).Select(x => new BaseStation(x.Text("name"),
-                x.Text("id_hex"), x.Bool("managed"), x.Bool("awake"), x.Bool("last_ok"))).ToArray(),
+                x.Text("id_hex"), x.Bool("managed"), x.Bool("awake"), x.Bool("last_ok"),
+                x.Text("mac"), x.Int("version"))).ToArray(),
             root.Array("devices").Where(IsObject).Select(x => new Device(x.Text("role"), x.Text("serial"),
                 x.Bool("connected"), x.Bool("tracking"), x.Int("battery_pct") is >= 0 and <= 100 and var n ? n : null,
                 x.Bool("charging"))).ToArray(),
-            root.Array("logs").Select(x => x.Text()).OfType<string>().TakeLast(80).ToArray());
+            root.Array("logs").Select(x => x.Text()).OfType<string>().TakeLast(80).ToArray(),
+            root.Text("instance_id"),
+            root.Bool("no_ble") == true,
+            root.Text("config_path"),
+            root.Bool("config_explicit"));
     }
 
     private static bool IsObject(JsonElement x) => x.ValueKind == JsonValueKind.Object;

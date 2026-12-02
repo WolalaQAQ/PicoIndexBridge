@@ -171,6 +171,18 @@
                                    Foreground="#D6CFC3" Margin="0,3" Text="正在等待本机守护进程的状态接口。"/>
                     </DockPanel>
                 </Border>
+                <Border x:Name="UpdateBanner" Visibility="Collapsed" Background="{StaticResource AccentTint}"
+                        BorderBrush="#55D97757" BorderThickness="1" CornerRadius="14"
+                        Margin="0,0,0,16" Padding="16,9,10,9">
+                    <DockPanel>
+                        <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center" Margin="12,0,0,0">
+                            <Button x:Name="UpdateOpenButton" Content="前往下载" Style="{StaticResource PrimaryButton}" Click="OnOpenUpdate"/>
+                            <Button x:Name="UpdateDismissButton" Content="忽略" Click="OnDismissUpdate" Margin="8,0,0,0"/>
+                        </StackPanel>
+                        <TextBlock x:Name="UpdateBannerText" Style="{StaticResource Value}" Foreground="{StaticResource AccentGlow}"
+                                   VerticalAlignment="Center" Text=""/>
+                    </DockPanel>
+                </Border>
                 <local:AdaptiveCards x:Name="Cards">
                     <Border Style="{StaticResource Card}">
                         <StackPanel>
@@ -255,7 +267,10 @@
                         <Expander.Header><TextBlock x:Name="LogTitle" Text="实时日志 · 0 条" FontFamily="{StaticResource Serif}" FontSize="16"/></Expander.Header>
                         <StackPanel Margin="6,8,6,4">
                             <DockPanel Margin="0,0,0,8">
-                                <Button x:Name="CopyButton" DockPanel.Dock="Right" Content="复制日志" Click="OnCopy" IsEnabled="False"/>
+                                <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
+                                    <Button x:Name="ExportDiagnosticsButton" Content="导出诊断包" Click="OnExportDiagnostics" Margin="0,0,8,0"/>
+                                    <Button x:Name="CopyButton" Content="复制日志" Click="OnCopy" IsEnabled="False"/>
+                                </StackPanel>
                                 <TextBlock x:Name="LogCaption" Text="最近 80 条 · 保留守护进程时间戳" Style="{StaticResource Subtle}" FontSize="12" VerticalAlignment="Center"/>
                             </DockPanel>
                             <TextBox x:Name="LogText" Height="176" Padding="10,8" Background="{StaticResource BgDeep}"

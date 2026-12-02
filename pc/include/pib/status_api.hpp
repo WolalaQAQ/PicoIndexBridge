@@ -43,29 +43,46 @@ struct StatusSnapshot {
     std::vector<StatusDevice> devices;
 };
 
+struct ReloadResult {
+    bool ok = false;
+    bool restart_required = false;
+    bool config_mismatch = false;
+    bool indeterminate = false;
+    std::string message;
+};
+
 // Main producer never waits on the HTTP reader. JSON, Winsock and BLE callbacks
 // run off the tracking loop. BLE results are separate from the desired power state.
 class StatusApi {
 public:
     using BleRequest = std::function<bool(BaseStationPowerCommand)>;
-    explicit StatusApi(const std::vector<BaseStationConfig>& stations);
+    using ReloadRequest = std::function<ReloadResult(std::string_view expected_config_sha256)>;
+    explicit StatusApi(const std::vector<BaseStationConfig>& stations,
+                       bool no_ble_override = false,
+                       std::string config_path = {},
+                       bool config_explicit = false);
     ~StatusApi();
 
     // An ephemeral port (0) is used by tests; the daemon skips Start if disabled.
-    bool Start(uint16_t port, BleRequest request, std::string& error);
+    bool Start(uint16_t port, BleRequest request, std::string& error, ReloadRequest reload_request = {});
     void Stop();
     uint16_t port() const { return port_; }
+    const std::string& instance_id() const { return instance_id_; }
     bool shutdown_requested() const { return shutdown_requested_.load(std::memory_order_relaxed); }
 
     // Called only by the main producer.
     void MainLog(std::string line);
     void Publish(StatusSnapshot snapshot);
+    void UpdateBaseStations(const std::vector<BaseStationConfig>& stations);
 
     // Called by the BLE worker only.
     void BleLog(std::string line);
     void BleResult(size_t index, BaseStationPowerCommand cmd, bool ok);
+    void BleResultByStation(const BaseStationConfig& target, BaseStationPowerCommand cmd, bool ok);
     void BleObserved(size_t index, ObservedBaseStationPower state);
+    void BleObservedByStation(const BaseStationConfig& target, ObservedBaseStationPower state);
     void SyncOpticalBaseStations(const std::vector<uint32_t>& seen_ids, bool mark_all_asleep);
+    std::string StatusJson();
 
 private:
     struct LogEntry {
@@ -87,7 +104,6 @@ private:
     static void Append(LogRing& ring, std::string line);
     void Run(std::stop_token stop);
     void Serve(uintptr_t socket);
-    std::string StatusJson();
 
     LogRing main_logs_;
     bool main_logs_dirty_ = true;
@@ -99,7 +115,12 @@ private:
     LogRing ble_logs_;
     std::vector<Station> stations_;
     BleRequest ble_request_;
+    ReloadRequest reload_request_;
     std::atomic<bool> shutdown_requested_{false};
+    std::string instance_id_;
+    bool no_ble_override_ = false;
+    std::string config_path_;
+    bool config_explicit_ = false;
     bool winsock_ = false;
     uintptr_t listener_ = static_cast<uintptr_t>(-1);
     uint16_t port_ = 0;

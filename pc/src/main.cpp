@@ -10,6 +10,11 @@
 //   - Selective body-tracker PowerOff() on SteamVR exit (keeps head tracker + Knuckles on)
 //   - Authenticated LAN UDP streaming + haptic forwarding
 
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -17,6 +22,8 @@
 #include <csignal>
 #include <cstdio>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -31,6 +38,7 @@
 
 #include "pib/aligner.hpp"
 #include "pib/ble_basestation.hpp"
+#include "pib/ble_worker.hpp"
 #include "pib/config.hpp"
 #include "pib/lighthouse_host.hpp"
 #include "pib/openvr_relay.hpp"
@@ -80,6 +88,12 @@ public:
 
     const char* mode() const { return mode_; }
 
+    void SetHz(int hz) {
+        const int clamped = std::clamp(hz, 30, 250);
+        period_ = std::chrono::nanoseconds(1000000000ll / clamped);
+        next_ = Clock::now();
+    }
+
     void WaitNext() {
         next_ += period_;
         auto now = Clock::now();
@@ -102,7 +116,7 @@ public:
 
 private:
     using Clock = std::chrono::steady_clock;
-    const Clock::duration period_;
+    Clock::duration period_;
     Clock::time_point next_;
     HANDLE timer_ = nullptr;
     bool period_1ms_ = false;
@@ -137,177 +151,130 @@ const char* TrackerPairName(pib::TrackerPairMode mode) {
     return "none";
 }
 
-// Asynchronous BLE command worker so 1-3s GATT connects never stall the tracking loop.
-class AsyncBleWorker {
+bool ReadFileBytes(const std::string& path, std::string& out_bytes) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return false;
+    std::string buf;
+    char chunk[4096];
+    while (ifs) {
+        ifs.read(chunk, sizeof(chunk));
+        const auto got = ifs.gcount();
+        if (got > 0) buf.append(chunk, static_cast<size_t>(got));
+    }
+    if (!ifs.eof() && ifs.fail()) return false;
+    out_bytes = std::move(buf);
+    return true;
+}
+
+std::string ComputeSha256Hex(std::string_view data) {
+    PibSha256Ctx ctx;
+    pib_sha256_init(&ctx);
+    if (!data.empty()) pib_sha256_update(&ctx, data.data(), data.size());
+    uint8_t digest[32]{};
+    pib_sha256_final(&ctx, digest);
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out_hex(64, '0');
+    for (size_t i = 0; i < 32; ++i) {
+        out_hex[i * 2] = kHex[digest[i] >> 4];
+        out_hex[i * 2 + 1] = kHex[digest[i] & 0x0Fu];
+    }
+    return out_hex;
+}
+
+bool HexEqualsIgnoreCase(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ConfigRequiresRestart(const pib::BridgeConfig& a, const pib::BridgeConfig& b) {
+    return a.status_port != b.status_port ||
+           a.headset_port != b.headset_port ||
+           a.token_hex != b.token_hex ||
+           a.headset_ip != b.headset_ip ||
+           a.room_map_path != b.room_map_path ||
+           a.steam_db_path != b.steam_db_path ||
+           a.steam_config_dir != b.steam_config_dir;
+}
+
+bool MountEqual(const pib::MountCalibration& a, const pib::MountCalibration& b) {
+    return a.valid == b.valid &&
+           a.head_tracker_serial == b.head_tracker_serial &&
+           a.hmd_scale == b.hmd_scale &&
+           a.rel_q.w == b.rel_q.w && a.rel_q.x == b.rel_q.x &&
+           a.rel_q.y == b.rel_q.y && a.rel_q.z == b.rel_q.z &&
+           a.rel_t.x == b.rel_t.x && a.rel_t.y == b.rel_t.y && a.rel_t.z == b.rel_t.z;
+}
+
+class ReloadCoordinator {
 public:
-    AsyncBleWorker(std::unique_ptr<pib::IBaseStationBleController> ctrl,
-                   std::vector<pib::BaseStationConfig> stations, pib::StatusApi& status)
-        : ctrl_(std::move(ctrl)), stations_(std::move(stations)), status_(status),
-          managed_(std::count_if(stations_.begin(), stations_.end(), [](const auto& s) { return s.managed; })),
-          has_v2_(std::any_of(stations_.begin(), stations_.end(),
-                              [](const auto& s) { return s.managed && s.version == pib::BaseStationVersion::V2_VALVE; })) {
-        worker_ = std::thread([this]() { Run(); });
-    }
-
-    ~AsyncBleWorker() {
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            stopping_ = true;
-        }
-        cv_.notify_all();
-        if (worker_.joinable()) worker_.join();
-    }
-
-    void Enqueue(pib::BaseStationPowerCommand cmd, std::string_view reason, uint64_t expected_manual_gen) {
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            if (expected_manual_gen != manual_gen_) return;
-            pending_ = Request{cmd, reason, false, expected_manual_gen};
-        }
+    pib::ReloadResult Request(pib::BridgeConfig next,
+                              std::chrono::milliseconds timeout = std::chrono::milliseconds(3000)) {
+        std::lock_guard<std::mutex> serial(call_mtx_);
+        std::unique_lock<std::mutex> lk(mtx_);
+        if (closed_) return {false, false, false, false, "daemon shutting down"};
+        const uint64_t my_id = ++active_id_;
+        pending_ = std::move(next);
+        pending_id_ = my_id;
         cv_.notify_one();
+        if (!cv_.wait_for(lk, timeout, [&] { return completed_id_ == my_id || closed_; })) {
+            if (claimed_id_ != my_id) {
+                if (pending_id_ == my_id) pending_.reset();
+                return {false, false, false, false, "reload timed out before main loop accepted it"};
+            }
+            // Request was already claimed by the main loop: give it a brief grace window to finish,
+            // and never falsely report it as rejected if it may already be active.
+            if (!cv_.wait_for(lk, std::chrono::milliseconds(1000), [&] { return completed_id_ == my_id || closed_; })) {
+                return {false, false, false, true, "reload already claimed by main loop; state indeterminate"};
+            }
+        }
+        if (completed_id_ != my_id) return {false, false, false, false, "daemon shutting down"};
+        return result_;
     }
 
-    bool EnqueueManual(pib::BaseStationPowerCommand cmd) {
-        if (!ctrl_ || managed_ == 0) return false;
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            const uint64_t gen = ++manual_gen_;
-            pending_manual_ = Request{cmd, "manual", true, gen};
-            pending_.reset();
-            accepted_manual_cmd_ = cmd;
-            manual_sleep_completed_ = false;
-        }
-        cv_.notify_one();
+    bool TryTake(pib::BridgeConfig& out, uint64_t& id_out) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (!pending_) return false;
+        out = std::move(*pending_);
+        pending_.reset();
+        claimed_id_ = pending_id_;
+        id_out = pending_id_;
         return true;
     }
 
-    void ConsumeManualEvent(bool& wake, bool& sleep, bool& sleep_completed, uint64_t& manual_gen) {
-        std::lock_guard<std::mutex> lk(mtx_);
-        manual_gen = manual_gen_;
-        wake = accepted_manual_cmd_.has_value() && *accepted_manual_cmd_ == pib::BaseStationPowerCommand::Wake;
-        sleep = accepted_manual_cmd_.has_value() && *accepted_manual_cmd_ == pib::BaseStationPowerCommand::Sleep;
-        accepted_manual_cmd_.reset();
-        sleep_completed = std::exchange(manual_sleep_completed_, false);
+    void Complete(uint64_t id, pib::ReloadResult result) {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            result_ = std::move(result);
+            completed_id_ = id;
+        }
+        cv_.notify_all();
     }
 
-    void SetSteamVrActive(bool active) {
-        steamvr_active_hint_.store(active, std::memory_order_relaxed);
-    }
-
-    pib::ObservedBaseStationPower ConsumeObservedPower() {
-        return static_cast<pib::ObservedBaseStationPower>(observed_v2_power_.exchange(0, std::memory_order_acq_rel));
+    void Close() {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            closed_ = true;
+            pending_.reset();
+        }
+        cv_.notify_all();
     }
 
 private:
-    struct Request {
-        pib::BaseStationPowerCommand cmd;
-        std::string_view reason;
-        bool is_manual = false;
-        uint64_t manual_gen = 0;
-    };
-
-    void Log(std::string message) {
-        auto line = LogPrefix("[BLE]") + message;
-        status_.BleLog(line);
-        std::cout << line << std::endl;
-    }
-
-    void PollV2PowerStatesOnce() {
-        if (!ctrl_ || !has_v2_ || steamvr_active_hint_.load(std::memory_order_relaxed)) return;
-        bool any_awake = false;
-        bool any_asleep = false;
-        for (size_t i = 0; i < stations_.size(); ++i) {
-            {
-                std::lock_guard<std::mutex> lk(mtx_);
-                if (stopping_) return;
-            }
-            const auto& station = stations_[i];
-            if (!station.managed || station.version != pib::BaseStationVersion::V2_VALVE) continue;
-            const auto st = ctrl_->QueryPowerState(station);
-            status_.BleObserved(i, st);
-            if (st == pib::ObservedBaseStationPower::Awake) any_awake = true;
-            else if (st == pib::ObservedBaseStationPower::Asleep) any_asleep = true;
-        }
-        if (any_awake) observed_v2_power_.store(static_cast<int>(pib::ObservedBaseStationPower::Awake), std::memory_order_release);
-        else if (any_asleep) observed_v2_power_.store(static_cast<int>(pib::ObservedBaseStationPower::Asleep), std::memory_order_release);
-        else observed_v2_power_.store(static_cast<int>(pib::ObservedBaseStationPower::Unknown), std::memory_order_release);
-    }
-
-    void Run() {
-        bool did_startup_poll = false;
-        for (;;) {
-            Request req{};
-            bool do_poll = false;
-            {
-                std::unique_lock<std::mutex> lk(mtx_);
-                cv_.wait_for(lk, std::chrono::milliseconds(100),
-                             [&]() { return stopping_ || pending_.has_value() || pending_manual_.has_value(); });
-                if (stopping_) break;
-                if (pending_manual_) {
-                    req = *pending_manual_;
-                    pending_manual_.reset();
-                } else if (pending_) {
-                    req = *pending_;
-                    pending_.reset();
-                } else if (has_v2_ && !did_startup_poll && !steamvr_active_hint_.load(std::memory_order_relaxed)) {
-                    did_startup_poll = true;
-                    do_poll = true;
-                } else {
-                    continue;
-                }
-            }
-            if (!ctrl_ || managed_ == 0) continue;
-            if (do_poll) {
-                PollV2PowerStatesOnce();
-                continue;
-            }
-            const std::string label = (req.cmd == pib::BaseStationPowerCommand::Wake) ? "WAKE" : "SLEEP";
-            const std::string reason = " reason=" + std::string(req.reason);
-            Log("Sending " + label + " to " + std::to_string(managed_) + " base station(s)" + reason);
-            int ok_count = 0;
-            bool superseded = false;
-            for (size_t i = 0; i < stations_.size(); ++i) {
-                {
-                    std::lock_guard<std::mutex> lk(mtx_);
-                    if (stopping_ || req.manual_gen != manual_gen_) {
-                        superseded = true;
-                        break;
-                    }
-                }
-                const auto& station = stations_[i];
-                if (!station.managed) continue;
-                std::string err;
-                const bool ok = ctrl_->SendCommand(station, req.cmd, &err);
-                status_.BleResult(i, req.cmd, ok);
-                ok_count += ok;
-                Log(std::string(ok ? "  BLE OK: " : "  BLE FAIL: ") + station.name +
-                    " (" + station.mac + ")" + (ok ? "" : ": " + err));
-            }
-            if (req.is_manual && !superseded && req.cmd == pib::BaseStationPowerCommand::Sleep) {
-                std::lock_guard<std::mutex> lk(mtx_);
-                if (req.manual_gen == manual_gen_) manual_sleep_completed_ = true;
-            }
-            Log(label + (superseded ? " superseded (" : " completed (") + std::to_string(ok_count) + "/" +
-                std::to_string(managed_) + " succeeded)" + reason);
-        }
-    }
-
-    std::unique_ptr<pib::IBaseStationBleController> ctrl_;
-    std::vector<pib::BaseStationConfig> stations_;
-    pib::StatusApi& status_;
-    size_t managed_;
-    bool has_v2_ = false;
+    std::mutex call_mtx_;
     std::mutex mtx_;
     std::condition_variable cv_;
-    std::optional<Request> pending_;
-    std::optional<Request> pending_manual_;
-    uint64_t manual_gen_ = 0;
-    std::optional<pib::BaseStationPowerCommand> accepted_manual_cmd_;
-    bool manual_sleep_completed_ = false;
-    std::atomic<int> observed_v2_power_{0};
-    std::atomic<bool> steamvr_active_hint_{false};
-    bool stopping_ = false;
-    std::thread worker_;
+    std::optional<pib::BridgeConfig> pending_;
+    uint64_t active_id_ = 0;
+    uint64_t pending_id_ = 0;
+    uint64_t claimed_id_ = 0;
+    uint64_t completed_id_ = 0;
+    pib::ReloadResult result_{};
+    bool closed_ = false;
 };
 
 void PrintDiscoveredSummary(const pib::BridgeConfig& cfg) {
@@ -338,6 +305,7 @@ void PrintUsage() {
         << "  --config <path>       Load JSON config (default: pib_config.json)\n"
         << "  --init-config <path>  Generate config from read-only auto-discovery and exit\n"
         << "  --status-only         Print read-only auto-discovery status and exit\n"
+        << "  --validate-config     Validate config JSON + startup token_hex and exit\n"
         << "  --no-ble              Disable BLE base station wake/sleep control\n"
         << "  --ble-wake            Send BLE wake to configured base stations and exit\n"
         << "  --ble-sleep           Send BLE sleep to configured base stations and exit\n";
@@ -347,20 +315,47 @@ void PrintUsage() {
 
 int main(int argc, char** argv) {
     std::string config_path = "pib_config.json";
+    bool config_explicit = false;
     std::string init_config_path;
     bool status_only = false;
+    bool validate_config = false;
+    bool config_from_stdin = false;
     bool no_ble = false;
     bool ble_wake_once = false;
     bool ble_sleep_once = false;
 
+    auto take_path_arg = [&](const char* opt_name, std::string& dst, std::string_view arg, int& idx) -> bool {
+        const std::string prefix = std::string(opt_name) + "=";
+        if (arg.rfind(prefix, 0) == 0) {
+            const auto val = arg.substr(prefix.size());
+            if (val.empty() || val.starts_with('-')) {
+                std::cerr << "[ERR] " << opt_name << " requires a non-empty file path." << std::endl;
+                return false;
+            }
+            dst = std::string(val);
+            return true;
+        }
+        if (idx + 1 >= argc || std::string_view(argv[idx + 1]).empty() || std::string_view(argv[idx + 1]).starts_with('-')) {
+            std::cerr << "[ERR] " << opt_name << " requires a file path." << std::endl;
+            return false;
+        }
+        dst = argv[++idx];
+        return true;
+    };
+
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--config" && i + 1 < argc) {
-            config_path = argv[++i];
-        } else if (arg == "--init-config" && i + 1 < argc) {
-            init_config_path = argv[++i];
+        if (arg == "--config" || arg.rfind("--config=", 0) == 0) {
+            if (!take_path_arg("--config", config_path, arg, i)) return 2;
+            config_explicit = true;
+        } else if (arg == "--init-config" || arg.rfind("--init-config=", 0) == 0) {
+            if (!take_path_arg("--init-config", init_config_path, arg, i)) return 2;
         } else if (arg == "--status-only") {
             status_only = true;
+        } else if (arg == "--validate-config") {
+            validate_config = true;
+        } else if (arg == "--config-from-stdin") {
+            config_from_stdin = true;
         } else if (arg == "--no-ble") {
             no_ble = true;
         } else if (arg == "--ble-wake") {
@@ -370,7 +365,24 @@ int main(int argc, char** argv) {
         } else if (arg == "--help" || arg == "-h") {
             PrintUsage();
             return 0;
+        } else {
+            std::cerr << "[ERR] Unknown argument: " << arg << std::endl;
+            PrintUsage();
+            return 2;
         }
+    }
+
+    // Reject conflicting operation modes BEFORE any file write or hardware BLE action.
+    // Note: --validate-config paired with --status-only is explicitly allowed so the GUI can safely
+    // probe legacy binaries (which ignore --validate-config and exit read-only via --status-only).
+    const int active_modes =
+        (!init_config_path.empty() ? 1 : 0) +
+        ((validate_config || status_only) ? 1 : 0) +
+        (ble_wake_once ? 1 : 0) +
+        (ble_sleep_once ? 1 : 0);
+    if (active_modes > 1 || (!init_config_path.empty() && config_from_stdin)) {
+        std::cerr << "[ERR] Conflicting mode flags (--init-config, --validate-config/--status-only, --ble-wake, --ble-sleep cannot be combined)." << std::endl;
+        return 2;
     }
 
     if (!init_config_path.empty()) {
@@ -394,13 +406,69 @@ int main(int argc, char** argv) {
 
     pib::BridgeConfig cfg;
     std::string cfg_err;
-    if (!pib::LoadBridgeConfig(config_path, cfg, &cfg_err)) {
+    std::error_code cfg_ec;
+    // Skip probing config_path on disk when config bytes are supplied via stdin.
+    const bool config_exists = !config_from_stdin && std::filesystem::exists(config_path, cfg_ec);
+    if (config_from_stdin) {
+#ifdef _WIN32
+        if (_setmode(_fileno(stdin), _O_BINARY) == -1) {
+            std::cerr << "[ERR] Failed to switch stdin to binary mode." << std::endl;
+            return 2;
+        }
+#endif
+        constexpr size_t kMaxStdinCfgBytes = 2u * 1024u * 1024u;
+        std::string stdin_json;
+        char buf[8192];
+        while (true) {
+            const size_t n = std::fread(buf, 1, sizeof(buf), stdin);
+            if (n > 0) {
+                if (stdin_json.size() + n > kMaxStdinCfgBytes) {
+                    std::cerr << "[ERR] Stdin config exceeds 2 MiB limit." << std::endl;
+                    return 2;
+                }
+                stdin_json.append(buf, n);
+            }
+            if (std::ferror(stdin)) {
+                std::cerr << "[ERR] Error reading config from stdin." << std::endl;
+                return 2;
+            }
+            if (std::feof(stdin)) break;
+        }
+        if (stdin_json.empty()) {
+            std::cerr << "[ERR] Stdin config is empty." << std::endl;
+            return 2;
+        }
+        if (!pib::LoadBridgeConfigFromJson(stdin_json, cfg, &cfg_err)) {
+            std::cerr << "[ERR] Failed to load config from stdin: " << cfg_err << std::endl;
+            return 2;
+        }
+    } else if (config_explicit || config_exists || cfg_ec) {
+        if (!pib::LoadBridgeConfig(config_path, cfg, &cfg_err)) {
+            std::cerr << "[ERR] Failed to load config (" << config_path << "): " << cfg_err << std::endl;
+            return 2;
+        }
+    } else {
         cfg = pib::BuildAutoDiscoveredConfig();
         if (!status_only && !ble_wake_once && !ble_sleep_once) {
-            std::cout << "[CFG] " << cfg_err << " -> using auto-discovered defaults." << std::endl;
+            std::cout << "[CFG] " << config_path << " not found -> using auto-discovered defaults." << std::endl;
         }
     }
     if (no_ble) cfg.enable_ble_power = false;
+
+    if (validate_config) {
+        if (!config_from_stdin && !config_explicit && !config_exists && !cfg_ec) {
+            std::cerr << "[ERR] Config file not found: " << config_path << std::endl;
+            return 2;
+        }
+        uint8_t validate_key[32]{};
+        if (!pib_parse_hex_key(cfg.token_hex.c_str(), validate_key)) {
+            std::cerr << "[ERR] token_hex in " << config_path
+                      << " must be a valid 64-char hex key matching headset /data/adb/pico_index_bridge/token.txt." << std::endl;
+            return 2;
+        }
+        std::cout << "{\"ok\":true,\"status_port\":" << cfg.status_port << "}" << std::endl;
+        return 0;
+    }
 
     if (status_only) {
         PrintDiscoveredSummary(cfg);
@@ -422,9 +490,10 @@ int main(int argc, char** argv) {
 
     PrintDiscoveredSummary(cfg);
 
-    if (cfg.token_hex.size() != 64) {
+    uint8_t startup_key_check[32]{};
+    if (!pib_parse_hex_key(cfg.token_hex.c_str(), startup_key_check)) {
         std::cerr << "[ERR] token_hex in " << config_path
-                  << " must be a 64-char hex key matching headset /data/adb/pico_index_bridge/token.txt." << std::endl;
+                  << " must be a valid 64-char hex key matching headset /data/adb/pico_index_bridge/token.txt." << std::endl;
         return 2;
     }
 
@@ -454,11 +523,25 @@ int main(int argc, char** argv) {
     pib::LighthouseHost lh_host(cfg);
     pib::OpenVrRelay openvr_relay(cfg);
     pib::SteamVrTakeoverController steamvr_takeover;
-    const auto managed_stations = std::count_if(cfg.base_stations.begin(), cfg.base_stations.end(),
-                                                [](const auto& station) { return station.managed; });
-    pib::StatusApi status_api(cfg.base_stations);
-    AsyncBleWorker ble_worker(managed_stations > 0 ? pib::CreateWinRtBleController() : nullptr,
-                              cfg.base_stations, status_api);
+    auto count_managed_stations = [](const std::vector<pib::BaseStationConfig>& list) {
+        return static_cast<size_t>(std::count_if(list.begin(), list.end(),
+                                                 [](const auto& station) { return station.managed; }));
+    };
+    size_t managed_stations = count_managed_stations(cfg.base_stations);
+    std::error_code abs_cfg_ec;
+    const auto abs_cfg = std::filesystem::absolute(config_path, abs_cfg_ec);
+    auto u8_to_str = [](const std::u8string& u8) { return std::string(reinterpret_cast<const char*>(u8.data()), u8.size()); };
+    const std::string reported_config_path = abs_cfg_ec ? config_path : u8_to_str(abs_cfg.lexically_normal().u8string());
+    pib::StatusApi status_api(cfg.base_stations, no_ble, reported_config_path, config_explicit);
+    const bool initial_steamvr_active = pib::QuerySteamVrProcesses().any();
+    pib::AsyncBleWorker ble_worker(pib::CreateWinRtBleController(), cfg.base_stations, cfg.enable_ble_power, status_api,
+                                   [&status_api](std::string msg) {
+                                       auto line = LogPrefix("[BLE]") + std::move(msg);
+                                       status_api.BleLog(line);
+                                       std::cout << line << std::endl;
+                                   },
+                                   initial_steamvr_active);
+    ReloadCoordinator reload_coord;
     const auto log = [&](const char* tag, std::string message, bool stamp_console = true) {
         auto line = LogPrefix(tag) + message;
         if (cfg.status_port) status_api.MainLog(line);
@@ -480,6 +563,8 @@ int main(int argc, char** argv) {
     pib::IndexHandInputState left_input_state, right_input_state;
 
     bool prev_steamvr = false;
+    auto prev_bs_state = power.bs_state();
+    bool prev_manual_sleep_hold = power.manual_sleep_hold();
     uint64_t next_openvr_attempt = 0;
     uint64_t next_lh_attempt_ms = 0;
     bool quit_acknowledged = false;
@@ -531,7 +616,48 @@ int main(int argc, char** argv) {
     bool api_enabled = false;
     if (cfg.status_port != 0) {
         std::string err;
-        api_enabled = status_api.Start(cfg.status_port, [&](auto cmd) { return ble_worker.EnqueueManual(cmd); }, err);
+        auto on_reload = [&](std::string_view expected_sha256) -> pib::ReloadResult {
+            try {
+                std::string raw_bytes;
+                if (!ReadFileBytes(config_path, raw_bytes)) {
+                    if (!expected_sha256.empty()) {
+                        return {false, false, true, false, "daemon cannot read its config file"};
+                    }
+                    return {false, false, false, false, "failed to read config file: " + config_path};
+                }
+                if (!expected_sha256.empty()) {
+                    const std::string actual_sha256 = ComputeSha256Hex(raw_bytes);
+                    if (!HexEqualsIgnoreCase(expected_sha256, actual_sha256)) {
+                        return {false, false, true, false, "daemon is using a different config file"};
+                    }
+                }
+                pib::BridgeConfig next;
+                std::string load_err;
+                if (!pib::LoadBridgeConfigFromJson(raw_bytes, next, &load_err)) {
+                    return {false, false, false, false, load_err};
+                }
+                if (no_ble) next.enable_ble_power = false;
+                uint8_t reload_key_check[32]{};
+                if (!pib_parse_hex_key(next.token_hex.c_str(), reload_key_check)) {
+                    return {false, false, false, false, "token_hex must be a valid 64-char hex key"};
+                }
+                if (next.send_hz < 30 || next.send_hz > 250) {
+                    return {false, false, false, false, "send_hz must be between 30 and 250"};
+                }
+                if (next.knuckles_putdown_sec < 0.2 || next.knuckles_putdown_sec > 10.0) {
+                    return {false, false, false, false, "knuckles_putdown_sec must be between 0.2 and 10.0"};
+                }
+                if (next.no_pose_grace_sec < 0 || next.bs_sleep_grace_sec < 0 ||
+                    next.head_tracker_idle_off_sec < 0 || next.body_tracker_idle_off_sec < 0 ||
+                    next.controller_idle_off_sec < 0) {
+                    return {false, false, false, false, "timeouts must be non-negative"};
+                }
+                return reload_coord.Request(std::move(next));
+            } catch (const std::exception& e) {
+                return {false, false, false, false, e.what()};
+            }
+        };
+        api_enabled = status_api.Start(cfg.status_port, [&](auto cmd) { return ble_worker.EnqueueManual(cmd); }, err, on_reload);
         log("[HTTP]", api_enabled ? "Listening on 127.0.0.1:" + std::to_string(status_api.port()) : err);
     }
 
@@ -539,6 +665,35 @@ int main(int argc, char** argv) {
         const uint64_t now_ms = SteadyNowMs();
         const double now_sec = SteadyNowSec();
         ++loop_count;
+
+        // 0. Apply any pending hot-reloaded configuration on the main thread
+        pib::BridgeConfig reloaded_cfg;
+        uint64_t reload_id = 0;
+        if (reload_coord.TryTake(reloaded_cfg, reload_id)) {
+            if (ConfigRequiresRestart(cfg, reloaded_cfg)) {
+                reload_coord.Complete(reload_id, {false, true, false, false, "network, port, or database paths changed; restart required"});
+            } else {
+                const bool mount_or_head_changed =
+                    cfg.head_tracker_serial != reloaded_cfg.head_tracker_serial || !MountEqual(cfg.mount, reloaded_cfg.mount);
+                const bool default_hand_changed = cfg.default_main_hand_right != reloaded_cfg.default_main_hand_right;
+                const int prev_hz = std::clamp(cfg.send_hz, 30, 250);
+                const int next_hz = std::clamp(reloaded_cfg.send_hz, 30, 250);
+                cfg = std::move(reloaded_cfg);
+                managed_stations = count_managed_stations(cfg.base_stations);
+                power.UpdateConfig(cfg);
+                arbiter.UpdateConfig(cfg);
+                openvr_relay.UpdateConfig(cfg);
+                if (default_hand_changed) main_hand_right = cfg.default_main_hand_right;
+                if (next_hz != prev_hz) cadence.SetHz(next_hz);
+                if (mount_or_head_changed && !prev_steamvr) reset_alignment(cfg.mount);
+                status_api.UpdateBaseStations(cfg.base_stations);
+                ble_worker.UpdateConfig(cfg.base_stations, cfg.enable_ble_power, power.bs_state(), power.manual_sleep_hold());
+                log("[CFG]", "Hot-reloaded configuration (" + std::to_string(next_hz) +
+                    " Hz, managed_stations=" + std::to_string(managed_stations) +
+                    ", head=" + (cfg.head_tracker_serial.empty() ? "auto" : cfg.head_tracker_serial) + ")");
+                reload_coord.Complete(reload_id, {true, false, false, false, ""});
+            }
+        }
 
         // 1. Monitor SteamVR (vrserver.exe + early vrstartup.exe / vrmonitor.exe) for clean USB HID handoff
         const pib::SteamVrProcessState svr = steamvr_snapshot.load(std::memory_order_relaxed);
@@ -742,6 +897,13 @@ int main(int argc, char** argv) {
                 " result=" + (queued ? "queued" : "rejected") + (device.retry ? " retry=1" : ""));
         }
         if (pact.sleep_base_stations) ble_worker.Enqueue(pib::BaseStationPowerCommand::Sleep, pact.bs_reason, ble_manual_gen);
+        const auto cur_bs_state = power.bs_state();
+        const bool cur_manual_hold = power.manual_sleep_hold();
+        if (cur_bs_state != prev_bs_state || cur_manual_hold != prev_manual_sleep_hold) {
+            ble_worker.OnPowerState(cur_bs_state, cur_manual_hold);
+            prev_bs_state = cur_bs_state;
+            prev_manual_sleep_hold = cur_manual_hold;
+        }
 
         // 5. Grant the virtual lease only to the selected source. Old haptics
         // from the other source do not cross the handoff.
@@ -967,7 +1129,8 @@ int main(int argc, char** argv) {
         cadence.WaitNext();
     }
 
-    // Graceful shutdown: explicitly release virtual controllers on headset & stop liblh
+    // Graceful shutdown: unblock any in-flight reload, release virtual controllers & stop liblh
+    reload_coord.Close();
     if (udp.HasPeer()) {
         PibControllerFramePacket off_pkt{};
         off_pkt.flags = 0;
