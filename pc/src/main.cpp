@@ -308,7 +308,8 @@ void PrintUsage() {
         << "  --validate-config     Validate config JSON + startup token_hex and exit\n"
         << "  --no-ble              Disable BLE base station wake/sleep control\n"
         << "  --ble-wake            Send BLE wake to configured base stations and exit\n"
-        << "  --ble-sleep           Send BLE sleep to configured base stations and exit\n";
+        << "  --ble-sleep           Send BLE sleep to configured base stations and exit\n"
+        << "  --scan-ble            Scan nearby Lighthouse base stations via BLE and exit\n";
 }
 
 } // namespace
@@ -323,6 +324,7 @@ int main(int argc, char** argv) {
     bool no_ble = false;
     bool ble_wake_once = false;
     bool ble_sleep_once = false;
+    bool scan_ble_once = false;
 
     auto take_path_arg = [&](const char* opt_name, std::string& dst, std::string_view arg, int& idx) -> bool {
         const std::string prefix = std::string(opt_name) + "=";
@@ -362,6 +364,8 @@ int main(int argc, char** argv) {
             ble_wake_once = true;
         } else if (arg == "--ble-sleep") {
             ble_sleep_once = true;
+        } else if (arg == "--scan-ble") {
+            scan_ble_once = true;
         } else if (arg == "--help" || arg == "-h") {
             PrintUsage();
             return 0;
@@ -379,9 +383,10 @@ int main(int argc, char** argv) {
         (!init_config_path.empty() ? 1 : 0) +
         ((validate_config || status_only) ? 1 : 0) +
         (ble_wake_once ? 1 : 0) +
-        (ble_sleep_once ? 1 : 0);
+        (ble_sleep_once ? 1 : 0) +
+        (scan_ble_once ? 1 : 0);
     if (active_modes > 1 || (!init_config_path.empty() && config_from_stdin)) {
-        std::cerr << "[ERR] Conflicting mode flags (--init-config, --validate-config/--status-only, --ble-wake, --ble-sleep cannot be combined)." << std::endl;
+        std::cerr << "[ERR] Conflicting mode flags (--init-config, --validate-config/--status-only, --ble-wake, --ble-sleep, --scan-ble cannot be combined)." << std::endl;
         return 2;
     }
 
@@ -449,11 +454,31 @@ int main(int argc, char** argv) {
         }
     } else {
         cfg = pib::BuildAutoDiscoveredConfig();
-        if (!status_only && !ble_wake_once && !ble_sleep_once) {
+        if (!status_only && !ble_wake_once && !ble_sleep_once && !scan_ble_once) {
             std::cout << "[CFG] " << config_path << " not found -> using auto-discovered defaults." << std::endl;
         }
     }
     if (no_ble) cfg.enable_ble_power = false;
+
+    if (scan_ble_once) {
+        std::vector<pib::BaseStationConfig> found;
+        std::string scan_err;
+        if (!pib::DiscoverBleBaseStations(4000, cfg.steam_db_path, cfg.steam_config_dir, found, &scan_err)) {
+            std::cerr << "[ERR] BLE scan failed: " << scan_err << std::endl;
+            return 2;
+        }
+        std::cout << "Discovered " << found.size() << " nearby Lighthouse base station(s):" << std::endl;
+        for (const auto& bs : found) {
+            char id[9];
+            std::snprintf(id, sizeof(id), "%08X", static_cast<unsigned>(bs.id));
+            std::cout << "  - " << bs.name << " (" << bs.mac << ") v"
+                      << (bs.version == pib::BaseStationVersion::V2_VALVE ? 2 : 1)
+                      << (bs.channel.empty() ? "" : (" ch=" + bs.channel))
+                      << " id=0x" << id
+                      << " managed=" << (bs.managed ? "yes" : "no") << std::endl;
+        }
+        return 0;
+    }
 
     if (validate_config) {
         if (!config_from_stdin && !config_explicit && !config_exists && !cfg_ec) {
@@ -542,6 +567,11 @@ int main(int argc, char** argv) {
                                    },
                                    initial_steamvr_active);
     ReloadCoordinator reload_coord;
+    std::mutex ble_discover_mtx;
+    std::vector<pib::BaseStationConfig> last_ble_discovered_stations;
+    std::optional<std::vector<pib::BaseStationConfig>> pending_ble_discovered;
+    std::atomic<bool> ble_scan_in_progress{false};
+    std::jthread ble_auto_discover_thread;
     const auto log = [&](const char* tag, std::string message, bool stamp_console = true) {
         auto line = LogPrefix(tag) + message;
         if (cfg.status_port) status_api.MainLog(line);
@@ -555,6 +585,42 @@ int main(int argc, char** argv) {
         std::to_string(cfg.controller_idle_off_sec) + "s");
     log("[BLE]", std::string("Automatic power ") + (cfg.enable_ble_power ? "enabled" : "disabled") +
         ", managed_stations=" + std::to_string(managed_stations));
+
+    // Helper to launch a non-blocking background BLE scan on startup or when reloading into auto mode.
+    auto launch_auto_ble_scan = [&](const std::string& db_path, const std::string& steam_dir) {
+        if (no_ble || !cfg.enable_ble_power) return;
+        bool expected = false;
+        if (!ble_scan_in_progress.compare_exchange_strong(expected, true)) return;
+        if (ble_auto_discover_thread.joinable()) ble_auto_discover_thread.join();
+        log("[BLE]", "No preconfigured base stations found; scanning nearby Lighthouse base stations via Bluetooth...");
+        ble_auto_discover_thread = std::jthread([&, db_path, steam_dir](std::stop_token) {
+            struct Guard {
+                std::atomic<bool>& flag;
+                ~Guard() { flag.store(false, std::memory_order_relaxed); }
+            } guard{ble_scan_in_progress};
+            std::vector<pib::BaseStationConfig> found;
+            std::string scan_err;
+            const bool ok = pib::DiscoverBleBaseStations(4000, db_path, steam_dir, found, &scan_err, &status_api.scan_cancel_flag());
+            if (!ok) {
+                status_api.BleLog(LogPrefix("[BLE]") + "Auto-discovery scan failed: " + scan_err);
+                return;
+            }
+            if (found.empty()) {
+                status_api.BleLog(LogPrefix("[BLE]") + "Auto-discovery finished: no nearby Lighthouse base stations found.");
+                return;
+            }
+            std::lock_guard<std::mutex> lk(ble_discover_mtx);
+            pib::MergeDiscoveredBaseStations(last_ble_discovered_stations, found, true);
+            if (!pending_ble_discovered) pending_ble_discovered = std::move(found);
+            else pib::MergeDiscoveredBaseStations(*pending_ble_discovered, found, true);
+        });
+    };
+
+    // When no explicit base_stations are configured and OVRLighthouseManager is not installed/empty,
+    // automatically scan nearby Lighthouse 1.0/2.0 base stations via Windows BLE in the background.
+    if (!no_ble && cfg.enable_ble_power && !cfg.base_stations_explicit && cfg.base_stations.empty()) {
+        launch_auto_ble_scan(cfg.steam_db_path, cfg.steam_config_dir);
+    }
 
     pib::ReceivedHmdState hmd_state{};
     std::optional<uint64_t> tracker_origin_epoch;
@@ -657,7 +723,32 @@ int main(int argc, char** argv) {
                 return {false, false, false, false, e.what()};
             }
         };
-        api_enabled = status_api.Start(cfg.status_port, [&](auto cmd) { return ble_worker.EnqueueManual(cmd); }, err, on_reload);
+        const std::string scan_steam_db = cfg.steam_db_path;
+        const std::string scan_steam_dir = cfg.steam_config_dir;
+        auto on_ble_scan = [&, scan_steam_db, scan_steam_dir](std::vector<pib::BaseStationConfig>& found, std::string& scan_err) -> bool {
+            if (no_ble) {
+                scan_err = "BLE power management disabled (--no-ble)";
+                return false;
+            }
+            bool expected = false;
+            if (!ble_scan_in_progress.compare_exchange_strong(expected, true)) {
+                scan_err = "A Bluetooth scan is already in progress";
+                return false;
+            }
+            struct Guard {
+                std::atomic<bool>& flag;
+                ~Guard() { flag.store(false, std::memory_order_relaxed); }
+            } guard{ble_scan_in_progress};
+            const bool ok = pib::DiscoverBleBaseStations(3500, scan_steam_db, scan_steam_dir, found, &scan_err, &status_api.scan_cancel_flag());
+            if (ok && !found.empty()) {
+                std::lock_guard<std::mutex> lk(ble_discover_mtx);
+                pib::MergeDiscoveredBaseStations(last_ble_discovered_stations, found, true);
+                if (!pending_ble_discovered) pending_ble_discovered = found;
+                else pib::MergeDiscoveredBaseStations(*pending_ble_discovered, found, true);
+            }
+            return ok;
+        };
+        api_enabled = status_api.Start(cfg.status_port, [&](auto cmd) { return ble_worker.EnqueueManual(cmd); }, err, on_reload, on_ble_scan);
         log("[HTTP]", api_enabled ? "Listening on 127.0.0.1:" + std::to_string(status_api.port()) : err);
     }
 
@@ -666,7 +757,32 @@ int main(int argc, char** argv) {
         const double now_sec = SteadyNowSec();
         ++loop_count;
 
-        // 0. Apply any pending hot-reloaded configuration on the main thread
+        // 0a. Merge background / on-demand BLE auto-discovered base stations when running in auto-discovery mode
+        {
+            std::optional<std::vector<pib::BaseStationConfig>> auto_found;
+            {
+                std::lock_guard<std::mutex> lk(ble_discover_mtx);
+                if (pending_ble_discovered) {
+                    auto_found = std::move(pending_ble_discovered);
+                    pending_ble_discovered.reset();
+                }
+            }
+            if (auto_found && !cfg.base_stations_explicit && !auto_found->empty()) {
+                if (pib::MergeDiscoveredBaseStations(cfg.base_stations, *auto_found, true)) {
+                    managed_stations = count_managed_stations(cfg.base_stations);
+                    status_api.UpdateBaseStations(cfg.base_stations);
+                    ble_worker.UpdateConfig(cfg.base_stations, cfg.enable_ble_power, power.bs_state(), power.manual_sleep_hold());
+                    const size_t missing_v1_id = static_cast<size_t>(std::count_if(
+                        cfg.base_stations.begin(), cfg.base_stations.end(),
+                        [](const auto& s) { return s.version == pib::BaseStationVersion::V1_HTC && s.id == 0; }));
+                    log("[BLE]", "Auto-discovered " + std::to_string(cfg.base_stations.size()) +
+                        " nearby base station(s) via Bluetooth (managed=" + std::to_string(managed_stations) +
+                        (missing_v1_id > 0 ? ", v1_needs_id=" + std::to_string(missing_v1_id) : "") + ").");
+                }
+            }
+        }
+
+        // 0b. Apply any pending hot-reloaded configuration on the main thread
         pib::BridgeConfig reloaded_cfg;
         uint64_t reload_id = 0;
         if (reload_coord.TryTake(reloaded_cfg, reload_id)) {
@@ -678,6 +794,12 @@ int main(int argc, char** argv) {
                 const bool default_hand_changed = cfg.default_main_hand_right != reloaded_cfg.default_main_hand_right;
                 const int prev_hz = std::clamp(cfg.send_hz, 30, 250);
                 const int next_hz = std::clamp(reloaded_cfg.send_hz, 30, 250);
+                if (!reloaded_cfg.base_stations_explicit) {
+                    std::lock_guard<std::mutex> lk(ble_discover_mtx);
+                    if (!last_ble_discovered_stations.empty()) {
+                        pib::MergeDiscoveredBaseStations(reloaded_cfg.base_stations, last_ble_discovered_stations);
+                    }
+                }
                 cfg = std::move(reloaded_cfg);
                 managed_stations = count_managed_stations(cfg.base_stations);
                 power.UpdateConfig(cfg);
@@ -688,6 +810,9 @@ int main(int argc, char** argv) {
                 if (mount_or_head_changed && !prev_steamvr) reset_alignment(cfg.mount);
                 status_api.UpdateBaseStations(cfg.base_stations);
                 ble_worker.UpdateConfig(cfg.base_stations, cfg.enable_ble_power, power.bs_state(), power.manual_sleep_hold());
+                if (!cfg.base_stations_explicit && cfg.base_stations.empty() && !no_ble && cfg.enable_ble_power) {
+                    launch_auto_ble_scan(cfg.steam_db_path, cfg.steam_config_dir);
+                }
                 log("[CFG]", "Hot-reloaded configuration (" + std::to_string(next_hz) +
                     " Hz, managed_stations=" + std::to_string(managed_stations) +
                     ", head=" + (cfg.head_tracker_serial.empty() ? "auto" : cfg.head_tracker_serial) + ")");
@@ -877,6 +1002,9 @@ int main(int argc, char** argv) {
         }
         if (!lh_frame.observed_base_ids.empty()) {
             status_api.SyncOpticalBaseStations(lh_frame.observed_base_ids, false);
+        }
+        if (!lh_frame.observed_base_channels.empty()) {
+            status_api.SyncOpticalBaseStationChannels(lh_frame.observed_base_channels);
         }
 
         if (pact.wake_base_stations) ble_worker.Enqueue(pib::BaseStationPowerCommand::Wake, pact.bs_reason, ble_manual_gen);
@@ -1129,8 +1257,10 @@ int main(int argc, char** argv) {
         cadence.WaitNext();
     }
 
-    // Graceful shutdown: unblock any in-flight reload, release virtual controllers & stop liblh
+    // Graceful shutdown: cancel any in-flight BLE scan, unblock reload, release virtual controllers & stop liblh
+    status_api.CancelBleScan();
     reload_coord.Close();
+    if (ble_auto_discover_thread.joinable()) ble_auto_discover_thread.join();
     if (udp.HasPeer()) {
         PibControllerFramePacket off_pkt{};
         off_pkt.flags = 0;

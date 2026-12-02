@@ -95,8 +95,8 @@
                             <Ellipse x:Name="RowDot" Fill="{Binding Dot}" Width="11" Height="11"/>
                         </Grid>
                         <StackPanel>
-                            <TextBlock Text="{Binding Title}" Style="{StaticResource Value}" Margin="0,1,0,0"/>
-                            <TextBlock Text="{Binding Detail}" Style="{StaticResource Subtle}" Margin="0,3,0,0" FontSize="11.5"/>
+                            <TextBlock Text="{Binding Title}" Style="{StaticResource Value}" TextWrapping="Wrap" Margin="0,1,0,0"/>
+                            <TextBlock Text="{Binding Detail}" Style="{StaticResource Subtle}" TextWrapping="Wrap" Margin="0,3,0,0" FontSize="11.5"/>
                         </StackPanel>
                     </DockPanel>
                 </Border>

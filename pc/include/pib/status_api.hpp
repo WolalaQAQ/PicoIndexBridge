@@ -57,6 +57,7 @@ class StatusApi {
 public:
     using BleRequest = std::function<bool(BaseStationPowerCommand)>;
     using ReloadRequest = std::function<ReloadResult(std::string_view expected_config_sha256)>;
+    using BleScanRequest = std::function<bool(std::vector<BaseStationConfig>&, std::string&)>;
     explicit StatusApi(const std::vector<BaseStationConfig>& stations,
                        bool no_ble_override = false,
                        std::string config_path = {},
@@ -64,11 +65,14 @@ public:
     ~StatusApi();
 
     // An ephemeral port (0) is used by tests; the daemon skips Start if disabled.
-    bool Start(uint16_t port, BleRequest request, std::string& error, ReloadRequest reload_request = {});
+    bool Start(uint16_t port, BleRequest request, std::string& error,
+               ReloadRequest reload_request = {}, BleScanRequest ble_scan_request = {});
     void Stop();
     uint16_t port() const { return port_; }
     const std::string& instance_id() const { return instance_id_; }
     bool shutdown_requested() const { return shutdown_requested_.load(std::memory_order_relaxed); }
+    const std::atomic<bool>& scan_cancel_flag() const { return scan_cancel_; }
+    void CancelBleScan() { scan_cancel_.store(true, std::memory_order_relaxed); }
 
     // Called only by the main producer.
     void MainLog(std::string line);
@@ -82,6 +86,7 @@ public:
     void BleObserved(size_t index, ObservedBaseStationPower state);
     void BleObservedByStation(const BaseStationConfig& target, ObservedBaseStationPower state);
     void SyncOpticalBaseStations(const std::vector<uint32_t>& seen_ids, bool mark_all_asleep);
+    void SyncOpticalBaseStationChannels(const std::vector<std::pair<uint32_t, std::string>>& channels);
     std::string StatusJson();
 
 private:
@@ -103,7 +108,8 @@ private:
 
     static void Append(LogRing& ring, std::string line);
     void Run(std::stop_token stop);
-    void Serve(uintptr_t socket);
+    // Returns true if socket ownership was transferred to an async handler thread.
+    bool Serve(uintptr_t socket);
 
     LogRing main_logs_;
     bool main_logs_dirty_ = true;
@@ -116,6 +122,7 @@ private:
     std::vector<Station> stations_;
     BleRequest ble_request_;
     ReloadRequest reload_request_;
+    BleScanRequest ble_scan_request_;
     std::atomic<bool> shutdown_requested_{false};
     std::string instance_id_;
     bool no_ble_override_ = false;
@@ -125,6 +132,10 @@ private:
     uintptr_t listener_ = static_cast<uintptr_t>(-1);
     uint16_t port_ = 0;
     std::jthread worker_;
+    std::atomic<bool> scan_active_{false};
+    std::atomic<bool> scan_cancel_{false};
+    std::mutex scan_thread_mutex_;
+    std::thread scan_thread_;
 };
 
 } // namespace pib

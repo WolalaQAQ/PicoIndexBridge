@@ -141,6 +141,278 @@ bool ParseBluetoothMac(const std::string& mac_str, uint64_t& out_addr) {
     return true;
 }
 
+std::string FormatBluetoothMac(uint64_t mac_addr) {
+    char buf[18]{};
+    std::snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
+                  static_cast<unsigned>((mac_addr >> 40) & 0xFFu),
+                  static_cast<unsigned>((mac_addr >> 32) & 0xFFu),
+                  static_cast<unsigned>((mac_addr >> 24) & 0xFFu),
+                  static_cast<unsigned>((mac_addr >> 16) & 0xFFu),
+                  static_cast<unsigned>((mac_addr >> 8) & 0xFFu),
+                  static_cast<unsigned>(mac_addr & 0xFFu));
+    return std::string(buf);
+}
+
+bool ClassifyBleBaseStationName(std::string_view name, BaseStationVersion& out_version, std::string& out_v1_suffix4) {
+    out_v1_suffix4.clear();
+    size_t start = 0, end = name.size();
+    while (start < end && std::isspace(static_cast<unsigned char>(name[start]))) ++start;
+    while (end > start && std::isspace(static_cast<unsigned char>(name[end - 1]))) --end;
+    if (end <= start) return false;
+    const std::string upper = ToUpperAscii(std::string(name.substr(start, end - start)));
+    if (upper.rfind("LHB-", 0) == 0 && upper.size() > 4) {
+        out_version = BaseStationVersion::V2_VALVE;
+        return true;
+    }
+    if (upper.rfind("HTC BS", 0) == 0) {
+        out_version = BaseStationVersion::V1_HTC;
+        std::string hex_tail;
+        for (size_t i = 6; i < upper.size(); ++i) {
+            if (std::isxdigit(static_cast<unsigned char>(upper[i]))) {
+                hex_tail.push_back(upper[i]);
+            }
+        }
+        if (hex_tail.size() >= 4) {
+            out_v1_suffix4 = hex_tail.substr(hex_tail.size() - 4);
+        }
+        return true;
+    }
+    return false;
+}
+
+bool ParseSteamLighthouseDbStations(const std::string& json_text, std::vector<SteamLighthouseDbStation>& out) {
+    out.clear();
+    try {
+        auto root = json::parse(StripUtf8Bom(json_text));
+        if (!root.is_object() || !root.contains("base_stations") || !root["base_stations"].is_array()) {
+            return false;
+        }
+        std::vector<SteamLighthouseDbStation> v1_list;
+        std::vector<SteamLighthouseDbStation> other_list;
+        auto push_unique = [](std::vector<SteamLighthouseDbStation>& dst, SteamLighthouseDbStation st) {
+            if (st.id == 0) return;
+            for (auto& existing : dst) {
+                if (existing.id == st.id) {
+                    if (existing.channel.empty() && !st.channel.empty()) existing.channel = std::move(st.channel);
+                    return;
+                }
+            }
+            dst.push_back(std::move(st));
+        };
+        for (const auto& entry : root["base_stations"]) {
+            if (!entry.is_object() || !entry.contains("config") || !entry["config"].is_object()) continue;
+            const auto& c = entry["config"];
+            if (!c.contains("serialNumber")) continue;
+            uint32_t serial = 0;
+            const auto& sn = c["serialNumber"];
+            if (sn.is_number_unsigned()) {
+                const uint64_t raw = sn.get<uint64_t>();
+                if (raw > 0 && raw <= 0xFFFFFFFFull) serial = static_cast<uint32_t>(raw);
+            } else if (sn.is_number_integer()) {
+                const int64_t raw = sn.get<int64_t>();
+                if (raw > 0 && raw <= 0xFFFFFFFFll) serial = static_cast<uint32_t>(raw);
+            } else if (sn.is_string()) {
+                ParseHex32(sn.get<std::string>(), serial);
+            }
+            if (serial == 0) continue;
+            const int model_id = (c.contains("modelId") && c["modelId"].is_number_integer()) ? c["modelId"].get<int>() : 0;
+
+            std::string channel;
+            if (entry.contains("dynamic_states") && entry["dynamic_states"].is_array() && !entry["dynamic_states"].empty()) {
+                const json* latest = nullptr;
+                int64_t best_seen = std::numeric_limits<int64_t>::min();
+                for (const auto& ds_wrap : entry["dynamic_states"]) {
+                    if (!ds_wrap.is_object()) continue;
+                    int64_t seen = 0;
+                    if (ds_wrap.contains("time_last_seen") && ds_wrap["time_last_seen"].is_number_integer()) {
+                        seen = ds_wrap["time_last_seen"].get<int64_t>();
+                    }
+                    if (!latest || seen >= best_seen) {
+                        best_seen = seen;
+                        latest = &ds_wrap;
+                    }
+                }
+                if (latest && latest->contains("dynamic_state") && (*latest)["dynamic_state"].is_object()) {
+                    const auto& ds = (*latest)["dynamic_state"];
+                    const int mode = (ds.contains("basestation_mode") && ds["basestation_mode"].is_number_integer())
+                        ? ds["basestation_mode"].get<int>() : 0;
+                    const bool has_sob = ds.contains("sobChannel") && ds["sobChannel"].is_number_integer();
+                    const int sob = has_sob ? ds["sobChannel"].get<int>() : -1;
+                    // HTC Base Station 1.0 (modelId == 9): basestation_mode 1=A, 2=B, 3=C.
+                    // Valve Base Station 2.0 (modelId != 9): sobChannel 0..15 -> channel 1..16.
+                    if (model_id == 9) {
+                        if (mode >= 1 && mode <= 3) channel = std::string(1, "ABC"[mode - 1]);
+                    } else {
+                        if (sob >= 0 && sob <= 15) channel = std::to_string(sob + 1);
+                        else if (mode >= 1 && mode <= 3) channel = std::string(1, "ABC"[mode - 1]);
+                    }
+                }
+            }
+
+            SteamLighthouseDbStation st{serial, model_id, std::move(channel)};
+            if (model_id == 9) push_unique(v1_list, std::move(st));
+            else push_unique(other_list, std::move(st));
+        }
+        out = std::move(v1_list);
+        for (auto& st : other_list) push_unique(out, std::move(st));
+        return !out.empty();
+    } catch (...) {
+        return false;
+    }
+}
+
+bool ParseSteamLighthouseDbBaseIds(const std::string& json_text, std::vector<uint32_t>& out_ids) {
+    out_ids.clear();
+    std::vector<SteamLighthouseDbStation> stations;
+    if (!ParseSteamLighthouseDbStations(json_text, stations)) return false;
+    out_ids.reserve(stations.size());
+    for (const auto& s : stations) out_ids.push_back(s.id);
+    return !out_ids.empty();
+}
+
+void EnrichBaseStationChannels(std::vector<BaseStationConfig>& stations,
+                               const std::vector<SteamLighthouseDbStation>& db_stations) {
+    if (db_stations.empty()) return;
+    for (auto& bs : stations) {
+        if (!bs.channel.empty()) continue;
+        uint32_t lookup_id = bs.id;
+        if (lookup_id == 0 && bs.version == BaseStationVersion::V2_VALVE) {
+            const std::string upper = ToUpperAscii(bs.name);
+            if (upper.rfind("LHB-", 0) == 0 && upper.size() > 4) {
+                ParseStrictHex32(upper.substr(4), lookup_id);
+            }
+        }
+        if (lookup_id == 0) continue;
+        for (const auto& db : db_stations) {
+            if (db.id == lookup_id && !db.channel.empty()) {
+                bs.channel = db.channel;
+                break;
+            }
+        }
+    }
+}
+
+void EnrichDiscoveredBaseStations(std::vector<BaseStationConfig>& scanned,
+                                  const std::vector<BaseStationConfig>& ovr_stations,
+                                  const std::vector<SteamLighthouseDbStation>& db_stations) {
+    for (auto& bs : scanned) {
+        uint64_t bs_mac = 0;
+        const bool has_mac = ParseBluetoothMac(bs.mac, bs_mac);
+        const BaseStationConfig* ovr_match = nullptr;
+        if (has_mac) {
+            for (const auto& o : ovr_stations) {
+                uint64_t o_mac = 0;
+                if (ParseBluetoothMac(o.mac, o_mac) && o_mac == bs_mac) {
+                    ovr_match = &o;
+                    break;
+                }
+            }
+        }
+        if (bs.version == BaseStationVersion::V2_VALVE) {
+            bs.id = 0;
+            if (ovr_match) {
+                bs.managed = ovr_match->managed;
+            } else {
+                // Only auto-manage V2 stations that local SteamVR has previously seen in lighthousedb.json,
+                // so neighboring VR setups' nearby LHB-* stations are listed for opt-in without being controlled.
+                bool local_v2_match = false;
+                const std::string upper = ToUpperAscii(bs.name);
+                uint32_t v2_id = 0;
+                if (upper.rfind("LHB-", 0) == 0 && upper.size() > 4 && ParseStrictHex32(upper.substr(4), v2_id) && v2_id != 0) {
+                    for (const auto& db : db_stations) {
+                        if (db.model_id != 9 && db.id == v2_id) {
+                            local_v2_match = true;
+                            break;
+                        }
+                    }
+                }
+                bs.managed = local_v2_match;
+            }
+            continue;
+        }
+        // HTC Base Station 1.0: requires full 32-bit pair ID for GATT wake/sleep.
+        if (bs.id == 0 && ovr_match && ovr_match->id != 0) {
+            bs.id = ovr_match->id;
+            bs.managed = ovr_match->managed;
+            continue;
+        }
+        if (bs.id == 0) {
+            BaseStationVersion ver = BaseStationVersion::V1_HTC;
+            std::string suffix4;
+            if (ClassifyBleBaseStationName(bs.name, ver, suffix4) && suffix4.size() == 4) {
+                uint32_t suffix_val = 0;
+                if (ParseStrictHex32(suffix4, suffix_val)) {
+                    uint32_t matched_id = 0;
+                    int matches = 0;
+                    for (const auto& db : db_stations) {
+                        // Only match against HTC Base Station 1.0 records (modelId == 9) so V2 serials cannot collide.
+                        if (db.model_id != 9) continue;
+                        if ((db.id & 0xFFFFu) == (suffix_val & 0xFFFFu)) {
+                            matched_id = db.id;
+                            ++matches;
+                        }
+                    }
+                    if (matches == 1 && matched_id != 0) {
+                        bs.id = matched_id;
+                    }
+                }
+            }
+        }
+        bs.managed = (bs.id != 0) ? (ovr_match ? ovr_match->managed : true) : false;
+    }
+}
+
+bool MergeDiscoveredBaseStations(std::vector<BaseStationConfig>& current,
+                                 const std::vector<BaseStationConfig>& discovered,
+                                 bool apply_managed) {
+    bool changed = false;
+    for (const auto& d : discovered) {
+        uint64_t d_mac = 0;
+        const bool d_has_mac = ParseBluetoothMac(d.mac, d_mac);
+        BaseStationConfig* existing = nullptr;
+        for (auto& cur : current) {
+            uint64_t cur_mac = 0;
+            if (d_has_mac && ParseBluetoothMac(cur.mac, cur_mac)) {
+                if (cur_mac == d_mac) {
+                    existing = &cur;
+                    break;
+                }
+            } else if (d.id != 0 && cur.id == d.id) {
+                existing = &cur;
+                break;
+            }
+        }
+        if (!existing) {
+            current.push_back(d);
+            changed = true;
+            continue;
+        }
+        if (!d.name.empty() && d.name.size() > existing->name.size()) {
+            existing->name = d.name;
+            changed = true;
+        }
+        if (existing->version != d.version) {
+            existing->version = d.version;
+            changed = true;
+        }
+        if (existing->id == 0 && d.id != 0) {
+            existing->id = d.id;
+            changed = true;
+        }
+        if (!d.channel.empty() && existing->channel != d.channel) {
+            existing->channel = d.channel;
+            changed = true;
+        }
+        // Only authoritative fresh scans (which just re-read OVR settings) update managed status,
+        // and they propagate both opt-ins and opt-outs; cached merges keep fresh OVR state authoritative.
+        if (apply_managed && existing->managed != d.managed) {
+            existing->managed = d.managed;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
 bool ParseOvrLighthouseSettingsJson(const std::string& json_text, std::vector<BaseStationConfig>& out) {
     out.clear();
     try {
@@ -255,6 +527,58 @@ bool DiscoverOvrBaseStations(std::vector<BaseStationConfig>& out) {
 #endif
 }
 
+bool DiscoverSteamLighthouseDbStations(std::vector<SteamLighthouseDbStation>& out,
+                                       const std::string& extra_steam_db_path,
+                                       const std::string& extra_steam_config_dir) {
+    out.clear();
+#ifdef _WIN32
+    std::vector<fs::path> candidates;
+    if (!extra_steam_db_path.empty()) {
+        candidates.push_back(fs::path(extra_steam_db_path));
+    }
+    if (!extra_steam_config_dir.empty()) {
+        candidates.push_back(fs::path(extra_steam_config_dir) / "lighthouse" / "lighthousedb.json");
+    }
+    DWORD type = 0, cb = 0;
+    if (RegGetValueA(HKEY_CURRENT_USER, "Software\\Valve\\Steam", "SteamPath",
+                     RRF_RT_REG_SZ, &type, nullptr, &cb) == ERROR_SUCCESS && cb > 1) {
+        std::string steam_path(cb, '\0');
+        if (RegGetValueA(HKEY_CURRENT_USER, "Software\\Valve\\Steam", "SteamPath",
+                         RRF_RT_REG_SZ, &type, steam_path.data(), &cb) == ERROR_SUCCESS) {
+            while (!steam_path.empty() && steam_path.back() == '\0') steam_path.pop_back();
+            if (!steam_path.empty()) {
+                candidates.push_back(fs::path(steam_path) / "config" / "lighthouse" / "lighthousedb.json");
+            }
+        }
+    }
+    candidates.push_back(R"(C:\Program Files (x86)\Steam\config\lighthouse\lighthousedb.json)");
+    candidates.push_back(R"(C:\Program Files\Steam\config\lighthouse\lighthousedb.json)");
+    for (const auto& p : candidates) {
+        std::string text = ReadFileText(p);
+        if (!text.empty() && ParseSteamLighthouseDbStations(text, out)) {
+            return true;
+        }
+    }
+#else
+    (void)extra_steam_db_path;
+    (void)extra_steam_config_dir;
+#endif
+    return false;
+}
+
+bool DiscoverSteamLighthouseBaseIds(std::vector<uint32_t>& out_ids,
+                                    const std::string& extra_steam_db_path,
+                                    const std::string& extra_steam_config_dir) {
+    out_ids.clear();
+    std::vector<SteamLighthouseDbStation> stations;
+    if (!DiscoverSteamLighthouseDbStations(stations, extra_steam_db_path, extra_steam_config_dir)) {
+        return false;
+    }
+    out_ids.reserve(stations.size());
+    for (const auto& s : stations) out_ids.push_back(s.id);
+    return !out_ids.empty();
+}
+
 bool DiscoverSpaceSyncMount(MountCalibration& out, const std::string& preferred_tracker_serial) {
 #ifdef _WIN32
     DWORD type = 0;
@@ -338,9 +662,17 @@ void DiscoverSteamLighthouseRoles(std::string& head_tracker,
 #endif
 }
 
-BridgeConfig BuildAutoDiscoveredConfig() {
+namespace {
+
+BridgeConfig BuildAutoDiscoveredConfigImpl(bool enrich_channels) {
     BridgeConfig cfg;
     DiscoverOvrBaseStations(cfg.base_stations);
+    if (enrich_channels && !cfg.base_stations.empty()) {
+        std::vector<SteamLighthouseDbStation> db_stations;
+        if (DiscoverSteamLighthouseDbStations(db_stations)) {
+            EnrichBaseStationChannels(cfg.base_stations, db_stations);
+        }
+    }
     DiscoverSpaceSyncMount(cfg.mount);
     cfg.head_tracker_serial = cfg.mount.head_tracker_serial;
 
@@ -355,9 +687,15 @@ BridgeConfig BuildAutoDiscoveredConfig() {
     return cfg;
 }
 
+} // namespace
+
+BridgeConfig BuildAutoDiscoveredConfig() {
+    return BuildAutoDiscoveredConfigImpl(true);
+}
+
 bool LoadBridgeConfigFromJson(const std::string& json_text, BridgeConfig& out, std::string* err) {
     try {
-        BridgeConfig candidate = BuildAutoDiscoveredConfig();
+        BridgeConfig candidate = BuildAutoDiscoveredConfigImpl(false);
         if (json_text.empty()) {
             if (err) *err = "config json is empty";
             return false;
@@ -545,6 +883,7 @@ bool LoadBridgeConfigFromJson(const std::string& json_text, BridgeConfig& out, s
                 return false;
             }
             if (!j["base_stations"].empty()) {
+                candidate.base_stations_explicit = true;
                 candidate.base_stations.clear();
                 std::unordered_set<uint64_t> seen_macs;
                 for (size_t idx = 0; idx < j["base_stations"].size(); ++idx) {
@@ -622,6 +961,12 @@ bool LoadBridgeConfigFromJson(const std::string& json_text, BridgeConfig& out, s
             }
             if (!j.contains("body_tracker_serials")) {
                 for (const auto& t : body_trackers) AddUnique(candidate.body_tracker_serials, t);
+            }
+        }
+        if (!candidate.base_stations.empty()) {
+            std::vector<SteamLighthouseDbStation> db_stations;
+            if (DiscoverSteamLighthouseDbStations(db_stations, candidate.steam_db_path, candidate.steam_config_dir)) {
+                EnrichBaseStationChannels(candidate.base_stations, db_stations);
             }
         }
         out = std::move(candidate);

@@ -3079,6 +3079,8 @@ void TestStatusHttpLoopback() {
     std::string error;
     std::atomic<int> reload_mode{0};
     std::string seen_sha;
+    std::atomic<bool> hold_ble_scan{false};
+    std::atomic<bool> ble_scan_entered{false};
     const bool started = api.Start(0, [&](Cmd cmd) {
         command_mask.fetch_or(cmd == Cmd::Wake ? 1u : 2u);
         return true;
@@ -3091,6 +3093,14 @@ void TestStatusHttpLoopback() {
         if (mode == 3) return {false, false, true, false, "config file mismatch"};
         if (mode == 4) return {false, false, false, true, "indeterminate"};
         throw std::runtime_error("simulated reload exception");
+    }, [&](std::vector<pib::BaseStationConfig>& out, std::string&) {
+        ble_scan_entered.store(true);
+        while (hold_ble_scan.load()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        out = {
+            {"LHB-FEEDFACE", "02:00:00:00:00:10", 0u, pib::BaseStationVersion::V2_VALVE, true, "5"},
+            {"HTC BS 115678", "02:00:00:00:00:11", 0x12345678u, pib::BaseStationVersion::V1_HTC, true, "B"}
+        };
+        return true;
     });
     EXPECT_TRUE(started && api.port() != 0);
     if (!started) return;
@@ -3178,7 +3188,7 @@ void TestStatusHttpLoopback() {
         EXPECT_TRUE(j["base_stations"].is_array() && j["base_stations"].size() == 2);
         if (j["base_stations"].size() == 2) {
             const auto& station = j["base_stations"][0];
-            check_keys(station, {"name", "mac", "id_hex", "version", "managed", "awake", "last_ok"});
+            check_keys(station, {"name", "mac", "id_hex", "version", "channel", "managed", "awake", "last_ok"});
             EXPECT_TRUE(station["name"] == "Station \"1\"" && station["mac"] == "02:00:00:00:00:03" &&
                         station["id_hex"] == "00123ABC" && station["version"] == 1);
             EXPECT_TRUE(station["awake"] == true && station["last_ok"] == false);
@@ -3259,6 +3269,30 @@ void TestStatusHttpLoopback() {
     EXPECT_TRUE(request("POST /api/ble/wake", "X-PIB-Instance-Id: deadbeef0000\r\n").starts_with("HTTP/1.1 409 Conflict\r\n") && command_mask == 0);
     EXPECT_TRUE(body(request("POST /api/ble/wake/" + api.instance_id(), "X-PIB-Instance-Id: " + api.instance_id() + "\r\n")).value("ok", false) && command_mask == 1);
     EXPECT_TRUE(body(request("POST /api/ble/sleep/" + api.instance_id(), "X-PIB-Instance-Id: " + api.instance_id() + "\r\n")).value("ok", false) && command_mask == 3);
+    EXPECT_TRUE(request("POST /api/ble/scan/deadbeef0000").starts_with("HTTP/1.1 409 Conflict\r\n"));
+    // Verify POST /api/ble/scan runs off the accept loop: /api/status stays responsive and concurrent scan returns 409.
+    hold_ble_scan.store(true);
+    ble_scan_entered.store(false);
+    std::string scan_resp;
+    std::thread scan_caller([&]() {
+        scan_resp = request("POST /api/ble/scan/" + api.instance_id(), "X-PIB-Instance-Id: " + api.instance_id() + "\r\n");
+    });
+    for (int i = 0; i < 100 && !ble_scan_entered.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_TRUE(ble_scan_entered.load());
+    EXPECT_TRUE(request("GET /api/status").starts_with("HTTP/1.1 200 OK\r\n"));
+    EXPECT_TRUE(request("POST /api/ble/scan/" + api.instance_id(), "X-PIB-Instance-Id: " + api.instance_id() + "\r\n")
+                    .starts_with("HTTP/1.1 409 Conflict\r\n"));
+    hold_ble_scan.store(false);
+    scan_caller.join();
+    const auto scan_json = body(scan_resp);
+    EXPECT_TRUE(scan_resp.starts_with("HTTP/1.1 200 OK\r\n") && scan_json.value("ok", false) &&
+                scan_json.contains("stations") && scan_json["stations"].size() == 2 &&
+                scan_json["stations"][0].value("name", "") == "LHB-FEEDFACE" &&
+                scan_json["stations"][0].value("channel", "") == "5" &&
+                scan_json["stations"][1].value("id_hex", "") == "12345678" &&
+                scan_json["stations"][1].value("channel", "") == "B");
     const auto shutdown = request("POST /api/shutdown/" + api.instance_id(), "X-PIB-Instance-Id: " + api.instance_id() + "\r\n");
     EXPECT_TRUE(shutdown.starts_with("HTTP/1.1 200 OK\r\n") && body(shutdown).value("ok", false));
     EXPECT_TRUE(api.shutdown_requested());
@@ -4072,6 +4106,74 @@ void TestPowerManagerChargingAndExternalSync() {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         EXPECT_TRUE(row_awake_and_ok);
+    }
+    // 18. Native BLE base-station name classification, Steam lighthousedb.json V1 ID enrichment, and /api/ble/scan route
+    {
+        EXPECT_TRUE(pib::FormatBluetoothMac(0x02000000AABBull) == "02:00:00:00:AA:BB");
+        pib::BaseStationVersion ver = pib::BaseStationVersion::V1_HTC;
+        std::string suf4;
+        EXPECT_TRUE(pib::ClassifyBleBaseStationName("LHB-1A2B3C4D", ver, suf4) &&
+                    ver == pib::BaseStationVersion::V2_VALVE && suf4.empty());
+        EXPECT_TRUE(pib::ClassifyBleBaseStationName("HTC BS 99CD12", ver, suf4) &&
+                    ver == pib::BaseStationVersion::V1_HTC && suf4 == "CD12");
+        EXPECT_TRUE(!pib::ClassifyBleBaseStationName("Xbox Wireless Controller", ver, suf4));
+        EXPECT_TRUE(!pib::ClassifyBleBaseStationName("LHB-", ver, suf4));
+
+        const std::string fake_lhdb = R"({
+            "base_stations": [
+                {"config": {"modelId": 9, "serialNumber": 305419896},
+                 "dynamic_states": [{"time_last_seen": 100, "dynamic_state": {"basestation_mode": 2, "sobChannel": 0}}]},
+                {"config": {"modelId": 9, "serialNumber": 2864434397},
+                 "dynamic_states": [{"time_last_seen": 100, "dynamic_state": {"basestation_mode": 3, "sobChannel": 0}}]},
+                {"config": {"modelId": 10, "serialNumber": 4277009102},
+                 "dynamic_states": [{"time_last_seen": 200, "dynamic_state": {"basestation_mode": 0, "sobChannel": 4}}]},
+                {"config": {"modelId": 10, "serialNumber": 2576963192},
+                 "dynamic_states": [{"time_last_seen": 200, "dynamic_state": {"basestation_mode": 0, "sobChannel": 1}}]}
+            ]
+        })";
+        // Note: 2576963192 == 0x99995678 (a V2 station sharing last 4 hex digits 5678 with V1 0x12345678).
+        std::vector<pib::SteamLighthouseDbStation> db_stations;
+        EXPECT_TRUE(pib::ParseSteamLighthouseDbStations(fake_lhdb, db_stations) && db_stations.size() == 4 &&
+                    db_stations[0].id == 0x12345678u && db_stations[0].channel == "B" &&
+                    db_stations[1].id == 0xAABBCCDDu && db_stations[1].channel == "C" &&
+                    db_stations[2].id == 0xFEEDFACEu && db_stations[2].channel == "5");
+        std::vector<uint32_t> lh_ids;
+        EXPECT_TRUE(pib::ParseSteamLighthouseDbBaseIds(fake_lhdb, lh_ids) && lh_ids.size() == 4 &&
+                    lh_ids[0] == 0x12345678u && lh_ids[1] == 0xAABBCCDDu);
+
+        std::vector<pib::BaseStationConfig> scanned{
+            {"LHB-FEEDFACE", "02:00:00:00:00:10", 0, pib::BaseStationVersion::V2_VALVE, false},
+            {"LHB-DEADBEEF", "02:00:00:00:00:13", 0, pib::BaseStationVersion::V2_VALVE, false},
+            {"HTC BS 115678", "02:00:00:00:00:11", 0, pib::BaseStationVersion::V1_HTC, false},
+            {"HTC BS 99FFFF", "02:00:00:00:00:12", 0, pib::BaseStationVersion::V1_HTC, false},
+        };
+        pib::EnrichDiscoveredBaseStations(scanned, {}, db_stations);
+        pib::EnrichBaseStationChannels(scanned, db_stations);
+        // Local V2 matched in lighthousedb.json is auto-managed with channel 5
+        EXPECT_TRUE(scanned[0].managed && scanned[0].id == 0u && scanned[0].channel == "5");
+        // Nearby foreign V2 absent from OVR and lighthousedb.json is listed but NOT auto-managed
+        EXPECT_TRUE(!scanned[1].managed && scanned[1].id == 0u && scanned[1].channel.empty());
+        // V1 matched uniquely by last 4 hex digits (5678 -> 0x12345678) ignoring V2 0x99995678 collision
+        EXPECT_TRUE(scanned[2].managed && scanned[2].id == 0x12345678u && scanned[2].channel == "B");
+        // V1 without matching ID remains discovered but unmanaged until user supplies back-label ID
+        EXPECT_TRUE(!scanned[3].managed && scanned[3].id == 0u && scanned[3].channel.empty());
+
+        // MergeDiscoveredBaseStations updates channel/id/managed on fresh scans (including opt-out revocation),
+        // while cached merges (apply_managed=false) preserve fresh OVR opt-out state.
+        std::vector<pib::BaseStationConfig> live_list{
+            {"HTC BS 115678", "02:00:00:00:00:11", 0u, pib::BaseStationVersion::V1_HTC, false, ""},
+        };
+        EXPECT_TRUE(pib::MergeDiscoveredBaseStations(live_list, {scanned[2], scanned[0]}, true));
+        EXPECT_TRUE(live_list.size() == 2 && live_list[0].id == 0x12345678u &&
+                    live_list[0].channel == "B" && live_list[0].managed &&
+                    live_list[1].name == "LHB-FEEDFACE" && live_list[1].channel == "5");
+        EXPECT_TRUE(!pib::MergeDiscoveredBaseStations(live_list, {scanned[2], scanned[0]}, true));
+        // Fresh scan reporting OVR opt-out revokes managed=true -> false
+        auto revoked = scanned[2];
+        revoked.managed = false;
+        EXPECT_TRUE(pib::MergeDiscoveredBaseStations(live_list, {revoked}, true) && !live_list[0].managed);
+        // Cached merge (apply_managed=false) must NOT re-enable an OVR-disabled station
+        EXPECT_TRUE(!pib::MergeDiscoveredBaseStations(live_list, {scanned[2]}, false) && !live_list[0].managed);
     }
 }
 

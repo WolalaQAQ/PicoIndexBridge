@@ -3,6 +3,7 @@
 // Supports mockable transport injection for offline unit tests.
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -67,6 +68,16 @@ public:
         (void)err;
         return ObservedBaseStationPower::Unknown;
     }
+    virtual bool ScanNearby(int duration_ms,
+                            std::vector<BaseStationConfig>& out,
+                            std::string* err = nullptr,
+                            const std::atomic<bool>* cancel = nullptr) {
+        (void)duration_ms;
+        (void)cancel;
+        out.clear();
+        if (err) *err = "BLE scan unavailable";
+        return false;
+    }
     virtual int SendCommandAll(const std::vector<BaseStationConfig>& stations,
                                BaseStationPowerCommand cmd,
                                std::vector<std::string>* logs = nullptr);
@@ -74,5 +85,14 @@ public:
 
 // Native Windows C++/WinRT BLE GATT implementation (Windows 10/11 Bluetooth stack)
 std::unique_ptr<IBaseStationBleController> CreateWinRtBleController();
+
+// Full one-shot BLE discovery: scans nearby LHB-* / HTC BS* advertisements + paired BLE devices,
+// then enriches HTC 1.0 IDs from OVRLighthouseManager (if installed) and Steam lighthousedb.json.
+bool DiscoverBleBaseStations(int duration_ms,
+                             const std::string& extra_steam_db_path,
+                             const std::string& extra_steam_config_dir,
+                             std::vector<BaseStationConfig>& out,
+                             std::string* err = nullptr,
+                             const std::atomic<bool>* cancel = nullptr);
 
 } // namespace pib

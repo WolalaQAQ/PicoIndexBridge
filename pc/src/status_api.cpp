@@ -124,9 +124,16 @@ StatusApi::~StatusApi() {
 }
 
 void StatusApi::Stop() {
+    scan_cancel_.store(true, std::memory_order_relaxed);
     if (worker_.joinable()) {
         worker_.request_stop();
         worker_.join();
+    }
+    {
+        std::lock_guard lock(scan_thread_mutex_);
+        if (scan_thread_.joinable()) {
+            scan_thread_.join();
+        }
     }
     if (listener_ != INVALID_SOCKET) {
         closesocket(listener_);
@@ -138,7 +145,8 @@ void StatusApi::Stop() {
     }
 }
 
-bool StatusApi::Start(uint16_t port, BleRequest request, std::string& error, ReloadRequest reload_request) {
+bool StatusApi::Start(uint16_t port, BleRequest request, std::string& error,
+                      ReloadRequest reload_request, BleScanRequest ble_scan_request) {
     const auto fail = [&](const char* op, int code) {
         error = std::string(op) + " failed (Winsock " + std::to_string(code) + ")";
         return false;
@@ -164,6 +172,8 @@ bool StatusApi::Start(uint16_t port, BleRequest request, std::string& error, Rel
     port_ = ntohs(addr.sin_port);
     ble_request_ = std::move(request);
     reload_request_ = std::move(reload_request);
+    ble_scan_request_ = std::move(ble_scan_request);
+    scan_cancel_.store(false, std::memory_order_relaxed);
     worker_ = std::jthread([this](std::stop_token stop) { Run(stop); });
     return true;
 }
@@ -200,6 +210,9 @@ void StatusApi::UpdateBaseStations(const std::vector<BaseStationConfig>& station
                 entry.awake = prev.awake;
                 entry.last_ok = prev.last_ok;
                 entry.last_sleep_ok = prev.last_sleep_ok;
+                if (entry.config.channel.empty() && !prev.config.channel.empty()) {
+                    entry.config.channel = prev.config.channel;
+                }
                 break;
             }
         }
@@ -280,6 +293,28 @@ void StatusApi::SyncOpticalBaseStations(const std::vector<uint32_t>& seen_ids, b
     }
 }
 
+void StatusApi::SyncOpticalBaseStationChannels(const std::vector<std::pair<uint32_t, std::string>>& channels) {
+    if (channels.empty()) return;
+    std::lock_guard lock(ble_mutex_);
+    for (auto& station : stations_) {
+        uint32_t sid = station.config.id;
+        if (sid == 0 && station.config.version == BaseStationVersion::V2_VALVE &&
+            station.config.name.size() > 4 &&
+            _strnicmp(station.config.name.c_str(), "LHB-", 4) == 0) {
+            char* end = nullptr;
+            unsigned long v = std::strtoul(station.config.name.c_str() + 4, &end, 16);
+            if (end && *end == '\0') sid = static_cast<uint32_t>(v);
+        }
+        if (sid == 0) continue;
+        for (const auto& [obs_id, obs_ch] : channels) {
+            if (obs_id == sid && !obs_ch.empty()) {
+                station.config.channel = obs_ch;
+                break;
+            }
+        }
+    }
+}
+
 std::string StatusApi::StatusJson() {
     std::shared_ptr<const Published> snap;
     {
@@ -305,6 +340,7 @@ std::string StatusApi::StatusJson() {
         std::snprintf(id, sizeof(id), "%08X", static_cast<unsigned>(station.config.id));
         stations_json.push_back({{"name", station.config.name}, {"mac", station.config.mac}, {"id_hex", id},
                                  {"version", station.config.version == BaseStationVersion::V2_VALVE ? 2 : 1},
+                                 {"channel", station.config.channel},
                                  {"managed", station.config.managed}, {"awake", station.awake},
                                  {"last_ok", station.last_ok.has_value() ? json(*station.last_ok) : json(nullptr)}});
     }
@@ -352,30 +388,31 @@ void StatusApi::Run(std::stop_token stop) {
         const DWORD timeout_ms = 250;
         setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
         setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
-        Serve(client);
-        shutdown(client, SD_SEND);
-        closesocket(client);
+        if (!Serve(client)) {
+            shutdown(client, SD_SEND);
+            closesocket(client);
+        }
     }
 }
 
-void StatusApi::Serve(uintptr_t socket) {
+bool StatusApi::Serve(uintptr_t socket) {
     std::array<char, 8192> buf{};
     const auto deadline = std::chrono::steady_clock::now() + 1s;
     std::string_view req;
     size_t headers_end = std::string_view::npos;
     while (req.size() < buf.size() && std::chrono::steady_clock::now() < deadline) {
         const int n = recv(socket, buf.data() + req.size(), static_cast<int>(buf.size() - req.size()), 0);
-        if (n <= 0) return;
+        if (n <= 0) return false;
         req = {buf.data(), req.size() + n};
         headers_end = req.find("\r\n\r\n");
         if (headers_end != std::string_view::npos) break;
     }
-    if (headers_end == std::string_view::npos) return;
+    if (headers_end == std::string_view::npos) return false;
     const size_t line_end = req.find("\r\n");
     auto line = req.substr(0, line_end);
     if (!line.ends_with(" HTTP/1.1") && !line.ends_with(" HTTP/1.0")) {
         Reply(socket, "400 Bad Request", R"({"ok":false})");
-        return;
+        return false;
     }
     line.remove_suffix(9);
 
@@ -451,6 +488,70 @@ void StatusApi::Serve(uintptr_t socket) {
             if (ble_request_ && ble_request_(cmd)) Reply(socket, "200 OK", R"({"ok":true})");
             else Reply(socket, "503 Service Unavailable", R"({"ok":false})");
         }
+    } else if (line == "POST /api/ble/scan" || line.starts_with("POST /api/ble/scan/")) {
+        bool id_ok = true;
+        if (line.starts_with("POST /api/ble/scan/")) {
+            const auto target_id = line.substr(sizeof("POST /api/ble/scan/") - 1);
+            id_ok = !target_id.empty() && target_id == instance_id_;
+        }
+        if (!id_ok || (!expected_instance_id.empty() && expected_instance_id != instance_id_)) {
+            Reply(socket, "409 Conflict", R"({"ok":false,"instance_mismatch":true,"message":"daemon instance id mismatch"})");
+        } else if (!ble_scan_request_ || scan_cancel_.load(std::memory_order_relaxed)) {
+            Reply(socket, "503 Service Unavailable", R"({"ok":false,"error":"BLE scan unsupported"})");
+        } else {
+            bool expected = false;
+            if (!scan_active_.compare_exchange_strong(expected, true)) {
+                Reply(socket, "409 Conflict", R"({"ok":false,"error":"A Bluetooth scan is already in progress"})");
+                return false;
+            }
+            // Run BLE discovery off the HTTP accept loop so /api/status and /api/shutdown stay responsive.
+            try {
+                std::lock_guard lock(scan_thread_mutex_);
+                if (scan_thread_.joinable()) scan_thread_.join();
+                scan_thread_ = std::thread([this, socket]() {
+                    struct Cleanup {
+                        std::atomic<bool>& active;
+                        SOCKET s;
+                        ~Cleanup() {
+                            shutdown(s, SD_SEND);
+                            closesocket(s);
+                            active.store(false, std::memory_order_release);
+                        }
+                    } cleanup{scan_active_, static_cast<SOCKET>(socket)};
+                    try {
+                        std::vector<BaseStationConfig> found;
+                        std::string scan_err;
+                        if (ble_scan_request_(found, scan_err)) {
+                            auto arr = json::array();
+                            for (const auto& bs : found) {
+                                char id[9];
+                                std::snprintf(id, sizeof(id), "%08X", static_cast<unsigned>(bs.id));
+                                arr.push_back({
+                                    {"name", bs.name},
+                                    {"mac", bs.mac},
+                                    {"id_hex", id},
+                                    {"version", bs.version == BaseStationVersion::V2_VALVE ? 2 : 1},
+                                    {"channel", bs.channel},
+                                    {"managed", bs.managed}
+                                });
+                            }
+                            Reply(socket, "200 OK", json{{"ok", true}, {"stations", std::move(arr)}}.dump(-1, ' ', false, json::error_handler_t::replace));
+                        } else {
+                            Reply(socket, "503 Service Unavailable", json{{"ok", false}, {"error", scan_err.empty() ? "BLE scan failed" : scan_err}}.dump(-1, ' ', false, json::error_handler_t::replace));
+                        }
+                    } catch (const std::exception& e) {
+                        Reply(socket, "500 Internal Server Error", json{{"ok", false}, {"error", e.what()}}.dump(-1, ' ', false, json::error_handler_t::replace));
+                    } catch (...) {
+                        Reply(socket, "500 Internal Server Error", R"({"ok":false,"error":"BLE scan failed"})");
+                    }
+                });
+                return true;
+            } catch (...) {
+                scan_active_.store(false, std::memory_order_release);
+                Reply(socket, "500 Internal Server Error", R"({"ok":false,"error":"failed to start BLE scan worker"})");
+                return false;
+            }
+        }
     } else if (line == "POST /api/reload") {
         if (!reload_request_) {
             Reply(socket, "503 Service Unavailable", R"({"ok":false,"restart_required":false,"error":"reload unsupported"})");
@@ -495,6 +596,7 @@ void StatusApi::Serve(uintptr_t socket) {
     } else {
         Reply(socket, "404 Not Found", R"({"ok":false})");
     }
+    return false;
 }
 
 } // namespace pib

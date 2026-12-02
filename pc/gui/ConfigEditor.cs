@@ -20,7 +20,8 @@ internal sealed record EditableBaseStation(
     int Version,
     bool Managed,
     JsonObject? OriginalJson = null,
-    int? DiskIndex = null)
+    int? DiskIndex = null,
+    string? Channel = null)
 {
     public bool ValueEquals(EditableBaseStation other) =>
         Name == other.Name && Mac == other.Mac && IdHex == other.IdHex &&

@@ -118,6 +118,7 @@ struct LighthouseFrame {
     std::vector<LighthouseTrackerSample> trackers;
     std::vector<PowerDeviceSnapshot> power_devices;
     std::vector<uint32_t> observed_base_ids;
+    std::vector<std::pair<uint32_t, std::string>> observed_base_channels;
 };
 
 // Keep one input state per streamed hand; Reset it when not streaming that hand.

@@ -41,7 +41,7 @@ PicoIndexBridge 让你无需启动 SteamVR，就能用 Valve Index 指虎（Knuc
 - **SteamVR 光学手追优先切换**：指虎在线时，`driver_pib_observer` 自动抬高 Virtual Desktop 光学手追虚拟手柄（`HANDL`/`HANDR`）的手部选择优先级；游玩时由 `pib_companion` 按租约暂停系统手追以消除重影手和误触手势，放下指虎 1 秒、断连或租约到期时自动恢复光学手追。
 
 ### 基站蓝牙电源与托盘控制面板
-- **WinRT BLE 基站电源**：直接通过 Windows 蓝牙唤醒/休眠 HTC 1.0（`0xCB00`/`0xCB01`）和 Valve 2.0（`0x1525`）基站，支持戴头显前拿起指虎自动预唤醒。
+- **WinRT BLE 基站自动发现与电源管理**：内置 Windows 蓝牙自动扫描发现附近的 HTC 1.0（`HTC BS*`，结合 Steam `lighthousedb.json` 自动补齐 8 位配对 ID，缺失时可在设置页填写）与 Valve 2.0（`LHB-*`）基站，**无需安装第三方软件**（同时保持兼容 `OVRLighthouseManager`），支持戴头显前拿起指虎自动预唤醒与离开自动休眠。
 - **Windows 托盘面板（`pib_gui.exe`）**：通过本机回环 HTTP（`127.0.0.1:29756`）查看桥接、头显 6DoF、指虎电量与位姿、基站状态、手动唤醒/休眠（非 SteamVR 状态下手动休眠会一并关闭运行中的指虎与定位器）、免重启配置热生效、设备角色与基站管理开关、GitHub 版本更新检查、一键导出脱敏诊断包及实时日志。
 
 ## 使用要求

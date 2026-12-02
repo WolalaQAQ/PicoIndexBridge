@@ -32,6 +32,11 @@ internal sealed record ReloadOutcome(
     bool? ConfigExplicit = null,
     int? PeerPid = null);
 
+internal sealed record BleScanResult(
+    bool Ok,
+    List<EditableBaseStation> Stations,
+    string Message);
+
 internal sealed class DaemonApi : IDisposable
 {
     public const int DefaultPort = 29756;
@@ -234,6 +239,71 @@ internal sealed class DaemonApi : IDisposable
             if (reply.RootElement.Bool("ok") == false || reply.RootElement.Bool("success") == false)
                 throw new InvalidOperationException(reply.RootElement.Text("message") ??
                     reply.RootElement.Text("error") ?? L10n.T("守护进程未能执行操作。", "Daemon failed to complete the operation."));
+        }
+    }
+
+    public async Task<BleScanResult> ScanBaseStationsAsync(
+        CancellationToken cancel,
+        string? expectedInstanceId = null,
+        int? expectedPeerPid = null)
+    {
+        string? inst = !string.IsNullOrWhiteSpace(expectedInstanceId) ? Uri.EscapeDataString(expectedInstanceId.Trim()) : null;
+        string path = inst is not null ? $"api/ble/scan/{inst}" : "api/ble/scan";
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        deadline.CancelAfter(TimeSpan.FromSeconds(12));
+        using var request = new HttpRequestMessage(HttpMethod.Post, path);
+        request.Headers.ConnectionClose = true;
+        if (expectedPeerPid.HasValue)
+            request.Options.Set(ExpectedPeerPidOptionKey, expectedPeerPid.Value);
+        if (!string.IsNullOrWhiteSpace(expectedInstanceId))
+            request.Headers.TryAddWithoutValidation("X-PIB-Instance-Id", expectedInstanceId.Trim());
+        try
+        {
+            using var response = await http.SendAsync(request, deadline.Token).ConfigureAwait(false);
+            string content = await response.Content.ReadAsStringAsync(deadline.Token).ConfigureAwait(false);
+            if (response.StatusCode == HttpStatusCode.NotFound)
+                return new(false, [], L10n.T("当前守护进程版本不支持蓝牙扫描，请先重启更新守护进程。",
+                                             "Running daemon does not support BLE scan; restart/update the daemon first."));
+            if (response.StatusCode == HttpStatusCode.Conflict)
+                return new(false, [], L10n.T("守护进程实例已变化，请关闭设置后重试。",
+                                             "Daemon instance changed; reopen Settings and try again."));
+            if (!content.AsSpan().TrimStart().StartsWith("{", StringComparison.Ordinal))
+                return new(false, [], L10n.T($"扫描请求失败（HTTP {(int)response.StatusCode}）。",
+                                             $"BLE scan failed (HTTP {(int)response.StatusCode})."));
+            using var doc = JsonDocument.Parse(content);
+            bool ok = doc.RootElement.Bool("ok") == true && response.IsSuccessStatusCode;
+            if (!ok)
+            {
+                string err = doc.RootElement.Text("error") ?? doc.RootElement.Text("message") ??
+                             L10n.T($"蓝牙扫描失败（HTTP {(int)response.StatusCode}）。", $"BLE scan failed (HTTP {(int)response.StatusCode}).");
+                return new(false, [], err);
+            }
+            var list = new List<EditableBaseStation>();
+            if (doc.RootElement.TryGetProperty("stations", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var el in arr.EnumerateArray())
+                {
+                    if (el.ValueKind != JsonValueKind.Object) continue;
+                    string name = el.Text("name") ?? "";
+                    string mac = el.Text("mac") ?? "";
+                    string idHex = el.Text("id_hex") ?? "00000000";
+                    int ver = el.Int("version") ?? 1;
+                    bool managed = el.Bool("managed") ?? (ver == 2);
+                    string? channel = el.Text("channel");
+                    if (string.IsNullOrWhiteSpace(mac) || !ConfigEditor.IsValidMac(mac) || ver is not (1 or 2))
+                        continue;
+                    list.Add(new EditableBaseStation(name, mac.Trim(), idHex.Trim(), ver, managed, Channel: channel));
+                }
+            }
+            return new(true, list, "");
+        }
+        catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+        {
+            return new(false, [], L10n.T("蓝牙扫描超时，请检查电脑蓝牙是否开启。", "Bluetooth scan timed out; check that Windows Bluetooth is enabled."));
+        }
+        catch (Exception e) when (e is HttpRequestException or IOException or JsonException)
+        {
+            return new(false, [], L10n.T($"无法连接守护进程执行蓝牙扫描：{e.Message}", $"Could not reach daemon for BLE scan: {e.Message}"));
         }
     }
 

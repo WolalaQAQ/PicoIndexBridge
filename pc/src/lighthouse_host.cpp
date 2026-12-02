@@ -412,6 +412,13 @@ LighthouseFrame LighthouseHost::Poll() {
         frame.power_devices.push_back(pd);
     }
 
+    for (const auto& b : snap.bases) {
+        if (b.id == 0 || b.channel.empty()) continue;
+        std::string ch = b.channel;
+        if (ch == "a" || ch == "b" || ch == "c") ch[0] = static_cast<char>(ch[0] - 'a' + 'A');
+        frame.observed_base_channels.emplace_back(b.id, std::move(ch));
+    }
+
     std::erase_if(controller_power_activity_, [&](const auto& entry) {
         return std::none_of(frame.power_devices.begin(), frame.power_devices.end(), [&](const auto& d) {
             return d.serial == entry.first && d.is_controller && d.connected && !d.charging;

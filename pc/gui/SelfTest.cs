@@ -916,6 +916,9 @@ internal static class SelfTest
                     rootEl.Measure(new Size(660, 820));
                     rootEl.Arrange(new Rect(0, 0, 660, 820));
                     rootEl.UpdateLayout();
+                    // Opening Settings with auto-discovered V1 station rows must NOT flip CustomStationsBox via TextChanged binding init
+                    Require(((CheckBox)settings.FindName("CustomStationsBox")).IsChecked == false,
+                        "SettingsWindow layout realization does not spuriously check CustomStationsBox");
                     // Verify editable HeadTrackerBox text area is hit-testable (not obscured by DropDownToggle)
                     var headCombo = (ComboBox)settings.FindName("HeadTrackerBox");
                     headCombo.ApplyTemplate();
@@ -1062,6 +1065,23 @@ internal static class SelfTest
         try { await api.ReloadAsync(null, default).ConfigureAwait(false); }
         catch (InvalidOperationException) { malformedRejected = true; }
         Require(malformedRejected, "reload 200 without explicit ok:true must fail");
+
+        // ScanBaseStationsAsync: 200 parses V1/V2 stations, 409/503 returns clean failure
+        handler.Code = HttpStatusCode.OK;
+        handler.Body = """{"ok":true,"stations":[{"name":"LHB-1A2B3C4D","mac":"02:00:00:00:00:10","id_hex":"00000000","version":2,"channel":"5","managed":true},{"name":"HTC BS 115678","mac":"02:00:00:00:00:11","id_hex":"12345678","version":1,"channel":"B","managed":true}]}""";
+        var scanOk = await api.ScanBaseStationsAsync(default, expectedInstanceId: "inst-1").ConfigureAwait(false);
+        Require(scanOk.Ok && scanOk.Stations.Count == 2 &&
+                scanOk.Stations[0].Version == 2 && scanOk.Stations[0].Channel == "5" &&
+                scanOk.Stations[1].IdHex == "12345678" && scanOk.Stations[1].Channel == "B",
+            "ScanBaseStationsAsync parses discovered V1/V2 stations with channels");
+        handler.Code = HttpStatusCode.Conflict;
+        handler.Body = """{"ok":false,"instance_mismatch":true}""";
+        var scanConflict = await api.ScanBaseStationsAsync(default, expectedInstanceId: "wrong").ConfigureAwait(false);
+        Require(!scanConflict.Ok && scanConflict.Stations.Count == 0, "ScanBaseStationsAsync handles 409 conflict");
+        handler.Code = HttpStatusCode.ServiceUnavailable;
+        handler.Body = """{"ok":false,"error":"BLE disabled"}""";
+        var scanErr = await api.ScanBaseStationsAsync(default).ConfigureAwait(false);
+        Require(!scanErr.Ok && scanErr.Message.Contains("BLE disabled"), "ScanBaseStationsAsync reports daemon error");
         handler.Code = HttpStatusCode.Conflict;
         handler.Body = """{"ok":false,"restart_required":true,"pid":4242,"instance_id":"inst1234","no_ble":true,"message":"port changed"}""";
         var reloadRestart = await api.ReloadAsync(null, default).ConfigureAwait(false);
@@ -1152,7 +1172,10 @@ internal static class SelfTest
                 "unrelated noise\nWed Dec 02 [Info] - pib_observer: cleared stale oculus_touch device=6 serial=LHR-AABB1122 dev=BTHLE\\Dev_AABBCCDDEEFF\n");
             var offlineSnapshot = sample with
             {
-                Stations = [new BaseStation("LHB-1234ABCD", "DEADBEEF", true, true, true, "AA:BB:CC:DD:EE:FF", 2)],
+                Stations = [
+                    new BaseStation("LHB-1234ABCD", "DEADBEEF", true, true, true, "AA:BB:CC:DD:EE:FF", 2, "5"),
+                    new BaseStation("HTC BS 112233", "11223344", true, true, true, "02:00:00:00:00:99", 1, "secret-channel-leak")
+                ],
                 Logs = [
                     "22:00:01 [BLE] LHB-1234ABCD (AABB:CCDD:EEFF) BTHLE\\Dev_AABBCCDDEEFF id=DEADBEEF path=C:\\Users\\Jane Doe\\x",
                     "22:00:02 [BLE]   BLE OK: Former study station (112233445566)",
@@ -1220,6 +1243,8 @@ internal static class SelfTest
                 var aliasMatch = System.Text.RegularExpressions.Regex.Match(cfgOut, @"LHR-ANON-\d\d");
                 Require(aliasMatch.Success && vrOut.Contains(aliasMatch.Value) && vrOut.Contains("pib_observer") &&
                     !vrOut.Contains("unrelated noise"), "vrserver filter & consistent serial map");
+                Require(statusOut.Contains("\"channel\": \"5\"") && !statusOut.Contains("secret-channel-leak"),
+                    "cached snapshot diagnostics preserve valid channel and strip invalid free text");
                 Require(daemonOut.Contains("error (timeout)"), "BLE FAIL error detail preserved after redaction");
                 Require(guiOut.Contains("127.0.0.1"), "gui log preserves loopback");
             }

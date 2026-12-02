@@ -1,9 +1,12 @@
 #include "pib/ble_basestation.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
 #include <future>
+#include <map>
+#include <mutex>
 #include <sstream>
 #include <thread>
 
@@ -21,6 +24,7 @@
 #include <winrt/Windows.Devices.Bluetooth.h>
 #include <winrt/Windows.Devices.Bluetooth.Advertisement.h>
 #include <winrt/Windows.Devices.Bluetooth.GenericAttributeProfile.h>
+#include <winrt/Windows.Devices.Enumeration.h>
 #include <winrt/Windows.Storage.Streams.h>
 #endif
 
@@ -101,6 +105,7 @@ namespace {
 using namespace winrt::Windows::Devices::Bluetooth;
 using namespace winrt::Windows::Devices::Bluetooth::Advertisement;
 using namespace winrt::Windows::Devices::Bluetooth::GenericAttributeProfile;
+using namespace winrt::Windows::Devices::Enumeration;
 using namespace winrt::Windows::Storage::Streams;
 
 // 0000cb00-0000-1000-8000-00805f9b34fb
@@ -304,6 +309,147 @@ public:
             return ObservedBaseStationPower::Unknown;
         }
     }
+
+    bool ScanNearby(int duration_ms,
+                    std::vector<BaseStationConfig>& out,
+                    std::string* err,
+                    const std::atomic<bool>* cancel) override {
+        out.clear();
+        const int clamped_ms = std::clamp(duration_ms, 1500, 15000);
+        try {
+            struct ScanState {
+                std::mutex mtx;
+                std::map<uint64_t, BaseStationConfig> found;
+                BluetoothError watcher_error = BluetoothError::Success;
+                bool watcher_stopped = false;
+            };
+            auto state = std::make_shared<ScanState>();
+
+            auto record = [state](uint64_t addr, const std::string& raw_name) {
+                if (addr == 0 || raw_name.empty()) return;
+                BaseStationVersion ver = BaseStationVersion::V1_HTC;
+                std::string suffix4;
+                if (!ClassifyBleBaseStationName(raw_name, ver, suffix4)) return;
+                std::string clean_name = SanitizeBleLogToken(raw_name);
+                std::lock_guard<std::mutex> lk(state->mtx);
+                auto it = state->found.find(addr);
+                if (it == state->found.end() || clean_name.size() > it->second.name.size()) {
+                    BaseStationConfig bs;
+                    bs.name = std::move(clean_name);
+                    bs.mac = FormatBluetoothMac(addr);
+                    bs.id = 0;
+                    bs.version = ver;
+                    // Remain unmanaged until EnrichDiscoveredBaseStations verifies local ownership.
+                    bs.managed = false;
+                    state->found[addr] = std::move(bs);
+                }
+            };
+
+            // Channel 1: Active BLE advertisement scan (fast, catches unpaired & sleeping LHB-*/HTC BS*).
+            // Capture `record` / `state` by value so a late WinRT callback after Stop/revoke cannot UAF.
+            BluetoothLEAdvertisementWatcher watcher;
+            watcher.ScanningMode(BluetoothLEScanningMode::Active);
+            auto revoker = watcher.Received(winrt::auto_revoke, [record](auto const&, auto const& event) {
+                try {
+                    const auto name_h = event.Advertisement().LocalName();
+                    if (!name_h.empty()) {
+                        record(event.BluetoothAddress(), winrt::to_string(name_h));
+                    }
+                } catch (...) {
+                }
+            });
+            auto stop_revoker = watcher.Stopped(winrt::auto_revoke, [state](auto const&, auto const& args) {
+                try {
+                    std::lock_guard<std::mutex> lk(state->mtx);
+                    state->watcher_error = args.Error();
+                    state->watcher_stopped = true;
+                } catch (...) {
+                }
+            });
+            watcher.Start();
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(clamped_ms);
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (cancel && cancel->load(std::memory_order_relaxed)) break;
+                {
+                    std::lock_guard<std::mutex> lk(state->mtx);
+                    if (state->watcher_stopped) break;
+                }
+                const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - std::chrono::steady_clock::now());
+                std::this_thread::sleep_for(std::min(rem, std::chrono::milliseconds(100)));
+            }
+            watcher.Stop();
+            revoker.revoke();
+            stop_revoker.revoke();
+
+            BluetoothError watcher_err = BluetoothError::Success;
+            {
+                std::lock_guard<std::mutex> lk(state->mtx);
+                watcher_err = state->watcher_error;
+            }
+            if (watcher_err != BluetoothError::Success && (!cancel || !cancel->load(std::memory_order_relaxed))) {
+                if (err) {
+                    *err = "Bluetooth LE scan aborted by Windows adapter (BluetoothError=" +
+                           std::to_string(static_cast<int>(watcher_err)) + ")";
+                }
+                return false;
+            }
+
+            // Channel 2: Supplement with Windows paired BLE devices (as OVRLighthouseManager does),
+            // bounded by explicit timeouts so a hung Bluetooth stack never stalls shutdown or HTTP.
+            if (!cancel || !cancel->load(std::memory_order_relaxed)) {
+                try {
+                    auto find_op = DeviceInformation::FindAllAsync(
+                        BluetoothLEDevice::GetDeviceSelectorFromPairingState(true));
+                    if (find_op.wait_for(std::chrono::milliseconds(1500)) == winrt::Windows::Foundation::AsyncStatus::Completed) {
+                        auto paired = find_op.GetResults();
+                        for (auto const& info : paired) {
+                            if (cancel && cancel->load(std::memory_order_relaxed)) break;
+                            const std::string name = winrt::to_string(info.Name());
+                            BaseStationVersion ver = BaseStationVersion::V1_HTC;
+                            std::string suffix4;
+                            if (!ClassifyBleBaseStationName(name, ver, suffix4)) continue;
+                            auto dev_op = BluetoothLEDevice::FromIdAsync(info.Id());
+                            if (dev_op.wait_for(std::chrono::milliseconds(1000)) != winrt::Windows::Foundation::AsyncStatus::Completed) {
+                                dev_op.Cancel();
+                                continue;
+                            }
+                            auto dev = dev_op.GetResults();
+                            if (!dev) continue;
+                            const uint64_t addr = dev.BluetoothAddress();
+                            dev.Close();
+                            record(addr, name);
+                        }
+                    } else {
+                        find_op.Cancel();
+                    }
+                } catch (...) {
+                    // Paired enumeration is best-effort; keep advertisement results.
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(state->mtx);
+                out.reserve(state->found.size());
+                for (auto& kv : state->found) out.push_back(std::move(kv.second));
+            }
+            std::sort(out.begin(), out.end(), [](const BaseStationConfig& a, const BaseStationConfig& b) {
+                if (a.name != b.name) return a.name < b.name;
+                return a.mac < b.mac;
+            });
+            return true;
+        } catch (const winrt::hresult_error& e) {
+            if (err) {
+                std::ostringstream oss;
+                oss << "WinRT BLE scan failed (HRESULT 0x" << std::hex << static_cast<uint32_t>(e.code().value) << ")";
+                *err = oss.str();
+            }
+            return false;
+        } catch (const std::exception& e) {
+            if (err) *err = e.what();
+            return false;
+        }
+    }
 };
 
 } // namespace
@@ -316,5 +462,29 @@ std::unique_ptr<IBaseStationBleController> CreateWinRtBleController() {
     return nullptr;
 }
 #endif
+
+bool DiscoverBleBaseStations(int duration_ms,
+                             const std::string& extra_steam_db_path,
+                             const std::string& extra_steam_config_dir,
+                             std::vector<BaseStationConfig>& out,
+                             std::string* err,
+                             const std::atomic<bool>* cancel) {
+    out.clear();
+    auto ctrl = CreateWinRtBleController();
+    if (!ctrl) {
+        if (err) *err = "WinRT BLE controller unavailable on this platform";
+        return false;
+    }
+    if (!ctrl->ScanNearby(duration_ms, out, err, cancel)) {
+        return false;
+    }
+    std::vector<BaseStationConfig> ovr_stations;
+    DiscoverOvrBaseStations(ovr_stations);
+    std::vector<SteamLighthouseDbStation> db_stations;
+    DiscoverSteamLighthouseDbStations(db_stations, extra_steam_db_path, extra_steam_config_dir);
+    EnrichDiscoveredBaseStations(out, ovr_stations, db_stations);
+    EnrichBaseStationChannels(out, db_stations);
+    return true;
+}
 
 } // namespace pib

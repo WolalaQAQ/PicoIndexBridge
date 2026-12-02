@@ -19,6 +19,13 @@ struct BaseStationConfig {
     uint32_t    id = 0; // 32-bit ID for HTC 1.0 (e.g. 0x12345678)
     BaseStationVersion version = BaseStationVersion::V1_HTC;
     bool managed = true;
+    std::string channel; // Runtime/discovered channel ("A"/"B"/"C" for V1, "1".."16" for V2)
+};
+
+struct SteamLighthouseDbStation {
+    uint32_t id = 0;
+    int model_id = 0;
+    std::string channel;
 };
 
 struct MountCalibration {
@@ -69,6 +76,7 @@ struct BridgeConfig {
 
     // Power management & timing
     std::vector<BaseStationConfig> base_stations;
+    bool     base_stations_explicit = false;    // True when pib_config.json explicitly specified non-empty base_stations
     bool     enable_ble_power = true;
     int      no_pose_grace_sec = 60;            // Allow a temporary loss of SLAM while heartbeat continues
     int      bs_sleep_grace_sec = 180;          // Wait before sleeping base stations after all consumers end
@@ -94,11 +102,30 @@ struct BridgeConfig {
 
 // Pure JSON parsers (exposed for unit tests)
 bool ParseOvrLighthouseSettingsJson(const std::string& json_text, std::vector<BaseStationConfig>& out);
+bool ParseSteamLighthouseDbStations(const std::string& json_text, std::vector<SteamLighthouseDbStation>& out);
+bool ParseSteamLighthouseDbBaseIds(const std::string& json_text, std::vector<uint32_t>& out_ids);
 bool ParseSpaceSyncConfigJson(const std::string& json_text, MountCalibration& out,
                               const std::string& preferred_tracker_serial = {});
 
+// Pure BLE base-station name classification & ID/channel enrichment (exposed for unit tests)
+bool ClassifyBleBaseStationName(std::string_view name, BaseStationVersion& out_version, std::string& out_v1_suffix4);
+void EnrichBaseStationChannels(std::vector<BaseStationConfig>& stations,
+                               const std::vector<SteamLighthouseDbStation>& db_stations);
+void EnrichDiscoveredBaseStations(std::vector<BaseStationConfig>& scanned,
+                                  const std::vector<BaseStationConfig>& ovr_stations,
+                                  const std::vector<SteamLighthouseDbStation>& db_stations);
+bool MergeDiscoveredBaseStations(std::vector<BaseStationConfig>& current,
+                                 const std::vector<BaseStationConfig>& discovered,
+                                 bool apply_managed = false);
+
 // Live Windows read-only discovery (never writes to SteamVR/SpaceSync/OVRLighthouseManager)
 bool DiscoverOvrBaseStations(std::vector<BaseStationConfig>& out);
+bool DiscoverSteamLighthouseDbStations(std::vector<SteamLighthouseDbStation>& out,
+                                       const std::string& extra_steam_db_path = {},
+                                       const std::string& extra_steam_config_dir = {});
+bool DiscoverSteamLighthouseBaseIds(std::vector<uint32_t>& out_ids,
+                                    const std::string& extra_steam_db_path = {},
+                                    const std::string& extra_steam_config_dir = {});
 bool DiscoverSpaceSyncMount(MountCalibration& out, const std::string& preferred_tracker_serial = {});
 void DiscoverSteamLighthouseRoles(std::string& head_tracker,
                                   std::vector<std::string>& controllers,
@@ -114,7 +141,8 @@ bool LoadBridgeConfigFromJson(const std::string& json_text, BridgeConfig& out, s
 bool LoadBridgeConfig(const std::string& path, BridgeConfig& out, std::string* err = nullptr);
 bool SaveBridgeConfig(const std::string& path, const BridgeConfig& cfg, std::string* err = nullptr);
 
-// Utility: parse "02:00:00:00:00:01" -> 48-bit integer
+// Utility: parse/format 48-bit Bluetooth MAC ("02:00:00:00:00:01")
 bool ParseBluetoothMac(const std::string& mac_str, uint64_t& out_addr);
+std::string FormatBluetoothMac(uint64_t mac_addr);
 
 } // namespace pib

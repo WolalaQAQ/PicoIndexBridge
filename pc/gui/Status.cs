@@ -13,7 +13,7 @@ internal sealed record PowerState(string? State, int? StateCode, double? NoPose,
     double? SleepRemaining, double? SleepGrace, string? Reason);
 
 internal sealed record BaseStation(string? Name, string? Id, bool? Managed, bool? Awake, bool? LastOk,
-    string? Mac = null, int? Version = null);
+    string? Mac = null, int? Version = null, string? Channel = null);
 
 internal sealed record Device(string? Role, string? Serial, bool? Connected, bool? Tracking,
     int? Battery, bool? Charging);
@@ -81,7 +81,7 @@ internal sealed record BridgeStatus(int? Pid, double? Uptime, double? LoopHz, do
                 power.Number("bs_sleep_grace_sec"), power.Text("last_reason")),
             root.Array("base_stations").Where(IsObject).Select(x => new BaseStation(x.Text("name"),
                 x.Text("id_hex"), x.Bool("managed"), x.Bool("awake"), x.Bool("last_ok"),
-                x.Text("mac"), x.Int("version"))).ToArray(),
+                x.Text("mac"), x.Int("version"), x.Text("channel"))).ToArray(),
             root.Array("devices").Where(IsObject).Select(x => new Device(x.Text("role"), x.Text("serial"),
                 x.Bool("connected"), x.Bool("tracking"), x.Int("battery_pct") is >= 0 and <= 100 and var n ? n : null,
                 x.Bool("charging"))).ToArray(),

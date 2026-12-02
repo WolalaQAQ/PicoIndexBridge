@@ -215,7 +215,25 @@ internal sealed class TrayHost : IDisposable
             return;
         }
         bool canRestart = snapshot?.Pid is not null && daemon.IsInstalled;
-        var dlg = new SettingsWindow(daemon.Config, daemon.Directory, StartupRegistration.CurrentExePath(), canRestart, snapshot);
+        Func<CancellationToken, Task<BleScanResult>>? scanCallback = canRestart
+            ? async ct =>
+            {
+                var (st, peerPid) = await api.GetStatusWithPeerAsync(ct);
+                if (st?.Pid is null)
+                    return new(false, [], L10n.T("守护进程未运行，请先启动守护进程后再扫描蓝牙基站。",
+                                                 "Daemon is not running; start the daemon before scanning for base stations."));
+                if (st.NoBleOverride)
+                    return new(false, [], L10n.T("守护进程以 --no-ble 启动，蓝牙功能已禁用。",
+                                                 "Daemon was started with --no-ble; Bluetooth scanning is disabled."));
+                if (string.IsNullOrWhiteSpace(st.InstanceId))
+                    return new(false, [], L10n.T("当前运行的守护进程版本较旧，不支持蓝牙扫描，请重启守护进程后重试。",
+                                                 "The running daemon is an older version that does not support BLE scan; please restart it and try again."));
+                if (!VerifyModernDaemonOwnership(st.Pid, st.InstanceId, peerPid, out string reject))
+                    return new(false, [], reject);
+                return await api.ScanBaseStationsAsync(ct, st.InstanceId, peerPid);
+            }
+            : null;
+        var dlg = new SettingsWindow(daemon.Config, daemon.Directory, StartupRegistration.CurrentExePath(), canRestart, snapshot, scanCallback);
         if (window.IsVisible) dlg.Owner = window;
         else dlg.WindowStartupLocation = WindowStartupLocation.CenterScreen;
         settingsWindow = dlg;

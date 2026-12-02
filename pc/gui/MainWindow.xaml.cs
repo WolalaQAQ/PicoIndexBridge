@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -233,12 +234,26 @@ public partial class MainWindow : Window
     private static StationRow ToRow(BaseStation s)
     {
         var dot = s.LastOk == false ? Palette.Warn : s.Awake == true ? Palette.Good : Palette.Neutral;
-        var awake = TextFormat.Flag(s.Awake, L10n.T("唤醒", "Awake"), L10n.T("休眠 / 未唤醒", "Asleep"));
-        var connection = s.LastOk is null
+        var titleParts = new List<string> { s.Name ?? s.Id ?? L10n.T("未命名基站", "Base Station") };
+        if (s.Version == 1) titleParts.Add(L10n.T("1.0 基站", "v1.0"));
+        else if (s.Version == 2) titleParts.Add(L10n.T("2.0 基站", "v2.0"));
+        if (!string.IsNullOrWhiteSpace(s.Channel))
+            titleParts.Add(L10n.T($"通道 {s.Channel}", $"Ch {s.Channel}"));
+
+        var detailParts = new List<string>();
+        var idClean = s.Id?.Trim();
+        bool hasId = !string.IsNullOrWhiteSpace(idClean) && !idClean.All(c => c == '0');
+        if (s.Version == 1)
+            detailParts.Add(hasId ? $"ID {idClean}" : L10n.T("未填写 8 位 ID", "Missing 8-hex ID"));
+        else if (hasId && (s.Name is null || !s.Name.Contains(idClean!, StringComparison.OrdinalIgnoreCase)))
+            detailParts.Add($"ID {idClean}");
+
+        detailParts.Add(TextFormat.Flag(s.Awake, L10n.T("唤醒", "Awake"), L10n.T("休眠 / 未唤醒", "Asleep")));
+        detailParts.Add(s.LastOk is null
             ? L10n.T("待命", "Standby")
-            : TextFormat.Flag(s.LastOk, L10n.T("最近通信成功", "Last BLE OK"), L10n.T("最近指令失败", "Last BLE Failed"));
-        var managed = TextFormat.Flag(s.Managed, L10n.T("自动管理", "Managed"), L10n.T("不参与管理", "Unmanaged"));
-        return new(s.Name ?? s.Id ?? L10n.T("未命名基站", "Base Station"), $"{awake} · {connection} · {managed}", dot);
+            : TextFormat.Flag(s.LastOk, L10n.T("最近通信成功", "Last BLE OK"), L10n.T("最近指令失败", "Last BLE Failed")));
+        detailParts.Add(TextFormat.Flag(s.Managed, L10n.T("自动管理", "Managed"), L10n.T("不参与管理", "Unmanaged")));
+        return new(string.Join(" · ", titleParts), string.Join(" · ", detailParts), dot);
     }
 
     private void RefreshLogText(bool follow = false)

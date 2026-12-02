@@ -41,7 +41,7 @@ Verified on **PICO 4 Pro** (PICO OS 5.13.7, Android 10, Magisk + ReZygisk, SELin
 - **Clean SteamVR hand priority**: While Knuckles are online in SteamVR, `driver_pib_observer` raises Virtual Desktop optical hand controller (`HANDL`/`HANDR`) selection priority so putting Knuckles down hands SteamVR focus to optical hands immediately, while `pib_companion` pauses PICO system hand tracking during active Knuckles gameplay and restores it automatically on putdown, disconnect, or lease expiry.
 
 ### Decoupled Base-Station Power & Tray Panel
-- **WinRT BLE power management**: Wakes and sleeps HTC Base Station 1.0 (`0xCB00`/`0xCB01`) and Valve Base Station 2.0 (`0x1525`) directly from Windows Bluetooth, including pre-wake on controller/tracker activity before putting on the headset.
+- **WinRT BLE power management & built-in auto-discovery**: Automatically discovers nearby HTC Base Station 1.0 (`HTC BS*`, auto-resolving 8-hex pair IDs from Steam `lighthousedb.json` when available) and Valve Base Station 2.0 (`LHB-*`) directly over Windows Bluetooth LE — no third-party manager required (while still remaining compatible with `OVRLighthouseManager`). Wakes and sleeps stations directly from Windows Bluetooth, including pre-wake on controller/tracker activity before putting on the headset.
 - **Windows tray UI (`pib_gui.exe`)**: Shows bridge health, headset SLAM, Knuckles battery/pose, Lighthouse base-station status, manual wake/sleep controls (manual sleep also powers off active Lighthouse controllers and trackers outside SteamVR), hot-reload settings without restarting the daemon, visual device-role & base-station management, GitHub update checks, one-click sanitized diagnostics export, and live logs over loopback HTTP (`127.0.0.1:29756`).
 
 ## Requirements

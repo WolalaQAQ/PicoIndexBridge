@@ -206,14 +206,31 @@
 
                         <Border BorderBrush="{StaticResource Divider}" BorderThickness="0,1,0,0" Margin="0,12,0,0" Padding="0,10,0,0">
                             <StackPanel>
-                                <CheckBox x:Name="CustomStationsBox" Content="自定义基站管理开关（关闭则自动跟随 OVRLighthouseManager）"
-                                          Checked="OnCustomStationsToggled" Unchecked="OnCustomStationsToggled"/>
-                                <TextBlock x:Name="StationsManageEmpty" Text="连接守护进程后可自动列出已发现的基站。" Style="{StaticResource FieldHint}" Margin="28,2,0,0"/>
+                                <DockPanel Margin="0,0,0,2">
+                                    <Button x:Name="ScanStationsButton" DockPanel.Dock="Right" Content="扫描附近基站"
+                                            Click="OnScanStations" Padding="10,3" MinHeight="26" Margin="8,0,0,0" VerticalAlignment="Center"/>
+                                    <CheckBox x:Name="CustomStationsBox" Content="自定义基站管理开关（关闭则自动蓝牙发现）"
+                                              Checked="OnCustomStationsToggled" Unchecked="OnCustomStationsToggled" VerticalAlignment="Center"/>
+                                </DockPanel>
+                                <TextBlock x:Name="StationsInfoHint" Style="{StaticResource FieldHint}" Margin="28,0,0,4"/>
+                                <TextBlock x:Name="ScanStationsStatus" Style="{StaticResource FieldHint}" Margin="28,2,0,2" Visibility="Collapsed"/>
+                                <TextBlock x:Name="StationsManageEmpty" Text="连接守护进程后可自动扫描附近基站。" Style="{StaticResource FieldHint}" Margin="28,2,0,0"/>
                                 <ItemsControl x:Name="StationsManageList" Margin="24,4,0,0">
                                     <ItemsControl.ItemTemplate>
                                         <DataTemplate>
-                                            <CheckBox Content="{Binding Label}" IsChecked="{Binding Managed, Mode=TwoWay}"
-                                                      Click="OnStationItemClicked" Margin="0,3,0,3"/>
+                                            <DockPanel Margin="0,3,0,3">
+                                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center"
+                                                            Visibility="{Binding V1IdVisibility}" Margin="8,0,0,0">
+                                                    <TextBlock Text="ID:" Style="{StaticResource Subtle}" VerticalAlignment="Center" Margin="0,0,4,0" FontSize="11.5"/>
+                                                    <TextBox Text="{Binding IdHexInput, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                             Width="94" FontFamily="{StaticResource Mono}" FontSize="11.5" Padding="6,3"
+                                                             ToolTip="{Binding V1IdToolTip}" TextChanged="OnStationIdChanged"/>
+                                                </StackPanel>
+                                                <CheckBox IsChecked="{Binding Managed, Mode=TwoWay}"
+                                                          Click="OnStationItemClicked" VerticalAlignment="Center">
+                                                    <TextBlock Text="{Binding Label}" TextWrapping="Wrap"/>
+                                                </CheckBox>
+                                            </DockPanel>
                                         </DataTemplate>
                                     </ItemsControl.ItemTemplate>
                                 </ItemsControl>
@@ -225,7 +242,7 @@
                                                 <DockPanel Margin="0,2,0,2">
                                                     <Button DockPanel.Dock="Right" Content="{Binding AddLabel}" Tag="{Binding}"
                                                             Click="OnAddExtraStation" Padding="10,3" MinHeight="26" Margin="8,0,0,0"/>
-                                                    <TextBlock Text="{Binding Label}" Style="{StaticResource Subtle}" VerticalAlignment="Center"/>
+                                                    <TextBlock Text="{Binding Label}" Style="{StaticResource Subtle}" TextWrapping="Wrap" VerticalAlignment="Center"/>
                                                 </DockPanel>
                                             </DataTemplate>
                                         </ItemsControl.ItemTemplate>

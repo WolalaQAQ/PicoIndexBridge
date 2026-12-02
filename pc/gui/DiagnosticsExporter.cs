@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -54,7 +55,7 @@ internal sealed class DiagnosticsSanitizer
         "left_aim_offset", "right_aim_offset", "left_grip_offset", "right_grip_offset",
         "pos_m", "yaw_deg", "pitch_deg", "roll_deg",
         // Status & shared nested keys
-        "service", "base_stations", "name", "mac", "id_hex", "version", "managed", "awake", "last_ok",
+        "service", "base_stations", "name", "mac", "id_hex", "version", "channel", "managed", "awake", "last_ok",
         "pid", "no_ble", "uptime_sec", "loop_hz", "tx_hz",
         "steamvr_running", "vrserver_running", "vrmonitor_running", "lh_active",
         "openvr_active", "observer_active", "hand_suppressed", "focus_state", "steamvr_takeover",
@@ -791,7 +792,7 @@ internal static class DiagnosticsExporter
     private static readonly string[] AllowedPowerKeys =
         ["bs_state", "bs_state_code", "no_pose_sec", "no_pose_grace_sec", "bs_grace_remaining_sec", "bs_sleep_grace_sec", "last_reason"];
     private static readonly string[] AllowedStationKeys =
-        ["name", "mac", "id_hex", "version", "managed", "awake", "last_ok"];
+        ["name", "mac", "id_hex", "version", "channel", "managed", "awake", "last_ok"];
     private static readonly string[] AllowedDeviceKeys =
         ["role", "serial", "connected", "tracking", "battery_pct", "charging"];
 
@@ -1090,7 +1091,7 @@ internal static class DiagnosticsExporter
             var outArr = new JsonArray();
             foreach (var item in stArr)
             {
-                if (item is JsonObject stObj) outArr.Add(ProjectObject(stObj, AllowedStationKeys));
+                if (item is JsonObject stObj) outArr.Add(ProjectStationObject(stObj));
             }
             dst["base_stations"] = outArr;
         }
@@ -1129,6 +1130,44 @@ internal static class DiagnosticsExporter
         return dst;
     }
 
+    private static string? SanitizeStationChannel(string? channel, int? version)
+    {
+        if (string.IsNullOrWhiteSpace(channel)) return null;
+        string trimmed = channel.Trim().ToUpperInvariant();
+        bool isV1Ch = trimmed is "A" or "B" or "C";
+        bool isV2Ch = int.TryParse(trimmed, NumberStyles.None, CultureInfo.InvariantCulture, out int num) && num >= 1 && num <= 16;
+        if (version == 1) return isV1Ch ? trimmed : null;
+        if (version == 2) return isV2Ch ? num.ToString(CultureInfo.InvariantCulture) : null;
+        if (isV1Ch) return trimmed;
+        if (isV2Ch) return num.ToString(CultureInfo.InvariantCulture);
+        return null;
+    }
+
+    private static JsonObject ProjectStationObject(JsonObject src)
+    {
+        int? version = null;
+        if (src.TryGetPropertyValue("version", out var vNode) && vNode is JsonValue vVal &&
+            vVal.TryGetValue<int>(out int parsedVer))
+        {
+            version = parsedVer;
+        }
+        var dst = new JsonObject();
+        foreach (var k in AllowedStationKeys)
+        {
+            if (!src.ContainsKey(k)) continue;
+            var node = src[k];
+            if (string.Equals(k, "channel", StringComparison.Ordinal))
+            {
+                string? rawChannel = node is JsonValue cv && cv.TryGetValue<string>(out var s) ? s : null;
+                dst[k] = SanitizeStationChannel(rawChannel, version);
+                continue;
+            }
+            if (node is null) dst[k] = null;
+            else if (node is JsonValue v) dst[k] = v.DeepClone();
+        }
+        return dst;
+    }
+
     private static JsonObject BuildStatusObjectFromSnapshot(BridgeStatus s)
     {
         var stations = new JsonArray();
@@ -1140,6 +1179,7 @@ internal static class DiagnosticsExporter
                 ["mac"] = st.Mac,
                 ["id_hex"] = st.Id,
                 ["version"] = st.Version,
+                ["channel"] = SanitizeStationChannel(st.Channel, st.Version),
                 ["managed"] = st.Managed,
                 ["awake"] = st.Awake,
                 ["last_ok"] = st.LastOk

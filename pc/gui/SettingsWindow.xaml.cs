@@ -6,6 +6,8 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
@@ -41,8 +43,25 @@ public partial class SettingsWindow : Window
     private sealed class StationToggleItem : INotifyPropertyChanged
     {
         private bool managed;
-        public EditableBaseStation Station { get; }
-        public string Label { get; }
+        private string idHexInput;
+        private string label;
+        public EditableBaseStation Station { get; private set; }
+        public string Label
+        {
+            get => label;
+            private set
+            {
+                if (string.Equals(label, value, StringComparison.Ordinal)) return;
+                label = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Label)));
+            }
+        }
+        internal string LastObservedIdInput { get; set; }
+        public bool IsV1 => Station.Version == 1;
+        public Visibility V1IdVisibility => IsV1 ? Visibility.Visible : Visibility.Collapsed;
+        public string V1IdToolTip => L10n.T(
+            "HTC 1.0 基站背面印刷的 8 位十六进制 ID（已用过 SteamVR 时通常会自动补齐）",
+            "8-hex ID printed on the back of HTC Base Station 1.0 (usually auto-filled from SteamVR)");
         public bool Managed
         {
             get => managed;
@@ -53,13 +72,50 @@ public partial class SettingsWindow : Window
                 PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Managed)));
             }
         }
+        public string IdHexInput
+        {
+            get => idHexInput;
+            set
+            {
+                var v = value ?? "";
+                if (idHexInput == v) return;
+                idHexInput = v;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IdHexInput)));
+            }
+        }
         public StationToggleItem(EditableBaseStation station, string label)
         {
             Station = station;
-            Label = label;
+            this.label = label;
             managed = station.Managed;
+            var cleanId = station.IdHex.Trim();
+            idHexInput = (station.Version == 1 && (cleanId.Length == 0 || cleanId.All(c => c == '0'))) ? "" : cleanId;
+            LastObservedIdInput = idHexInput;
         }
-        public EditableBaseStation ToConfig() => Station with { Managed = managed };
+        public void RefreshFromScan(EditableBaseStation scanned, string updatedLabel)
+        {
+            var nextChannel = string.IsNullOrWhiteSpace(scanned.Channel) ? Station.Channel : scanned.Channel;
+            var nextName = string.IsNullOrWhiteSpace(Station.Name) ? scanned.Name : Station.Name;
+            Station = Station with { Name = nextName, Channel = nextChannel };
+            Label = updatedLabel;
+            if (IsV1 && string.IsNullOrWhiteSpace(idHexInput) &&
+                !string.IsNullOrWhiteSpace(scanned.IdHex) && !scanned.IdHex.All(c => c == '0'))
+            {
+                var autoId = scanned.IdHex.Trim();
+                LastObservedIdInput = autoId;
+                IdHexInput = autoId;
+            }
+        }
+        public EditableBaseStation ToConfig()
+        {
+            string effectiveId = Station.IdHex;
+            if (IsV1)
+            {
+                var trimmed = idHexInput.Trim();
+                effectiveId = trimmed.Length == 0 ? "00000000" : trimmed;
+            }
+            return Station with { Managed = managed, IdHex = effectiveId };
+        }
         public event PropertyChangedEventHandler? PropertyChanged;
     }
 
@@ -75,6 +131,9 @@ public partial class SettingsWindow : Window
     private readonly string? exePath;
     private readonly bool daemonRunning;
     private readonly BridgeStatus? liveStatus;
+    private readonly Func<CancellationToken, Task<BleScanResult>>? scanStationsAsync;
+    private CancellationTokenSource? scanCts;
+    private bool scanningStations;
     private readonly ObservableCollection<TrackerToggleItem> bodyTrackerItems = [];
     private readonly ObservableCollection<StationToggleItem> stationItems = [];
     private readonly ObservableCollection<ExtraStationItem> extraStationItems = [];
@@ -94,14 +153,22 @@ public partial class SettingsWindow : Window
 
     private static string AutoHeadOption => L10n.T("(自动跟随 SpaceSync)", "(Auto from SpaceSync)");
 
-    internal SettingsWindow(string configPath, string appDirectory, string? exePath, bool daemonRunning, BridgeStatus? liveStatus = null)
+    internal SettingsWindow(
+        string configPath,
+        string appDirectory,
+        string? exePath,
+        bool daemonRunning,
+        BridgeStatus? liveStatus = null,
+        Func<CancellationToken, Task<BleScanResult>>? scanStationsAsync = null)
     {
         this.configPath = configPath;
         this.appDirectory = appDirectory;
         this.exePath = exePath;
         this.daemonRunning = daemonRunning;
         this.liveStatus = liveStatus;
+        this.scanStationsAsync = scanStationsAsync;
         InitializeComponent();
+        Closed += (_, _) => { try { scanCts?.Cancel(); scanCts?.Dispose(); } catch { } };
         WireUserEditTracking();
         BodyTrackersList.ItemsSource = bodyTrackerItems;
         StationsManageList.ItemsSource = stationItems;
@@ -185,13 +252,20 @@ public partial class SettingsWindow : Window
             "补充离线身体定位器序列号（逗号分隔，可选）",
             "Additional offline body tracker serials (comma-separated, optional)");
         CustomStationsBox.Content = L10n.T(
-            "自定义基站管理开关（关闭则自动跟随 OVRLighthouseManager）",
-            "Customize base station management (off = follow OVRLighthouseManager)");
+            "自定义基站管理开关（关闭则自动蓝牙发现 / 兼容 OVRLighthouseManager）",
+            "Customize base station management (off = auto BLE discovery / OVRLighthouseManager)");
+        StationsInfoHint.Text = L10n.T(
+            "名称为基站出厂蓝牙名（1.0 为 HTC BS…，2.0 为 LHB-…）；1.0 的 8 位配对 ID 与通道（A/B/C）会自动从 Steam 读取，如未自动匹配可查看基站背面标签手动填入。",
+            "Names are factory BLE names (HTC BS… for v1.0, LHB-… for v2.0). V1 8-hex pair IDs and channels (A/B/C) are auto-filled from Steam when available; enter the back-label ID if missing.");
+        ScanStationsButton.Content = scanningStations
+            ? L10n.T("扫描中…", "Scanning…")
+            : L10n.T("扫描附近基站", "Scan Nearby");
+        ScanStationsButton.IsEnabled = !scanningStations && scanStationsAsync is not null && liveStatus?.NoBleOverride != true;
         StationsManageEmpty.Text = hasLegacyStationsOnly
             ? L10n.T("检测到旧版守护进程未上报基站 MAC/版本，请先重启更新守护进程后再自定义基站管理。",
                      "Legacy daemon did not report base-station MAC/version; restart/update the daemon before customizing stations.")
-            : L10n.T("连接守护进程后可自动列出已发现的基站。",
-                     "Connect the daemon to list discovered base stations.");
+            : L10n.T("暂未发现基站；点击右侧「扫描附近基站」通过蓝牙搜索，或确认基站已通电。",
+                     "No base stations listed yet; click Scan Nearby to discover via Bluetooth.");
 
         OpenJsonButton.Content = L10n.T("高级 JSON", "Raw JSON");
         OpenFolderButton.Content = L10n.T("打开目录", "Open Folder");
@@ -358,14 +432,6 @@ public partial class SettingsWindow : Window
 
         // Populate base stations: when config has an explicit list, keep disk authoritative and offer
         // status-only live stations as explicit opt-in additions so unrelated saves never resurrect removed rows.
-        static string FormatStationLabel(EditableBaseStation bs)
-        {
-            var ver = bs.Version is 1 or 2 ? $"v{bs.Version}" : $"v{bs.Version}?";
-            var macPart = string.IsNullOrWhiteSpace(bs.Mac) ? "" : $" · {bs.Mac}";
-            var idPart = string.IsNullOrWhiteSpace(bs.IdHex) || bs.IdHex == "00000000" ? "" : $" · {bs.IdHex}";
-            return $"{bs.Name} ({ver}{idPart}{macPart})";
-        }
-
         var primaryStations = new List<EditableBaseStation>();
         var extraLiveStations = new List<EditableBaseStation>();
         var seenKeys = new HashSet<string>(StringComparer.Ordinal);
@@ -394,11 +460,21 @@ public partial class SettingsWindow : Window
                     s.Mac.Trim(),
                     s.Id ?? "00000000",
                     s.Version.Value,
-                    s.Managed ?? true);
-                if (seenKeys.Add(ConfigEditor.StationKey(bs.Mac, bs.IdHex, bs.Name)))
+                    s.Managed ?? true,
+                    Channel: s.Channel);
+                var stKey = ConfigEditor.StationKey(bs.Mac, bs.IdHex, bs.Name);
+                if (seenKeys.Add(stKey))
                 {
                     if (diskExplicit) extraLiveStations.Add(bs);
                     else primaryStations.Add(bs);
+                }
+                else if (!string.IsNullOrWhiteSpace(s.Channel))
+                {
+                    // Enrich matching disk station row with live/Steam channel metadata for display.
+                    int matchIdx = primaryStations.FindIndex(p =>
+                        string.Equals(ConfigEditor.StationKey(p.Mac, p.IdHex, p.Name), stKey, StringComparison.Ordinal));
+                    if (matchIdx >= 0 && string.IsNullOrWhiteSpace(primaryStations[matchIdx].Channel))
+                        primaryStations[matchIdx] = primaryStations[matchIdx] with { Channel = s.Channel };
                 }
             }
         }
@@ -424,11 +500,24 @@ public partial class SettingsWindow : Window
         StationsManageEmpty.Text = hasLegacyStationsOnly
             ? L10n.T("检测到旧版守护进程未上报基站 MAC/版本，请先重启更新守护进程后再自定义基站管理。",
                      "Legacy daemon did not report base-station MAC/version; restart/update the daemon before customizing stations.")
-            : L10n.T("连接守护进程后可自动列出已发现的基站。",
-                     "Connect the daemon to list discovered base stations.");
+            : L10n.T("暂未发现基站；点击右侧「扫描附近基站」通过蓝牙搜索，或确认基站已通电。",
+                     "No base stations listed yet; click Scan Nearby to discover via Bluetooth.");
         StationsManageEmpty.Visibility = stationItems.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         UpdateStationControlsVisual();
         UpdateBodyUnknownWarning();
+    }
+
+    private static string FormatStationLabel(EditableBaseStation bs)
+    {
+        var parts = new List<string> { bs.Name };
+        if (bs.Version == 1) parts.Add(L10n.T("1.0 基站", "v1.0"));
+        else if (bs.Version == 2) parts.Add(L10n.T("2.0 基站", "v2.0"));
+        else parts.Add($"v{bs.Version}?");
+        if (!string.IsNullOrWhiteSpace(bs.Channel))
+            parts.Add(L10n.T($"通道 {bs.Channel}", $"Ch {bs.Channel}"));
+        if (!string.IsNullOrWhiteSpace(bs.Mac))
+            parts.Add(bs.Mac);
+        return string.Join(" · ", parts);
     }
 
     private void UpdateBodyControlsEnabled()
@@ -525,6 +614,119 @@ public partial class SettingsWindow : Window
             userEditedFields.Add($"base_stations[{idx}].managed");
         if (CustomStationsBox.IsChecked != true)
             CustomStationsBox.IsChecked = true;
+    }
+
+    private void OnStationIdChanged(object sender, TextChangedEventArgs e)
+    {
+        if (initializing) return;
+        if (sender is not TextBox { DataContext: StationToggleItem item } tb) return;
+        // Ignore WPF's initial binding realization (and programmatic auto-fill) when text matches last observed value.
+        if (string.Equals(tb.Text, item.LastObservedIdInput, StringComparison.Ordinal)) return;
+        item.LastObservedIdInput = tb.Text;
+        if (item.Station.DiskIndex is int idx)
+            userEditedFields.Add($"base_stations[{idx}].id_hex");
+        if (CustomStationsBox.IsChecked != true)
+            CustomStationsBox.IsChecked = true;
+    }
+
+    private async void OnScanStations(object sender, RoutedEventArgs e)
+    {
+        if (scanningStations || scanStationsAsync is null) return;
+        scanningStations = true;
+        ScanStationsButton.IsEnabled = false;
+        ScanStationsButton.Content = L10n.T("扫描中…", "Scanning…");
+        ScanStationsStatus.Text = L10n.T("正在通过 Windows 蓝牙扫描附近基站（约 3–4 秒）…", "Scanning nearby Lighthouse base stations via Bluetooth (~3–4 s)…");
+        ScanStationsStatus.Visibility = Visibility.Visible;
+        scanCts?.Cancel();
+        scanCts?.Dispose();
+        scanCts = new CancellationTokenSource();
+        try
+        {
+            var res = await scanStationsAsync(scanCts.Token);
+            if (!IsLoaded) return;
+            if (!res.Ok)
+            {
+                ScanStationsStatus.Text = res.Message;
+                return;
+            }
+            if (res.Stations.Count == 0)
+            {
+                ScanStationsStatus.Text = L10n.T(
+                    "未扫描到附近基站，请确认电脑蓝牙已开启且基站已通电。",
+                    "No nearby base stations found; ensure Windows Bluetooth is on and base stations are powered.");
+                return;
+            }
+            bool explicitMode = CustomStationsBox.IsChecked == true;
+            int added = 0;
+            int availableToAdd = 0;
+            int needsV1Id = 0;
+            string addLabel = L10n.T("添加到配置", "Add to config");
+            foreach (var found in res.Stations)
+            {
+                if (found.Version == 1 && (string.IsNullOrWhiteSpace(found.IdHex) || found.IdHex.All(c => c == '0')))
+                    ++needsV1Id;
+                var key = ConfigEditor.StationKey(found.Mac, found.IdHex, found.Name);
+                var existing = stationItems.FirstOrDefault(s =>
+                    string.Equals(ConfigEditor.StationKey(s.Station.Mac, s.Station.IdHex, s.Station.Name), key, StringComparison.Ordinal));
+                if (existing is not null)
+                {
+                    var nextChannel = string.IsNullOrWhiteSpace(found.Channel) ? existing.Station.Channel : found.Channel;
+                    var nextName = string.IsNullOrWhiteSpace(existing.Station.Name) ? found.Name : existing.Station.Name;
+                    var preview = existing.Station with { Name = nextName, Channel = nextChannel };
+                    existing.RefreshFromScan(found, FormatStationLabel(preview));
+                    continue;
+                }
+                var extraIdx = -1;
+                for (int i = 0; i < extraStationItems.Count; ++i)
+                {
+                    var x = extraStationItems[i];
+                    if (string.Equals(ConfigEditor.StationKey(x.Station.Mac, x.Station.IdHex, x.Station.Name), key, StringComparison.Ordinal))
+                    {
+                        extraIdx = i;
+                        break;
+                    }
+                }
+                if (explicitMode)
+                {
+                    // In explicit mode, keep excluded discoveries in the opt-in "Add to config" list
+                    // so clicking Scan never silently mutates the saved station list.
+                    var updatedExtra = new ExtraStationItem(found, FormatStationLabel(found), addLabel);
+                    if (extraIdx >= 0) extraStationItems[extraIdx] = updatedExtra;
+                    else
+                    {
+                        extraStationItems.Add(updatedExtra);
+                        ++availableToAdd;
+                    }
+                    continue;
+                }
+                if (extraIdx >= 0) extraStationItems.RemoveAt(extraIdx);
+                stationItems.Add(new StationToggleItem(found, FormatStationLabel(found)));
+                ++added;
+            }
+            CustomStationsBox.IsEnabled = stationItems.Count > 0;
+            StationsManageEmpty.Visibility = stationItems.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            UpdateStationControlsVisual();
+            ScanStationsStatus.Text = explicitMode
+                ? L10n.T($"扫描完成：发现 {res.Stations.Count} 台基站" +
+                         (availableToAdd > 0 ? $"，有 {availableToAdd} 台未在当前列表中，可点击下方“添加到配置”加入。" : "，已刷新现有基站通道信息。"),
+                         $"Scan finished: found {res.Stations.Count} station(s)" +
+                         (availableToAdd > 0 ? $"; {availableToAdd} excluded station(s) listed below under Add to config." : "; refreshed channel info."))
+                : needsV1Id > 0
+                    ? L10n.T($"扫描完成：发现 {res.Stations.Count} 台基站（新增 {added} 台）。有 {needsV1Id} 台 1.0 基站未自动匹配到 ID，请填入背面 8 位 ID 后勾选保存。",
+                             $"Scan finished: found {res.Stations.Count} station(s) ({added} added). Enter the 8-hex back-label ID for {needsV1Id} V1 station(s) before enabling.")
+                    : L10n.T($"扫描完成：发现 {res.Stations.Count} 台基站（新增 {added} 台），1.0/2.0 信息均已就绪，勾选保存即可生效。",
+                             $"Scan finished: found {res.Stations.Count} station(s) ({added} added); ready to save.");
+        }
+        catch (OperationCanceledException) { }
+        finally
+        {
+            scanningStations = false;
+            if (IsLoaded)
+            {
+                ScanStationsButton.Content = L10n.T("扫描附近基站", "Scan Nearby");
+                ScanStationsButton.IsEnabled = scanStationsAsync is not null && liveStatus?.NoBleOverride != true;
+            }
+        }
     }
 
     private string ResolveHeadTrackerSerial()
