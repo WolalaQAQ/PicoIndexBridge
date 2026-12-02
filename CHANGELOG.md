@@ -2,6 +2,30 @@
 
 **English** | [简体中文](CHANGELOG_zh.md)
 
+## [1.0.3] - 2026-12-03
+
+### Features
+
+- **Native Windows BLE base-station auto-discovery & metadata display**:
+  - Automatically discovers nearby Lighthouse 1.0 (`HTC BS…`) and 2.0 (`LHB-…`) base stations via Windows WinRT BLE without requiring `OVRLighthouseManager`, while remaining compatible with `OVRLighthouseManager` settings when present.
+  - Resolves HTC 1.0 8-hex pair IDs and base-station channels (`A`/`B`/`C` for 1.0, `1`–`16` for 2.0) from Steam's `lighthousedb.json` and live `liblh` optical observations, and displays version, 8-hex ID, and channel clearly in both the status panel and Settings window.
+  - Adds one-click **Scan Nearby** (`POST /api/ble/scan/<instance_id>`), CLI `--scan-ble`, and inline 8-hex ID editing for HTC 1.0 stations in Settings. Nearby unrecognized Valve 2.0 stations are listed for explicit opt-in rather than power-managed automatically.
+- **Live configuration hot-reload & device/station management**:
+  - Saving Settings now applies power timers, hand-tracking options, tracker roles, and base-station toggles live via `POST /api/reload` without interrupting tracking; daemon restarts happen only when network, port, or database paths change.
+  - Adds graphical Settings controls for head-tracker selection (with automatic SpaceSync follow), body-tracker allowlists, and per-station BLE power toggles.
+- **Update checker & sanitized diagnostics export**:
+  - Adds GitHub Release update notifications in the status panel and tray menu.
+  - Adds one-click diagnostics ZIP export (`summary.txt`, `pib_config.sanitized.json`, `status.sanitized.json`, `daemon_logs.txt`, `pib_gui.log`, and filtered `vrserver_pib.txt`) that redacts tokens, private IPs, MAC addresses, hardware serials, and user paths.
+
+### Design Rationale
+
+- Running WinRT BLE scanning and bounded paired-device enumeration off the HTTP accept loop keeps `/api/status` polling and daemon shutdown responsive during manual scans. Filtering Steam `lighthousedb.json` candidates by Lighthouse generation prevents 2.0 serial collisions during HTC 1.0 suffix matching and prevents accidental power control of neighboring setups' 2.0 stations.
+- Separating hot-reloadable runtime fields from restart-only network and path settings—paired with per-instance daemon ownership checks and SHA-256 config verification—lets Settings apply changes live without disrupting an active VR session.
+
+### Notes & Caveats
+
+- Headset native payloads are unchanged from `v1.0.2`. Users already running `v1.0.2` on the headset can update the PC side directly with `install-pico-index-bridge.ps1 -PcOnly` (no headset reboot required).
+
 ## [1.0.2] - 2026-12-02
 
 ### Features
