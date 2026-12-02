@@ -2,6 +2,32 @@
 
 **English** | [简体中文](CHANGELOG_zh.md)
 
+## [1.0.2] - 2026-12-02
+
+### Features
+
+- **Clean SteamVR shortcut handoff without ghost controllers**:
+  - `Right Trigger + Right Trackpad` (PICO system menu / recenter) now delivers the Home virtual key directly without connecting virtual controllers during the hold (`PIB_FLAG_HOME_KEY`, with automatic capability fallback for older headset modules), and exposes virtual controllers only to PICO system UI (`PIB_FLAG_SYSTEM_UI_ONLY`).
+  - `driver_pib_observer.dll` detects frozen Oculus Touch controller handles left behind by Valve's `driver_oculus.dll` after streaming-client menu toggles (`Left Trigger + Left Trackpad`) or `L3 + R3` pulses, and emits the missing disconnect pose through the owning `vrserver` driver host once updates stop for 500 ms while Knuckles remain live.
+  - `steamvr_overlay_pulse` (`L3 + R3`) is now opt-in (default `false`, configurable in Settings) to prevent accidental triggers in games.
+- **Manual base-station sleep powers off active Lighthouse devices**: Clicking **Sleep Stations** in the tray menu or status panel immediately powers off all connected, non-charging Lighthouse controllers, head trackers, and body trackers outside SteamVR (with per-device retry and optical spin-down protection) while putting managed base stations to sleep over BLE.
+- **Smarter charging, idle, and external-wake power management**:
+  - Finishing a charge or unplugging a cable no longer wakes base stations or steals PICO OS focus until you actually touch or pick up the controller.
+  - Idle head trackers, body trackers, and controllers now power off independently even when base stations are already asleep or BLE management is disabled, and body trackers left on during native PICO use also auto-power-off when idle.
+  - Optical base-station wake detection (HTC 1.0 and Valve 2.0) and one-shot Valve 2.0 BLE power readback keep daemon and GUI state in sync when base stations are woken externally, without aborting sleep countdowns when devices are occluded.
+- **Redesigned warm-dark GUI & unified Knuckles silhouette icons**: Updated the status panel, settings window, tray icon, and multi-resolution `app.ico` to a unified warm-dark palette with terracotta accents and high-contrast Knuckles silhouettes, added the `steamvr_overlay_pulse` toggle to Settings, and surfaced uncalibrated-mount guidance.
+- **General-user compatibility & installer hardening**: Auto-discovery stays live when new configs omit static hardware serial lists; PICO hand-tracking putdown now queries the live headset hand-tracking setting (failing closed when disabled or unknown) so users with hand tracking turned off are never dropped into head-gaze mode; installer preflight, PowerShell 5.1/7 compatibility, and token sync were hardened.
+
+### Design Rationale
+
+- Valve's `driver_oculus.dll` sets its internal `m_bConnected` flag to `false` before checking `IsActivated() && IsConnected()`, which skips the final `TrackedDevicePoseUpdated` call on disconnect and leaves disconnected controllers frozen in mid-air inside SteamVR. Because `vrserver.exe` rejects cross-driver `TrackedDevicePoseUpdated` calls, `driver_pib_observer` hooks `vrserver`'s `IVRServerDriverHost` pose slot to record the owning host pointer and per-device update generation, then emits the missing disconnect atomically only for verified `oculus` controllers whose updates have stopped while Knuckles are active.
+- Separating manual sleep acceptance from asynchronous BLE completion (with monotonic request generations and per-device retry deadlines) ensures rapid Wake/Sleep toggles never let an older BLE write overwrite newer user intent and prevents one rejected RF shutdown from consuming another device's retry.
+
+### Notes & Caveats
+
+- Both the PC package (`pib_daemon.exe`, `pib_gui.exe`, `driver_pib_observer.dll`) and the headset Magisk modules (`v1.0.2`) include updates in this release. Update both sides with `install-pico-index-bridge.ps1` (close SteamVR first so `driver_pib_observer.dll` can be replaced).
+- While SteamVR is running and owns the Lighthouse USB dongles, **Sleep Stations** sleeps the base stations over BLE and reports that active Lighthouse devices remain powered until SteamVR exits.
+
 ## [1.0.1] - 2026-11-30
 
 ### Features
