@@ -2,6 +2,28 @@
 
 **English** | [简体中文](CHANGELOG_zh.md)
 
+## [1.0.4] - 2026-12-04
+
+### Features
+
+- **Experimental `OpenVR-SpaceCalibrator` head-tracker mount compatibility**:
+  - Adds read-only discovery of `HKCU\Software\Classes\Local Settings\Software\OpenVR-SpaceCalibrator` (`Config`) for Continuous Calibration profiles with a saved `relative_transform` (`hyblocker/OpenVR-SpaceCalibrator` v1.5.x format), supporting both standard (`target=lighthouse`) and inverted (`reference=lighthouse`) configurations with scale conversion.
+  - Resolves head-tracker mount calibration in priority order: **manual `mount.override_spacesync: true` → valid `SpaceSync` mount → valid `OpenVR-SpaceCalibrator` mount** (matching `head_tracker_serial` exactly when specified), and automatically refreshes mount calibration and SteamVR device roles when SteamVR exits.
+  - Updates the status API (`align.mount_source`, `align.mount_spacecal_uncalibrated`), tray panel, Settings window, and sanitized diagnostics export to display the active calibration source (`SpaceSync` / `SpaceCalibrator` / `Manual`) and show targeted guidance when a `SpaceCalibrator` profile has not yet converged a relative mount.
+- **OpenHouse Git submodule & license bundling**:
+  - Migrates `YusufOzmen01/openhouse` (`liblh`, pinned `v1.0.4`) to the `third_party/openhouse` Git submodule for single-source-of-truth builds across local development and GitHub Actions, and bundles `pc/OPENHOUSE-LICENSE.txt` alongside `pc/lh.dll` in release archives.
+  - Adds an Acknowledgments section in `README.md` and `README_zh.md` crediting upstream open-source projects and authors.
+
+### Fixes & Hardening
+
+- Rejects incomplete `SpaceSync` profiles missing saved `rel_q*`/`rel_t*` fields so they no longer fall back to a zero-offset identity mount or mask a valid `SpaceCalibrator` calibration.
+- Enforces positive HMD/tracker model checks on `SpaceCalibrator` auto-discovery, rejects out-of-range scales and malformed manual mounts, and retries transient Windows registry `ERROR_MORE_DATA` reads while preserving live mounts and SteamVR roles on read/scan failures.
+
+### Notes & Caveats
+
+- **`OpenVR-SpaceCalibrator` support is experimental and has not yet been extensively tested on real hardware; `OpenVR-SpaceSync` remains recommended for daily use.**
+- Headset native payloads are unchanged from `v1.0.2` / `v1.0.3`. Users already running `v1.0.2` or `v1.0.3` on the headset can update the PC side directly with `install-pico-index-bridge.ps1 -PcOnly` (no headset reboot required).
+
 ## [1.0.3] - 2026-12-03
 
 ### Features

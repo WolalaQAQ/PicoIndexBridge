@@ -2,6 +2,28 @@
 
 [English](CHANGELOG.md) | **简体中文**
 
+## [1.0.4] - 2026-12-04
+
+### 新增功能
+
+- **实验性兼容 `OpenVR-SpaceCalibrator` 头戴安装标定**：
+  - 新增只读读取 `HKCU\Software\Classes\Local Settings\Software\OpenVR-SpaceCalibrator`（`Config`）中的连续标定相对变换（兼容 `hyblocker/OpenVR-SpaceCalibrator` v1.5.x 格式），支持标准（`target=lighthouse`）与反向（`reference=lighthouse`）配置及尺度换算。
+  - 头戴标定解析优先级统一为 **手动 `mount.override_spacesync: true` → 有效 `SpaceSync` 标定 → 有效 `OpenVR-SpaceCalibrator` 标定**（指定 `head_tracker_serial` 时按精确序列号匹配），并在退出 SteamVR 时自动刷新头戴标定与 SteamVR 设备角色。
+  - 状态接口（`align.mount_source`、`align.mount_spacecal_uncalibrated`）、托盘状态面板、设置窗口与脱敏诊断导出同步支持展示标定来源（`SpaceSync` / `SpaceCalibrator` / `手动`），并在检测到 `SpaceCalibrator` 尚未保存相对标定时给出明确引导。
+- **OpenHouse Git Submodule 化与许可随包分发**：
+  - 将 `YusufOzmen01/openhouse`（`liblh`，锁定 `v1.0.4`）迁入仓库 `third_party/openhouse` Git Submodule，统一本地构建与 GitHub Actions 版本来源，并在发布包 `pc/lh.dll` 同目录随附 `pc/OPENHOUSE-LICENSE.txt`。
+  - 在中英文 README 中补充社区开源项目与开发者鸣谢章节。
+
+### 修复与加固
+
+- 拒绝缺少 `rel_q*`/`rel_t*` 的不完整 `SpaceSync` 配置，避免误退化为零偏移单位变换或遮蔽有效的 `SpaceCalibrator` 标定。
+- 对 `SpaceCalibrator` 自动识别补充正向头显/定位器模型校验，拒绝非法或越界 `scale` 与异常手动标定参数，并在注册表瞬时读取异常（支持 `ERROR_MORE_DATA` 重试）或目录扫描失败时保留既有有效标定与角色缓存。
+
+### 注意事项
+
+- **`OpenVR-SpaceCalibrator` 兼容支持为实验性功能，尚未经过充分实机测试，日常使用仍推荐优先使用 `OpenVR-SpaceSync`。**
+- 头显端原生模块与 `v1.0.2` / `v1.0.3` 一致，已在头显安装 `v1.0.2` 或 `v1.0.3` 的用户可直接运行 `install-pico-index-bridge.ps1 -PcOnly` 仅升级 PC 端（无需重启头显）。
+
 ## [1.0.3] - 2026-12-03
 
 ### 新增功能
