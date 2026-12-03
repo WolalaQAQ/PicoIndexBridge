@@ -56,7 +56,7 @@ public partial class MainWindow : Window
         HeadsetAlignTitle.Text = L10n.T("头显与空间对齐", "Headset & Alignment");
         HeadsetLabel.Text = L10n.T("头显地址", "Headset IP");
         PoseLabel.Text = "6DoF";
-        MountLabel.Text = "SpaceSync";
+        MountLabel.Text = L10n.T("头戴标定", "Head Mount");
         AlignmentLabel.Text = L10n.T("对齐 / 残差", "Align / Error");
         PairingLabel.Text = L10n.T("配对 / 延迟", "Pair / Skew");
         RejectsLabel.Text = L10n.T("拒收 / 重定位", "Reject / Reloc");
@@ -177,8 +177,7 @@ public partial class MainWindow : Window
         var align = status?.Align;
         Headset.Text = $"{status?.HeadsetIp ?? TextFormat.Unknown} · {TextFormat.Flag(status?.HmdReachable, L10n.T("在线", "Online"), L10n.T("失联", "Offline"))}";
         Pose.Text = TextFormat.Flag(status?.Hmd6Dof, L10n.T("有效", "Valid"), L10n.T("无有效位姿", "No Pose"));
-        Mount.Text = $"{TextFormat.Flag(align?.MountValid, L10n.T("已标定", "Calibrated"), L10n.T("未标定", "Uncalibrated"))} · " +
-            L10n.T($"尺度 {TextFormat.Number(align?.HmdScale, "0.0000")}", $"Scale {TextFormat.Number(align?.HmdScale, "0.0000")}");
+        Mount.Text = TextFormat.MountSummary(align);
         AlignmentText.Text = $"{TextFormat.Flag(align?.Locked, L10n.T("已锁定", "Locked"), L10n.T("未锁定", "Unlocked"))} · " +
             $"{TextFormat.Number(align?.PosError, "0.0", " mm")} / {TextFormat.Number(align?.RotError, "0.00", "°")}";
         Pairing.Text = $"{TextFormat.Pair(align?.PairMode)} · {TextFormat.Number(align?.PairTime, "+0.0;-0.0;0.0", " ms")}";

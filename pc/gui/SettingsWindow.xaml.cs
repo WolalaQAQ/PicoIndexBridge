@@ -151,7 +151,7 @@ public partial class SettingsWindow : Window
     private int initialStatusPort;
     private bool hasLegacyStationsOnly;
 
-    private static string AutoHeadOption => L10n.T("(自动跟随 SpaceSync)", "(Auto from SpaceSync)");
+    private static string AutoHeadOption => L10n.T("(自动跟随 SpaceSync / SpaceCalibrator)", "(Auto from SpaceSync / SpaceCalibrator)");
 
     internal SettingsWindow(
         string configPath,
@@ -236,8 +236,8 @@ public partial class SettingsWindow : Window
         DevicesConfigTitle.Text = L10n.T("设备角色与基站管理", "Devices & Base Stations");
         HeadTrackerLabel.Text = L10n.T("头戴定位器序列号", "Head Tracker Serial");
         HeadTrackerHint.Text = L10n.T(
-            "留空或选择“自动跟随 SpaceSync”时自动同步标定；手动指定后优先作为头戴定位器。",
-            "Leave blank or choose Auto to follow SpaceSync; specify a serial to override.");
+            "留空或选择自动跟随时自动同步 SpaceSync / SpaceCalibrator 标定；手动指定后优先作为头戴定位器。",
+            "Leave blank or choose Auto to follow SpaceSync / SpaceCalibrator; specify a serial to override.");
         CustomBodyTrackersBox.Content = L10n.T(
             "自定义身体定位器列表（关闭则自动从 Steam 识别）",
             "Customize body tracker list (off = auto-discover from Steam)");

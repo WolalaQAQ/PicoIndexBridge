@@ -7,7 +7,8 @@ using System.Text.Json;
 namespace PicoIndexBridgeGui;
 
 internal sealed record Alignment(bool? Locked, double? PosError, double? RotError, double? HmdScale,
-    bool? MountValid, string? PairMode, double? PairTime, long? Rejects, long? Relocations);
+    bool? MountValid, string? PairMode, double? PairTime, long? Rejects, long? Relocations,
+    string? MountSource = null, bool? SpaceCalUncalibrated = null);
 
 internal sealed record PowerState(string? State, int? StateCode, double? NoPose, double? NoPoseGrace,
     double? SleepRemaining, double? SleepGrace, string? Reason);
@@ -75,7 +76,8 @@ internal sealed record BridgeStatus(int? Pid, double? Uptime, double? LoopHz, do
             root.Bool("virtual_active"), root.Int("active_mask"), root.Int("phys_pico_mask"),
             new(align.Bool("locked"), align.Number("pos_err_mm"), align.Number("rot_err_deg"),
                 align.Number("hmd_scale"), align.Bool("mount_valid"), align.Text("pair_mode"),
-                align.Number("pair_dt_ms"), align.Long("reject_count"), align.Long("relocal_count")),
+                align.Number("pair_dt_ms"), align.Long("reject_count"), align.Long("relocal_count"),
+                align.Text("mount_source"), align.Bool("mount_spacecal_uncalibrated")),
             new(power.Text("bs_state"), power.Int("bs_state_code"), power.Number("no_pose_sec"),
                 power.Number("no_pose_grace_sec"), power.Number("bs_grace_remaining_sec"),
                 power.Number("bs_sleep_grace_sec"), power.Text("last_reason")),

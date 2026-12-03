@@ -182,10 +182,26 @@ internal static class SelfTest
                 Require(Label(window, "HealthText") == "守护进程未运行" &&
                     ((Button)window.FindName("StartButton")).Visibility == Visibility.Visible, "offline labels");
 
-                var uncalibrated = idle with { Align = idle.Align with { MountValid = false } };
+                var uncalibrated = idle with { Align = idle.Align with { MountValid = false, MountSource = "none", SpaceCalUncalibrated = false } };
                 window.RenderStatus(uncalibrated, VisualStatus.From(uncalibrated, true, false));
-                Require(Label(window, "HealthText") == "待标定", "uncalibrated badge");
+                Require(Label(window, "HealthText") == "待标定" &&
+                    Label(window, "HealthDetail").Contains("SpaceSync / SpaceCalibrator"), "uncalibrated badge");
                 CheckDot((Ellipse)window.FindName("HealthDot"), 14, Palette.Brush(Palette.Warning).Color);
+
+                var legacyUncal = idle with { Align = idle.Align with { MountValid = false, MountSource = null, SpaceCalUncalibrated = null } };
+                window.RenderStatus(legacyUncal, VisualStatus.From(legacyUncal, true, false));
+                Require(!Label(window, "HealthDetail").Contains("SpaceCalibrator"), "legacy daemon neutral uncalibrated text");
+
+                var spaceCalUncal = idle with { Align = idle.Align with { MountValid = false, MountSource = "none", SpaceCalUncalibrated = true } };
+                window.RenderStatus(spaceCalUncal, VisualStatus.From(spaceCalUncal, true, false));
+                Require(Label(window, "HealthText") == "待标定" &&
+                    Label(window, "HealthDetail").Contains("关闭 Lock relative transform") &&
+                    Label(window, "Mount").Contains("SpaceCalibrator"), "SpaceCalibrator uncalibrated guidance");
+
+                var spaceCalOk = idle with { Align = idle.Align with { MountValid = true, MountSource = "spacecalibrator", SpaceCalUncalibrated = false } };
+                window.RenderStatus(spaceCalOk, VisualStatus.From(spaceCalOk, true, false));
+                Require(Label(window, "Mount").Contains("SpaceCalibrator"), "SpaceCalibrator mount source label");
+
                 window.RenderStatus(idle, VisualStatus.From(idle, true, false));
                 Require(Label(window, "HealthText") == "待机在线", "uncalibrated to idle badge update");
                 CheckDot((Ellipse)window.FindName("HealthDot"), 14, Palette.Brush(Palette.Idle).Color);
@@ -1372,7 +1388,7 @@ internal static class SelfTest
                 ConfigBindingVerified = true,
                 GuiLogPath = trickyGuiLog,
                 VrServerLogPath = null,
-                RawStatusJson = $$"""{"service":"pico_index_bridge","pid":123,"instance_id":"secretinst99","config_path":"{{trickyCfgEscaped}}","config_explicit":true,"uptime_sec":10,"active_mask":3,"access_token":"should-be-dropped","align":{"locked":true,"mount_valid":true},"power":{"bs_state":"awake","no_pose_sec":0},"base_stations":[{"name":"A","mac":"02:00:00:00:00:01","id_hex":"1234ABCD","version":1,"managed":true,"awake":true,"last_ok":true}]}""",
+                RawStatusJson = $$"""{"service":"pico_index_bridge","pid":123,"instance_id":"secretinst99","config_path":"{{trickyCfgEscaped}}","config_explicit":true,"uptime_sec":10,"active_mask":3,"access_token":"should-be-dropped","align":{"locked":true,"mount_valid":true,"mount_source":"freeform-leak","mount_spacecal_uncalibrated":"not-a-bool"},"power":{"bs_state":"awake","no_pose_sec":0},"base_stations":[{"name":"A","mac":"02:00:00:00:00:01","id_hex":"1234ABCD","version":1,"managed":true,"awake":true,"last_ok":true}]}""",
                 Snapshot = null
             });
             using (var trickyZip = ZipFile.OpenRead(trickyZipPath))
@@ -1398,6 +1414,8 @@ internal static class SelfTest
                     summaryTrickyOut.Contains("omitted 3 unrecognized extension/unknown") &&
                     !summaryTrickyOut.Contains("synthetic-session-secret") &&
                     statusOut.Contains("\"active_mask\"") && !statusOut.Contains("should-be-dropped") &&
+                    !statusOut.Contains("freeform-leak") && !statusOut.Contains("not-a-bool") &&
+                    !statusOut.Contains("\"mount_source\"") && !statusOut.Contains("\"mount_spacecal_uncalibrated\"") &&
                     !statusOut.Contains("secretinst99") && !statusOut.Contains("tricky_config.json"),
                     "config allowlist drops extensions/credentials/offset unknowns, follows verified daemon config_path, and preserves schema");
             }

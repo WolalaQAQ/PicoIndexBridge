@@ -175,7 +175,7 @@
 
                         <TextBlock x:Name="HeadTrackerLabel" Text="头戴定位器序列号" Style="{StaticResource FieldLabel}" Margin="0,0,0,5"/>
                         <ComboBox x:Name="HeadTrackerBox" IsEditable="True" SelectionChanged="OnHeadTrackerChanged"/>
-                        <TextBlock x:Name="HeadTrackerHint" Text="留空或选择“自动跟随 SpaceSync”时自动同步标定；手动指定后优先作为头戴定位器。" Style="{StaticResource FieldHint}"/>
+                        <TextBlock x:Name="HeadTrackerHint" Text="留空或选择自动跟随时自动同步 SpaceSync / SpaceCalibrator 标定；手动指定后优先作为头戴定位器。" Style="{StaticResource FieldHint}"/>
 
                         <Border BorderBrush="{StaticResource Divider}" BorderThickness="0,1,0,0" Margin="0,12,0,0" Padding="0,10,0,0">
                             <StackPanel>

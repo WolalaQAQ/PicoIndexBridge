@@ -454,63 +454,407 @@ bool ParseOvrLighthouseSettingsJson(const std::string& json_text, std::vector<Ba
     }
 }
 
+const char* MountCalibrationSourceName(MountCalibrationSource src) {
+    switch (src) {
+        case MountCalibrationSource::Manual: return "manual";
+        case MountCalibrationSource::SpaceSync: return "spacesync";
+        case MountCalibrationSource::SpaceCalibrator: return "spacecalibrator";
+        default: return "none";
+    }
+}
+
+namespace {
+
+bool GetJsonString(const json& obj, const char* key, std::string& out) {
+    if (!obj.is_object() || !obj.contains(key) || !obj[key].is_string()) return false;
+    out = obj[key].get<std::string>();
+    return true;
+}
+
+bool GetJsonFiniteDouble(const json& obj, const char* key, double& out) {
+    if (!obj.is_object() || !obj.contains(key) || !obj[key].is_number()) return false;
+    const double v = obj[key].get<double>();
+    if (!std::isfinite(v)) return false;
+    out = v;
+    return true;
+}
+
+bool ValidateRigidMount(double qw, double qx, double qy, double qz,
+                        double tx, double ty, double tz,
+                        Quat& out_q, Vec3& out_t, std::string* err = nullptr) {
+    constexpr double kMaxSafeCoord = 1e100;
+    if (!std::isfinite(qw) || !std::isfinite(qx) || !std::isfinite(qy) || !std::isfinite(qz) ||
+        std::fabs(qw) > kMaxSafeCoord || std::fabs(qx) > kMaxSafeCoord ||
+        std::fabs(qy) > kMaxSafeCoord || std::fabs(qz) > kMaxSafeCoord) {
+        if (err) *err = "mount quaternion components must be finite numbers";
+        return false;
+    }
+    const Quat q{qw, qx, qy, qz};
+    const double q_norm = q.norm();
+    if (!std::isfinite(q_norm) || q_norm < 0.25) {
+        if (err) *err = "mount quaternion norm must be >= 0.25";
+        return false;
+    }
+    if (!std::isfinite(tx) || !std::isfinite(ty) || !std::isfinite(tz) ||
+        std::fabs(tx) > kMaxSafeCoord || std::fabs(ty) > kMaxSafeCoord || std::fabs(tz) > kMaxSafeCoord) {
+        if (err) *err = "mount translation components must be finite numbers";
+        return false;
+    }
+    const Vec3 t{tx, ty, tz};
+    const double t_norm = t.norm();
+    if (!std::isfinite(t_norm) || t_norm > 2.0) {
+        if (err) *err = "mount translation magnitude must be <= 2.0 m";
+        return false;
+    }
+    out_q = q.normalized();
+    out_t = t;
+    return true;
+}
+
+bool IsLighthouseTrackingSystem(const std::string& sys) {
+    return ToUpperAscii(sys) == "LIGHTHOUSE";
+}
+
+bool ContainsAsciiInsensitive(const std::string& haystack, const char* needle) {
+    return ToUpperAscii(haystack).find(ToUpperAscii(needle)) != std::string::npos;
+}
+
+bool LooksLikeNonHmdModel(const std::string& model) {
+    if (model.empty()) return false;
+    return ContainsAsciiInsensitive(model, "controller") ||
+           ContainsAsciiInsensitive(model, "knuckles") ||
+           ContainsAsciiInsensitive(model, "touch") ||
+           ContainsAsciiInsensitive(model, "wand") ||
+           ContainsAsciiInsensitive(model, "tracker") ||
+           ContainsAsciiInsensitive(model, "hand");
+}
+
+bool LooksLikeControllerModel(const std::string& model) {
+    if (model.empty()) return false;
+    return ContainsAsciiInsensitive(model, "knuckles") ||
+           ContainsAsciiInsensitive(model, "controller") ||
+           ContainsAsciiInsensitive(model, "wand");
+}
+
+bool LooksLikeTrackerModel(const std::string& model) {
+    if (model.empty() || LooksLikeControllerModel(model)) return false;
+    return ContainsAsciiInsensitive(model, "tracker") ||
+           ContainsAsciiInsensitive(model, "tundra");
+}
+
+bool LooksLikeHmdModel(const std::string& model) {
+    if (model.empty() || LooksLikeNonHmdModel(model)) return false;
+    static constexpr const char* kHmdTokens[] = {
+        "hmd", "headset", "pico", "quest", "rift", "miramar", "oculus",
+        "virtualdesktop", "virtual desktop", "alvr", "beyond", "megane",
+        "pimax", "reverb", "vive", "focus", "xr elite", "play for dream",
+        "vision", "galaxy xr", "varjo", "somnium", "crystal", "index", "wmr"
+    };
+    for (const char* tok : kHmdTokens) {
+        if (ContainsAsciiInsensitive(model, tok)) return true;
+    }
+    return false;
+}
+
+bool TryParseSpaceSyncEntry(const json& entry, MountCalibration& out,
+                            const std::string& preferred_tracker_serial) {
+    if (!entry.is_object()) return false;
+
+    // Upstream SpaceSync defaults absent validProfile to true for legacy profiles.
+    bool valid_profile = true;
+    if (entry.contains("validProfile")) {
+        if (!entry["validProfile"].is_boolean()) return false;
+        valid_profile = entry["validProfile"].get<bool>();
+    }
+    if (!valid_profile) return false;
+
+    std::string tracker_serial;
+    if (!GetJsonString(entry, "tracker_serial", tracker_serial) || tracker_serial.empty()) return false;
+    if (!preferred_tracker_serial.empty() && tracker_serial != preferred_tracker_serial) return false;
+
+    // SpaceSync omits rel_q*/rel_t* when validRelativeOffset is false; missing components must NOT
+    // silently become an identity zero-offset mount that masks SpaceCalibrator.
+    double qw = 0.0, qx = 0.0, qy = 0.0, qz = 0.0;
+    double tx = 0.0, ty = 0.0, tz = 0.0;
+    if (!GetJsonFiniteDouble(entry, "rel_qw", qw) ||
+        !GetJsonFiniteDouble(entry, "rel_qx", qx) ||
+        !GetJsonFiniteDouble(entry, "rel_qy", qy) ||
+        !GetJsonFiniteDouble(entry, "rel_qz", qz) ||
+        !GetJsonFiniteDouble(entry, "rel_tx", tx) ||
+        !GetJsonFiniteDouble(entry, "rel_ty", ty) ||
+        !GetJsonFiniteDouble(entry, "rel_tz", tz)) {
+        return false;
+    }
+
+    Quat rel_q;
+    Vec3 rel_t;
+    if (!ValidateRigidMount(qw, qx, qy, qz, tx, ty, tz, rel_q, rel_t)) {
+        return false;
+    }
+
+    double hmd_scale = 1.0;
+    if (entry.contains("hmdScale")) {
+        double raw_scale = 1.0;
+        if (!GetJsonFiniteDouble(entry, "hmdScale", raw_scale) || raw_scale < 0.5 || raw_scale > 2.0) {
+            return false;
+        }
+        hmd_scale = raw_scale;
+    }
+
+    std::string hmd_serial;
+    GetJsonString(entry, "hmd_serial", hmd_serial);
+
+    out = MountCalibration{};
+    out.head_tracker_serial = std::move(tracker_serial);
+    out.hmd_serial = std::move(hmd_serial);
+    out.rel_q = rel_q;
+    out.rel_t = rel_t;
+    out.hmd_scale = hmd_scale;
+    out.valid = true;
+    out.source = MountCalibrationSource::SpaceSync;
+    out.spacecal_uncalibrated_detected = false;
+    return true;
+}
+
+#ifdef _WIN32
+enum class RegistryReadStatus { Ok, NotFound, Error };
+
+RegistryReadStatus ReadHkcuRegistryString(const char* subkey, const char* value_name, std::string& out) {
+    out.clear();
+    DWORD type = 0;
+    DWORD cb = 0;
+    LSTATUS st = RegGetValueA(HKEY_CURRENT_USER, subkey, value_name, RRF_RT_REG_SZ, &type, nullptr, &cb);
+    if (st == ERROR_FILE_NOT_FOUND || st == ERROR_PATH_NOT_FOUND) return RegistryReadStatus::NotFound;
+    if (st != ERROR_SUCCESS) return RegistryReadStatus::Error;
+    if (cb <= 1) return RegistryReadStatus::Ok;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        std::string buf(cb, '\0');
+        DWORD actual_cb = cb;
+        st = RegGetValueA(HKEY_CURRENT_USER, subkey, value_name, RRF_RT_REG_SZ, &type, buf.data(), &actual_cb);
+        if (st == ERROR_SUCCESS) {
+            if (actual_cb < buf.size()) buf.resize(actual_cb);
+            while (!buf.empty() && buf.back() == '\0') buf.pop_back();
+            out = std::move(buf);
+            return RegistryReadStatus::Ok;
+        }
+        if (st == ERROR_MORE_DATA && actual_cb > cb && actual_cb <= 16u * 1024u * 1024u) {
+            cb = actual_cb;
+            continue;
+        }
+        if (st == ERROR_FILE_NOT_FOUND || st == ERROR_PATH_NOT_FOUND) return RegistryReadStatus::NotFound;
+        return RegistryReadStatus::Error;
+    }
+    return RegistryReadStatus::Error;
+}
+#endif
+
+} // namespace
+
 bool ParseSpaceSyncConfigJson(const std::string& json_text, MountCalibration& out,
                               const std::string& preferred_tracker_serial) {
     out = MountCalibration{};
+    if (json_text.empty()) return false;
     try {
         auto root = json::parse(StripUtf8Bom(json_text));
-        json entry;
         if (root.is_array()) {
-            if (!preferred_tracker_serial.empty()) {
-                for (const auto& item : root) {
-                    if (item.is_object() && item.value("validProfile", false) &&
-                        item.value("tracker_serial", "") == preferred_tracker_serial) {
-                        entry = item;
-                        break;
-                    }
-                }
-            } else {
-                for (const auto& item : root) {
-                    if (item.is_object() && item.value("validProfile", false)) {
-                        entry = item;
-                        break;
-                    }
-                }
-                if (entry.is_null() && !root.empty() && root[0].is_object()) {
-                    entry = root[0];
+            // Upstream SpaceSync loads array element [0] as its active profile.
+            // Inspect only [0] in auto mode so an inactive older entry never masks SpaceCalibrator;
+            // scan all entries only when an explicit preferred_tracker_serial was requested.
+            if (preferred_tracker_serial.empty()) {
+                return !root.empty() && TryParseSpaceSyncEntry(root[0], out, preferred_tracker_serial);
+            }
+            for (const auto& item : root) {
+                if (TryParseSpaceSyncEntry(item, out, preferred_tracker_serial)) {
+                    return true;
                 }
             }
-        } else if (root.is_object()) {
-            if (preferred_tracker_serial.empty() ||
-                root.value("tracker_serial", "") == preferred_tracker_serial) {
-                entry = root;
-            }
+            return false;
         }
-        if (!entry.is_object()) return false;
-
-        out.head_tracker_serial = entry.value("tracker_serial", "");
-        out.hmd_serial = entry.value("hmd_serial", "");
-        out.hmd_scale = entry.value("hmdScale", 1.0);
-        if (out.hmd_scale < 0.5 || out.hmd_scale > 2.0) out.hmd_scale = 1.0;
-
-        Quat q{
-            entry.value("rel_qw", 1.0),
-            entry.value("rel_qx", 0.0),
-            entry.value("rel_qy", 0.0),
-            entry.value("rel_qz", 0.0)
-        };
-        if (q.norm() < 0.25) q = Quat::Identity();
-        out.rel_q = q.normalized();
-        out.rel_t = {
-            entry.value("rel_tx", 0.0),
-            entry.value("rel_ty", 0.0),
-            entry.value("rel_tz", 0.0)
-        };
-        out.valid = !out.head_tracker_serial.empty() && entry.value("validProfile", true);
-        return out.valid;
+        if (root.is_object()) {
+            return TryParseSpaceSyncEntry(root, out, preferred_tracker_serial);
+        }
+        return false;
     } catch (...) {
         return false;
     }
+}
+
+bool ParseSpaceCalibratorConfigJson(const std::string& json_text, MountCalibration& out,
+                                    const std::string& preferred_tracker_serial,
+                                    bool* out_uncalibrated_seen) {
+    out = MountCalibration{};
+    if (out_uncalibrated_seen) *out_uncalibrated_seen = false;
+    if (json_text.empty()) return false;
+    bool saw_uncalibrated = false;
+    try {
+        auto root = json::parse(StripUtf8Bom(json_text));
+        std::vector<const json*> profiles;
+        if (root.is_array()) {
+            // Upstream OpenVR-SpaceCalibrator v1.5.1 loads array element [0] as its active profile.
+            // Follow upstream active-profile selection by default; scan all entries only when an
+            // explicit preferred_tracker_serial was requested.
+            if (preferred_tracker_serial.empty()) {
+                if (!root.empty() && root[0].is_object()) {
+                    profiles.push_back(&root[0]);
+                }
+            } else {
+                for (const auto& item : root) {
+                    if (item.is_object()) profiles.push_back(&item);
+                }
+            }
+        } else if (root.is_object()) {
+            profiles.push_back(&root);
+        } else {
+            return false;
+        }
+
+        for (const json* item_ptr : profiles) {
+            const auto& item = *item_ptr;
+
+            std::string ref_dev_sys, ref_top_sys, ref_serial, ref_model;
+            if (item.contains("reference_device") && item["reference_device"].is_object()) {
+                GetJsonString(item["reference_device"], "tracking_system", ref_dev_sys);
+                GetJsonString(item["reference_device"], "serial", ref_serial);
+                GetJsonString(item["reference_device"], "model", ref_model);
+            }
+            GetJsonString(item, "reference_tracking_system", ref_top_sys);
+            if (!ref_dev_sys.empty() && !ref_top_sys.empty() &&
+                ToUpperAscii(ref_dev_sys) != ToUpperAscii(ref_top_sys)) {
+                continue;
+            }
+            const std::string& ref_sys = !ref_dev_sys.empty() ? ref_dev_sys : ref_top_sys;
+
+            std::string tgt_dev_sys, tgt_top_sys, tgt_serial, tgt_model;
+            if (item.contains("target_device") && item["target_device"].is_object()) {
+                GetJsonString(item["target_device"], "tracking_system", tgt_dev_sys);
+                GetJsonString(item["target_device"], "serial", tgt_serial);
+                GetJsonString(item["target_device"], "model", tgt_model);
+            }
+            GetJsonString(item, "target_tracking_system", tgt_top_sys);
+            if (!tgt_dev_sys.empty() && !tgt_top_sys.empty() &&
+                ToUpperAscii(tgt_dev_sys) != ToUpperAscii(tgt_top_sys)) {
+                continue;
+            }
+            const std::string& tgt_sys = !tgt_dev_sys.empty() ? tgt_dev_sys : tgt_top_sys;
+
+            const bool ref_is_lh = IsLighthouseTrackingSystem(ref_sys);
+            const bool tgt_is_lh = IsLighthouseTrackingSystem(tgt_sys);
+            if (ref_is_lh == tgt_is_lh) continue;
+
+            const bool invert_rel = tgt_is_lh;
+            const std::string& hmd_sys = invert_rel ? ref_sys : tgt_sys;
+            if (hmd_sys.empty()) continue;
+
+            const std::string& tracker_serial = invert_rel ? tgt_serial : ref_serial;
+            const std::string& tracker_model = invert_rel ? tgt_model : ref_model;
+            const std::string& hmd_serial = invert_rel ? ref_serial : tgt_serial;
+            const std::string& hmd_model = invert_rel ? ref_model : tgt_model;
+
+            // Validate device identity & role metadata before classifying calibration state:
+            // require non-empty serials and positive HMD/tracker model evidence in auto mode so
+            // handheld controller calibrations or ambiguous empty-model pairs never become a head mount.
+            if (tracker_serial.empty() || hmd_serial.empty()) continue;
+            if (!LooksLikeHmdModel(hmd_model) || LooksLikeControllerModel(tracker_model)) {
+                continue;
+            }
+            if (preferred_tracker_serial.empty() && !LooksLikeTrackerModel(tracker_model)) {
+                continue;
+            }
+
+            if (!preferred_tracker_serial.empty() && tracker_serial != preferred_tracker_serial) {
+                continue;
+            }
+
+            // Only hyblocker v1.5.x profiles carry an explicit boolean relative_pos_calibrated field.
+            // Older pushrax/bdunderscore profiles omit it and never persist relative_transform; do NOT
+            // report those as fixable by disabling "Lock relative transform".
+            if (!item.contains("relative_pos_calibrated") || !item["relative_pos_calibrated"].is_boolean()) {
+                continue;
+            }
+            if (!item["relative_pos_calibrated"].get<bool>()) {
+                saw_uncalibrated = true;
+                continue;
+            }
+
+            if (!item.contains("relative_transform") || !item["relative_transform"].is_object()) {
+                continue;
+            }
+            const auto& rt = item["relative_transform"];
+            double tx = 0.0, ty = 0.0, tz = 0.0;
+            double roll = 0.0, yaw = 0.0, pitch = 0.0;
+            if (!GetJsonFiniteDouble(rt, "x", tx) ||
+                !GetJsonFiniteDouble(rt, "y", ty) ||
+                !GetJsonFiniteDouble(rt, "z", tz) ||
+                !GetJsonFiniteDouble(rt, "roll", roll) ||
+                !GetJsonFiniteDouble(rt, "yaw", yaw) ||
+                !GetJsonFiniteDouble(rt, "pitch", pitch)) {
+                continue;
+            }
+
+            const Vec3 t_s{tx, ty, tz};
+            if (!std::isfinite(t_s.norm()) || t_s.norm() > 2.0) continue;
+
+            // OpenVR-SpaceCalibrator (hyblocker v1.5.x Configuration.cpp / CalibrationCalc.cpp):
+            //   S = refToTargetPose = R^-1 * C * T
+            //   rotationMatrix = AngleAxisd(roll, UnitX) * AngleAxisd(yaw, UnitY) * AngleAxisd(pitch, UnitZ) (radians)
+            //   translation    = (x, y, z) in meters.
+            // When target == lighthouse (R = HMD, T = head tracker): T_HMD_in_Tracker = S^-1.
+            // When reference == lighthouse (R = head tracker, T = HMD): T_HMD_in_Tracker = S.
+            const Quat q_s = (Quat::FromAxisAngle({1.0, 0.0, 0.0}, roll) *
+                              Quat::FromAxisAngle({0.0, 1.0, 0.0}, yaw) *
+                              Quat::FromAxisAngle({0.0, 0.0, 1.0}, pitch)).normalized();
+            const Pose3 s_pose{q_s, t_s};
+            const Pose3 rel_pose = invert_rel ? s_pose.inverse() : s_pose;
+
+            double hmd_scale = 1.0;
+            if (item.contains("scale")) {
+                double raw_scale = 1.0;
+                if (!GetJsonFiniteDouble(item, "scale", raw_scale) || raw_scale < 0.5 || raw_scale > 2.0) {
+                    continue;
+                }
+                const double mapped = invert_rel ? (1.0 / raw_scale) : raw_scale;
+                if (!std::isfinite(mapped) || mapped < 0.5 || mapped > 2.0) {
+                    continue;
+                }
+                hmd_scale = mapped;
+            }
+
+            out.head_tracker_serial = tracker_serial;
+            out.hmd_serial = hmd_serial;
+            out.rel_q = rel_pose.q.normalized();
+            out.rel_t = rel_pose.p;
+            out.hmd_scale = hmd_scale;
+            out.source = MountCalibrationSource::SpaceCalibrator;
+            out.spacecal_uncalibrated_detected = false;
+            out.valid = true;
+            if (out_uncalibrated_seen) *out_uncalibrated_seen = false;
+            return true;
+        }
+    } catch (...) {
+        return false;
+    }
+
+    out.spacecal_uncalibrated_detected = saw_uncalibrated;
+    if (out_uncalibrated_seen) *out_uncalibrated_seen = saw_uncalibrated;
+    return false;
+}
+
+bool SelectAutoMountCalibration(const std::string& spacesync_json,
+                                const std::string& spacecal_json,
+                                MountCalibration& out,
+                                const std::string& preferred_tracker_serial) {
+    out = MountCalibration{};
+    if (!spacesync_json.empty() && ParseSpaceSyncConfigJson(spacesync_json, out, preferred_tracker_serial)) {
+        return true;
+    }
+    bool spacecal_uncal = false;
+    if (!spacecal_json.empty() &&
+        ParseSpaceCalibratorConfigJson(spacecal_json, out, preferred_tracker_serial, &spacecal_uncal)) {
+        return true;
+    }
+    out = MountCalibration{};
+    out.spacecal_uncalibrated_detected = spacecal_uncal;
+    return false;
 }
 
 bool DiscoverOvrBaseStations(std::vector<BaseStationConfig>& out) {
@@ -580,27 +924,72 @@ bool DiscoverSteamLighthouseBaseIds(std::vector<uint32_t>& out_ids,
 }
 
 bool DiscoverSpaceSyncMount(MountCalibration& out, const std::string& preferred_tracker_serial) {
+    out = MountCalibration{};
 #ifdef _WIN32
-    DWORD type = 0;
-    DWORD cb = 0;
-    const char* subkey = "Software\\Classes\\Local Settings\\Software\\SpaceSync";
-    if (RegGetValueA(HKEY_CURRENT_USER, subkey, "Config", RRF_RT_REG_SZ, &type, nullptr, &cb) != ERROR_SUCCESS || cb <= 1) {
+    std::string buf;
+    if (ReadHkcuRegistryString("Software\\Classes\\Local Settings\\Software\\SpaceSync", "Config", buf) !=
+            RegistryReadStatus::Ok ||
+        buf.empty()) {
         return false;
     }
-    std::string buf(cb, '\0');
-    if (RegGetValueA(HKEY_CURRENT_USER, subkey, "Config", RRF_RT_REG_SZ, &type, buf.data(), &cb) != ERROR_SUCCESS) {
-        return false;
-    }
-    while (!buf.empty() && buf.back() == '\0') buf.pop_back();
     return ParseSpaceSyncConfigJson(buf, out, preferred_tracker_serial);
 #else
-    (void)out;
     (void)preferred_tracker_serial;
     return false;
 #endif
 }
 
-void DiscoverSteamLighthouseRoles(std::string& head_tracker,
+bool DiscoverSpaceCalibratorMount(MountCalibration& out, const std::string& preferred_tracker_serial,
+                                  bool* out_uncalibrated_seen) {
+    out = MountCalibration{};
+    if (out_uncalibrated_seen) *out_uncalibrated_seen = false;
+#ifdef _WIN32
+    std::string buf;
+    if (ReadHkcuRegistryString("Software\\Classes\\Local Settings\\Software\\OpenVR-SpaceCalibrator", "Config", buf) !=
+            RegistryReadStatus::Ok ||
+        buf.empty()) {
+        return false;
+    }
+    return ParseSpaceCalibratorConfigJson(buf, out, preferred_tracker_serial, out_uncalibrated_seen);
+#else
+    (void)preferred_tracker_serial;
+    return false;
+#endif
+}
+
+bool DiscoverMountCalibration(MountCalibration& out, const std::string& preferred_tracker_serial,
+                              bool* out_transient_error) {
+    out = MountCalibration{};
+    if (out_transient_error) *out_transient_error = false;
+#ifdef _WIN32
+    std::string ss_buf;
+    const auto ss_st = ReadHkcuRegistryString("Software\\Classes\\Local Settings\\Software\\SpaceSync", "Config", ss_buf);
+    const bool ss_err = (ss_st == RegistryReadStatus::Error);
+    if (ss_st == RegistryReadStatus::Ok && !ss_buf.empty() &&
+        ParseSpaceSyncConfigJson(ss_buf, out, preferred_tracker_serial)) {
+        return true;
+    }
+
+    std::string sc_buf;
+    const auto sc_st =
+        ReadHkcuRegistryString("Software\\Classes\\Local Settings\\Software\\OpenVR-SpaceCalibrator", "Config", sc_buf);
+    const bool sc_err = (sc_st == RegistryReadStatus::Error);
+    if (out_transient_error) *out_transient_error = (ss_err || sc_err);
+    bool spacecal_uncal = false;
+    if (sc_st == RegistryReadStatus::Ok && !sc_buf.empty() &&
+        ParseSpaceCalibratorConfigJson(sc_buf, out, preferred_tracker_serial, &spacecal_uncal)) {
+        return true;
+    }
+    out = MountCalibration{};
+    out.spacecal_uncalibrated_detected = spacecal_uncal;
+    return false;
+#else
+    (void)preferred_tracker_serial;
+    return false;
+#endif
+}
+
+bool DiscoverSteamLighthouseRoles(std::string& head_tracker,
                                   std::vector<std::string>& controllers,
                                   std::vector<std::string>& trackers,
                                   std::string& left_controller, std::string& right_controller,
@@ -614,25 +1003,30 @@ void DiscoverSteamLighthouseRoles(std::string& head_tracker,
     if (!extra_steam_config_dir.empty()) {
         candidates.push_back(fs::path(extra_steam_config_dir) / "lighthouse");
     }
-    DWORD type = 0, cb = 0;
-    if (RegGetValueA(HKEY_CURRENT_USER, "Software\\Valve\\Steam", "SteamPath",
-                     RRF_RT_REG_SZ, &type, nullptr, &cb) == ERROR_SUCCESS && cb > 1) {
-        std::string steam_path(cb, '\0');
-        if (RegGetValueA(HKEY_CURRENT_USER, "Software\\Valve\\Steam", "SteamPath",
-                         RRF_RT_REG_SZ, &type, steam_path.data(), &cb) == ERROR_SUCCESS) {
-            while (!steam_path.empty() && steam_path.back() == '\0') steam_path.pop_back();
-            if (!steam_path.empty()) {
-                candidates.push_back(fs::path(steam_path) / "config" / "lighthouse");
-            }
-        }
+    std::string steam_path;
+    if (ReadHkcuRegistryString("Software\\Valve\\Steam", "SteamPath", steam_path) == RegistryReadStatus::Ok &&
+        !steam_path.empty()) {
+        candidates.push_back(fs::path(steam_path) / "config" / "lighthouse");
     }
     candidates.push_back(R"(C:\Program Files (x86)\Steam\config\lighthouse)");
     candidates.push_back(R"(C:\Program Files\Steam\config\lighthouse)");
+    bool scanned_any = false;
     for (const auto& dir : candidates) {
         std::error_code ec;
-        if (!fs::is_directory(dir, ec)) continue;
-        for (const auto& ent : fs::directory_iterator(dir, ec)) {
-            if (ec) break;
+        if (!fs::is_directory(dir, ec) || ec) continue;
+        fs::directory_iterator it(dir, ec);
+        if (ec) continue;
+        std::vector<std::string> dir_controllers;
+        std::vector<std::string> dir_trackers;
+        std::string dir_left;
+        std::string dir_right;
+        bool dir_ok = true;
+        for (; it != fs::directory_iterator(); it.increment(ec)) {
+            if (ec) {
+                dir_ok = false;
+                break;
+            }
+            const auto& ent = *it;
             std::error_code dir_ec;
             if (!ent.is_directory(dir_ec) || dir_ec) continue;
             std::string folder = ToUpperAscii(ent.path().filename().string());
@@ -644,21 +1038,32 @@ void DiscoverSteamLighthouseRoles(std::string& head_tracker,
                 std::string serial = j.value("device_serial_number", folder);
                 std::string cls = j.value("device_class", "");
                 if (cls == "controller") {
-                    AddUnique(controllers, serial);
+                    AddUnique(dir_controllers, serial);
                     const auto role = j.value("tracked_controller_role", "");
-                    if (role == "left_hand") left_controller = serial;
-                    if (role == "right_hand") right_controller = serial;
+                    if (role == "left_hand") dir_left = serial;
+                    if (role == "right_hand") dir_right = serial;
                 } else if (cls == "generic_tracker") {
                     if (serial != head_tracker) {
-                        AddUnique(trackers, serial);
+                        AddUnique(dir_trackers, serial);
                     }
                 }
             } catch (...) {}
         }
-        if (!controllers.empty() || !trackers.empty()) break;
+        if (ec || !dir_ok) continue;
+        scanned_any = true;
+        if (!dir_controllers.empty() || !dir_trackers.empty()) {
+            controllers = std::move(dir_controllers);
+            trackers = std::move(dir_trackers);
+            left_controller = std::move(dir_left);
+            right_controller = std::move(dir_right);
+            return true;
+        }
     }
+    return scanned_any;
 #else
     (void)head_tracker;
+    (void)extra_steam_config_dir;
+    return false;
 #endif
 }
 
@@ -673,7 +1078,7 @@ BridgeConfig BuildAutoDiscoveredConfigImpl(bool enrich_channels) {
             EnrichBaseStationChannels(cfg.base_stations, db_stations);
         }
     }
-    DiscoverSpaceSyncMount(cfg.mount);
+    DiscoverMountCalibration(cfg.mount);
     cfg.head_tracker_serial = cfg.mount.head_tracker_serial;
 
     std::vector<std::string> controllers;
@@ -744,20 +1149,23 @@ bool LoadBridgeConfigFromJson(const std::string& json_text, BridgeConfig& out, s
         const std::string auto_left = candidate.left_controller_serial;
         const std::string auto_right = candidate.right_controller_serial;
         const bool explicit_keep_on = j.contains("keep_on_serials") && j["keep_on_serials"].is_array() && !j["keep_on_serials"].empty();
+        candidate.keep_on_explicit = explicit_keep_on;
         if (j.contains("head_tracker_serial") && j["head_tracker_serial"].is_string() && !j["head_tracker_serial"].get<std::string>().empty()) {
             const std::string chosen_head = j["head_tracker_serial"].get<std::string>();
+            candidate.head_tracker_explicit = true;
             candidate.head_tracker_serial = chosen_head;
-            if (candidate.mount.head_tracker_serial != chosen_head) {
-                // Never apply another tracker's mount transform to a different head tracker:
-                // look up a SpaceSync profile for this exact serial, or leave mount invalid until calibrated/overridden.
-                MountCalibration matched_mount;
-                if (DiscoverSpaceSyncMount(matched_mount, chosen_head) &&
-                    matched_mount.valid && matched_mount.head_tracker_serial == chosen_head) {
-                    candidate.mount = std::move(matched_mount);
-                } else {
-                    candidate.mount = MountCalibration{};
-                    candidate.mount.head_tracker_serial = chosen_head;
-                }
+            // Always re-run preferred-serial discovery for an explicitly configured head tracker so
+            // startup and SteamVR-exit refresh apply identical precedence (SpaceSync preferred -> SpaceCalibrator preferred)
+            // and never reuse another tracker's mount transform.
+            MountCalibration matched_mount;
+            if (DiscoverMountCalibration(matched_mount, chosen_head) &&
+                matched_mount.valid && matched_mount.head_tracker_serial == chosen_head) {
+                candidate.mount = std::move(matched_mount);
+            } else {
+                const bool spacecal_uncal = matched_mount.spacecal_uncalibrated_detected;
+                candidate.mount = MountCalibration{};
+                candidate.mount.head_tracker_serial = chosen_head;
+                candidate.mount.spacecal_uncalibrated_detected = spacecal_uncal;
             }
             if (!explicit_keep_on) {
                 if (!auto_head.empty() && auto_head != candidate.head_tracker_serial &&
@@ -771,7 +1179,9 @@ bool LoadBridgeConfigFromJson(const std::string& json_text, BridgeConfig& out, s
             candidate.keep_on_serials = j["keep_on_serials"].get<std::vector<std::string>>();
         }
         if (j.contains("body_tracker_serials") && j["body_tracker_serials"].is_array()) {
-            candidate.body_tracker_serials = j["body_tracker_serials"].get<std::vector<std::string>>();
+            candidate.body_trackers_explicit = true;
+            candidate.configured_body_tracker_serials = j["body_tracker_serials"].get<std::vector<std::string>>();
+            candidate.body_tracker_serials = candidate.configured_body_tracker_serials;
         }
         if (!candidate.head_tracker_serial.empty()) {
             std::erase(candidate.body_tracker_serials, candidate.head_tracker_serial);
@@ -868,11 +1278,53 @@ bool LoadBridgeConfigFromJson(const std::string& json_text, BridgeConfig& out, s
 
         if (j.contains("mount") && j["mount"].is_object()) {
             const auto& m = j["mount"];
-            if (m.value("override_spacesync", false)) {
-                candidate.mount.rel_q = Quat{m.value("rel_qw", 1.0), m.value("rel_qx", 0.0),
-                                             m.value("rel_qy", 0.0), m.value("rel_qz", 0.0)}.normalized();
-                candidate.mount.rel_t = {m.value("rel_tx", 0.0), m.value("rel_ty", 0.0), m.value("rel_tz", 0.0)};
-                candidate.mount.hmd_scale = m.value("hmd_scale", 1.0);
+            bool override_mount = false;
+            if (m.contains("override_spacesync")) {
+                if (!m["override_spacesync"].is_boolean()) {
+                    if (err) *err = "mount.override_spacesync must be a boolean";
+                    return false;
+                }
+                override_mount = m["override_spacesync"].get<bool>();
+            }
+            if (override_mount) {
+                auto read_mount_num = [&](const char* field, double default_val, double& dst) -> bool {
+                    if (!m.contains(field)) {
+                        dst = default_val;
+                        return true;
+                    }
+                    if (!GetJsonFiniteDouble(m, field, dst)) {
+                        if (err) *err = std::string("mount.") + field + " must be a finite number";
+                        return false;
+                    }
+                    return true;
+                };
+                double qw = 1.0, qx = 0.0, qy = 0.0, qz = 0.0;
+                double tx = 0.0, ty = 0.0, tz = 0.0;
+                double scale = 1.0;
+                if (!read_mount_num("rel_qw", 1.0, qw) ||
+                    !read_mount_num("rel_qx", 0.0, qx) ||
+                    !read_mount_num("rel_qy", 0.0, qy) ||
+                    !read_mount_num("rel_qz", 0.0, qz) ||
+                    !read_mount_num("rel_tx", 0.0, tx) ||
+                    !read_mount_num("rel_ty", 0.0, ty) ||
+                    !read_mount_num("rel_tz", 0.0, tz) ||
+                    !read_mount_num("hmd_scale", 1.0, scale)) {
+                    return false;
+                }
+                if (scale < 0.5 || scale > 2.0) {
+                    if (err) *err = "mount.hmd_scale must be between 0.5 and 2.0";
+                    return false;
+                }
+                Quat validated_q;
+                Vec3 validated_t;
+                if (!ValidateRigidMount(qw, qx, qy, qz, tx, ty, tz, validated_q, validated_t, err)) {
+                    return false;
+                }
+                candidate.mount.rel_q = validated_q;
+                candidate.mount.rel_t = validated_t;
+                candidate.mount.hmd_scale = scale;
+                candidate.mount.source = MountCalibrationSource::Manual;
+                candidate.mount.spacecal_uncalibrated_detected = false;
                 candidate.mount.valid = true;
             }
         }
@@ -1032,7 +1484,7 @@ bool SaveBridgeConfig(const std::string& path, const BridgeConfig& cfg, std::str
         j["right_grip_offset"] = dump_offset(cfg.right_grip_offset);
 
         j["mount"] = {
-            {"override_spacesync", false},
+            {"override_spacesync", cfg.mount.source == MountCalibrationSource::Manual},
             {"discovered_hmd_serial", cfg.mount.hmd_serial},
             {"hmd_scale", cfg.mount.hmd_scale},
             {"rel_qw", cfg.mount.rel_q.w},

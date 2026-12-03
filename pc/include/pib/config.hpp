@@ -2,6 +2,7 @@
 // Configuration model and read-only auto-discovery from:
 //   - %LOCALAPPDATA%\OVRLighthouseManager\ApplicationData\LocalSettings.json
 //   - HKCU\Software\Classes\Local Settings\Software\SpaceSync (value "Config")
+//   - HKCU\Software\Classes\Local Settings\Software\OpenVR-SpaceCalibrator (value "Config")
 //   - Steam\config\lighthouse\lhr-*\config.json
 
 #include <cstdint>
@@ -28,7 +29,18 @@ struct SteamLighthouseDbStation {
     std::string channel;
 };
 
+enum class MountCalibrationSource {
+    None = 0,
+    Manual,
+    SpaceSync,
+    SpaceCalibrator,
+};
+
+const char* MountCalibrationSourceName(MountCalibrationSource src);
+
 struct MountCalibration {
+    MountCalibrationSource source = MountCalibrationSource::None;
+    bool   spacecal_uncalibrated_detected = false;
     bool   valid = false;
     std::string head_tracker_serial;
     std::string hmd_serial;
@@ -57,6 +69,10 @@ struct BridgeConfig {
 
     // Devices & roles
     std::string head_tracker_serial;
+    bool        head_tracker_explicit = false;
+    bool        keep_on_explicit = false;
+    bool        body_trackers_explicit = false;
+    std::vector<std::string> configured_body_tracker_serials;
     std::string left_controller_serial;  // Discovered from cached Steam Lighthouse roles
     std::string right_controller_serial;
     std::vector<std::string> keep_on_serials;          // Never powered off on SteamVR exit (head tracker + controllers)
@@ -106,6 +122,13 @@ bool ParseSteamLighthouseDbStations(const std::string& json_text, std::vector<St
 bool ParseSteamLighthouseDbBaseIds(const std::string& json_text, std::vector<uint32_t>& out_ids);
 bool ParseSpaceSyncConfigJson(const std::string& json_text, MountCalibration& out,
                               const std::string& preferred_tracker_serial = {});
+bool ParseSpaceCalibratorConfigJson(const std::string& json_text, MountCalibration& out,
+                                    const std::string& preferred_tracker_serial = {},
+                                    bool* out_uncalibrated_seen = nullptr);
+bool SelectAutoMountCalibration(const std::string& spacesync_json,
+                                const std::string& spacecal_json,
+                                MountCalibration& out,
+                                const std::string& preferred_tracker_serial = {});
 
 // Pure BLE base-station name classification & ID/channel enrichment (exposed for unit tests)
 bool ClassifyBleBaseStationName(std::string_view name, BaseStationVersion& out_version, std::string& out_v1_suffix4);
@@ -127,7 +150,11 @@ bool DiscoverSteamLighthouseBaseIds(std::vector<uint32_t>& out_ids,
                                     const std::string& extra_steam_db_path = {},
                                     const std::string& extra_steam_config_dir = {});
 bool DiscoverSpaceSyncMount(MountCalibration& out, const std::string& preferred_tracker_serial = {});
-void DiscoverSteamLighthouseRoles(std::string& head_tracker,
+bool DiscoverSpaceCalibratorMount(MountCalibration& out, const std::string& preferred_tracker_serial = {},
+                                  bool* out_uncalibrated_seen = nullptr);
+bool DiscoverMountCalibration(MountCalibration& out, const std::string& preferred_tracker_serial = {},
+                              bool* out_transient_error = nullptr);
+bool DiscoverSteamLighthouseRoles(std::string& head_tracker,
                                   std::vector<std::string>& controllers,
                                   std::vector<std::string>& trackers,
                                   std::string& left_controller, std::string& right_controller,

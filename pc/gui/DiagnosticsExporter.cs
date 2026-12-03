@@ -60,7 +60,7 @@ internal sealed class DiagnosticsSanitizer
         "steamvr_running", "vrserver_running", "vrmonitor_running", "lh_active",
         "openvr_active", "observer_active", "hand_suppressed", "focus_state", "steamvr_takeover",
         "hmd_reachable", "hmd_6dof", "virtual_active", "active_mask", "phys_pico_mask", "active_source",
-        "align", "locked", "pos_err_mm", "rot_err_deg", "mount_valid", "pair_mode", "pair_dt_ms",
+        "align", "locked", "pos_err_mm", "rot_err_deg", "mount_valid", "mount_source", "mount_spacecal_uncalibrated", "pair_mode", "pair_dt_ms",
         "reject_count", "relocal_count",
         "power", "bs_state", "bs_state_code", "no_pose_sec", "bs_grace_remaining_sec", "last_reason",
         "devices", "role", "serial", "connected", "tracking", "battery_pct", "charging", "logs"
@@ -788,7 +788,7 @@ internal static class DiagnosticsExporter
         "virtual_active", "active_mask", "phys_pico_mask", "active_source"
     ];
     private static readonly string[] AllowedAlignKeys =
-        ["locked", "pos_err_mm", "rot_err_deg", "hmd_scale", "mount_valid", "pair_mode", "pair_dt_ms", "reject_count", "relocal_count"];
+        ["locked", "pos_err_mm", "rot_err_deg", "hmd_scale", "mount_valid", "mount_source", "mount_spacecal_uncalibrated", "pair_mode", "pair_dt_ms", "reject_count", "relocal_count"];
     private static readonly string[] AllowedPowerKeys =
         ["bs_state", "bs_state_code", "no_pose_sec", "no_pose_grace_sec", "bs_grace_remaining_sec", "bs_sleep_grace_sec", "last_reason"];
     private static readonly string[] AllowedStationKeys =
@@ -1077,6 +1077,39 @@ internal static class DiagnosticsExporter
         return count;
     }
 
+    private static string? NormalizeMountSource(string? source) => source?.ToLowerInvariant() switch
+    {
+        "none" => "none",
+        "manual" => "manual",
+        "spacesync" => "spacesync",
+        "spacecalibrator" => "spacecalibrator",
+        _ => null
+    };
+
+    private static JsonObject ProjectAlignObject(JsonObject src)
+    {
+        var dst = new JsonObject();
+        foreach (var k in AllowedAlignKeys)
+        {
+            if (!src.ContainsKey(k) || src[k] is not JsonValue v) continue;
+            if (string.Equals(k, "mount_source", StringComparison.OrdinalIgnoreCase))
+            {
+                if (v.TryGetValue<string>(out var rawSrc) && NormalizeMountSource(rawSrc) is { } norm)
+                    dst[k] = norm;
+            }
+            else if (string.Equals(k, "mount_spacecal_uncalibrated", StringComparison.OrdinalIgnoreCase))
+            {
+                if (v.TryGetValue<bool>(out var flag))
+                    dst[k] = flag;
+            }
+            else
+            {
+                dst[k] = v.DeepClone();
+            }
+        }
+        return dst;
+    }
+
     private static JsonObject ProjectPibStatus(JsonObject raw)
     {
         var dst = new JsonObject();
@@ -1084,7 +1117,7 @@ internal static class DiagnosticsExporter
         {
             if (raw.ContainsKey(k) && raw[k] is JsonValue v) dst[k] = v.DeepClone();
         }
-        if (raw["align"] is JsonObject alignObj) dst["align"] = ProjectObject(alignObj, AllowedAlignKeys);
+        if (raw["align"] is JsonObject alignObj) dst["align"] = ProjectAlignObject(alignObj);
         if (raw["power"] is JsonObject powerObj) dst["power"] = ProjectObject(powerObj, AllowedPowerKeys);
         if (raw["base_stations"] is JsonArray stArr)
         {
@@ -1222,18 +1255,7 @@ internal static class DiagnosticsExporter
             ["virtual_active"] = s.VirtualActive,
             ["active_mask"] = s.ActiveMask,
             ["phys_pico_mask"] = s.PhysicalMask,
-            ["align"] = new JsonObject
-            {
-                ["locked"] = s.Align.Locked,
-                ["pos_err_mm"] = s.Align.PosError,
-                ["rot_err_deg"] = s.Align.RotError,
-                ["hmd_scale"] = s.Align.HmdScale,
-                ["mount_valid"] = s.Align.MountValid,
-                ["pair_mode"] = s.Align.PairMode,
-                ["pair_dt_ms"] = s.Align.PairTime,
-                ["reject_count"] = s.Align.Rejects,
-                ["relocal_count"] = s.Align.Relocations
-            },
+            ["align"] = BuildAlignObject(s.Align),
             ["power"] = new JsonObject
             {
                 ["bs_state"] = s.Power.State,
@@ -1248,6 +1270,27 @@ internal static class DiagnosticsExporter
             ["devices"] = devices,
             ["logs"] = logs
         };
+    }
+
+    private static JsonObject BuildAlignObject(Alignment a)
+    {
+        var obj = new JsonObject
+        {
+            ["locked"] = a.Locked,
+            ["pos_err_mm"] = a.PosError,
+            ["rot_err_deg"] = a.RotError,
+            ["hmd_scale"] = a.HmdScale,
+            ["mount_valid"] = a.MountValid,
+            ["pair_mode"] = a.PairMode,
+            ["pair_dt_ms"] = a.PairTime,
+            ["reject_count"] = a.Rejects,
+            ["relocal_count"] = a.Relocations
+        };
+        if (NormalizeMountSource(a.MountSource) is { } src)
+            obj["mount_source"] = src;
+        if (a.SpaceCalUncalibrated is { } scUncal)
+            obj["mount_spacecal_uncalibrated"] = scUncal;
+        return obj;
     }
 
     private static string BuildSummary(DiagnosticsInput input, DiagnosticsSanitizer sanitizer, List<string> notes)

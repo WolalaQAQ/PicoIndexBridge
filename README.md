@@ -10,7 +10,7 @@
 
 **English** | [简体中文](README_zh.md)
 
-[Features](#features) · [Quick Start](#quick-start) · [Controls & Hot-Switching](#controls--hot-switching) · [Configuration](#configuration) · [Architecture](#architecture) · [Build from Source](#build-from-source)
+[Features](#features) · [Quick Start](#quick-start) · [Controls & Hot-Switching](#controls--hot-switching) · [Configuration](#configuration) · [Architecture](#architecture) · [Build from Source](#build-from-source) · [Acknowledgments](#acknowledgments)
 
 </div>
 
@@ -24,7 +24,7 @@ Verified on **PICO 4 Pro** (PICO OS 5.13.7, Android 10, Magisk + ReZygisk, SELin
 
 ### Native PICO OS Control (No SteamVR Needed)
 - **Direct Lighthouse decoding**: `pib_daemon.exe` embeds OpenHouse `liblh` to track the head-mounted Lighthouse tracker and both Knuckles directly over USB HID at 120 Hz.
-- **Follow-SLAM alignment**: Reads your existing `OpenVR-SpaceSync` mount calibration (`rel_q`, `rel_t`, `hmdScale`) in read-only mode and aligns Knuckles to PICO SLAM continuously.
+- **Follow-SLAM alignment**: Reads your existing `OpenVR-SpaceSync` or `OpenVR-SpaceCalibrator` (Continuous Calibration) head-tracker mount calibration in read-only mode and aligns Knuckles to PICO SLAM continuously.
 - **Articulated Knuckles visuals**: Displays articulated Valve Index controller models with live trigger, grip, thumbstick, and button animation, per-hand battery percentage, and LED indicators in XRShell, Unity HOME, and PICO Settings.
 - **Native PICO controller coexistence**: Physical PICO controllers remain available; picking up a PICO controller automatically hands control back without ghost double controllers.
 
@@ -47,7 +47,7 @@ Verified on **PICO 4 Pro** (PICO OS 5.13.7, Android 10, Magisk + ReZygisk, SELin
 ## Requirements
 
 - **Headset**: Rooted **PICO 4 Pro** running **PICO OS 5.13.7** with Magisk + Zygisk (verified with ReZygisk) and SELinux Enforcing.
-- **PC**: Windows 10/11 x64 with Bluetooth LE (for optional base-station power control), SteamVR, Valve Index Knuckles, and a head-mounted Lighthouse tracker calibrated in `OpenVR-SpaceSync`.
+- **PC**: Windows 10/11 x64 with Bluetooth LE (for optional base-station power control), SteamVR, Valve Index Knuckles, and a head-mounted Lighthouse tracker calibrated in `OpenVR-SpaceSync` or `OpenVR-SpaceCalibrator` (Continuous Calibration with relative transform saved).
 - **Desktop GUI (optional)**: [.NET 10 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/10.0) for `pib_gui.exe`. `pib_daemon.exe` and `driver_pib_observer.dll` are native binaries with no external runtime dependencies.
 - **ADB**: Android platform-tools (`adb.exe`) with USB or wireless ADB authorized on the headset.
 
@@ -115,7 +115,7 @@ After the headset reboots, launch **PicoIndexBridge** from the Start Menu (or ru
 
 ## Configuration
 
-`pib_config.json` sits next to `pib_daemon.exe` (`%LOCALAPPDATA%\PicoIndexBridge\app\pib_config.json`) and automatically merges discovered `OVRLighthouseManager` base stations, `SpaceSync` mount calibration, and Steam Lighthouse device roles when those fields are omitted.
+`pib_config.json` sits next to `pib_daemon.exe` (`%LOCALAPPDATA%\PicoIndexBridge\app\pib_config.json`) and automatically merges discovered `OVRLighthouseManager` base stations, head-tracker mount calibration, and Steam Lighthouse device roles when those fields are omitted. Head-mount resolution follows **manual `mount.override_spacesync: true` → valid `SpaceSync` mount → valid `OpenVR-SpaceCalibrator` mount** (matching `head_tracker_serial` exactly when specified) and refreshes automatically on SteamVR exit or config reload.
 
 | Key | Default | Description |
 |---|---|---|
@@ -172,7 +172,8 @@ flowchart LR
 ### Prerequisites
 - Visual Studio 2022 (MSVC x64 C++20), CMake 3.22+, Ninja
 - [vcpkg](https://github.com/microsoft/vcpkg) with `ceres[core,schur]`, `eigen3`, `hidapi`, `nlohmann-json`, `zlib` installed for `x64-windows-static-avx2` (using OpenHouse's overlay triplet)
-- Checkouts of [`YusufOzmen01/openhouse`](https://github.com/YusufOzmen01/openhouse) (`OPENHOUSE_DIR`) and [`ValveSoftware/openvr`](https://github.com/ValveSoftware/openvr) (`PIB_OPENVR_DIR`)
+- [`YusufOzmen01/openhouse`](https://github.com/YusufOzmen01/openhouse) is included as the `third_party/openhouse` Git submodule (clone with `git clone --recursive`, or run `git submodule update --init`; optional override via `OPENHOUSE_DIR`)
+- Checkout of [`ValveSoftware/openvr`](https://github.com/ValveSoftware/openvr) (`PIB_OPENVR_DIR`)
 - .NET 10 SDK (for `pib_gui.exe`)
 - JDK 17 + Android SDK (`ndk;26.1.10909125`, `cmake;3.22.1`, `platforms;android-35`, `build-tools;35.0.0`)
 
@@ -191,6 +192,16 @@ pwsh -NoProfile -File headset\build_headset.ps1
 # 4. Pack release ZIP + SHA256SUMS.txt
 pwsh -NoProfile -File tools\pack-release.ps1 -OutputPath artifacts\release
 ```
+
+## Acknowledgments
+
+PicoIndexBridge builds upon and interoperates with the work of many open-source VR and Android developers. Special thanks to:
+
+- [**OpenHouse**](https://github.com/YusufOzmen01/openhouse) by [Yusuf Ozmen](https://github.com/YusufOzmen01) — for the open-source Lighthouse 1.0/2.0 optical tracking and Valve Index controller decoding runtime (`liblh`) loaded as `lh.dll` by `pib_daemon`.
+- [**OpenVR-SpaceSync**](https://github.com/shinyflvre/OpenVR-SpaceSync) by [shinyflvre](https://github.com/shinyflvre) — for Follow-SLAM mixed-VR alignment and head-tracker mount calibration compatibility.
+- [**OpenVR-SpaceCalibrator**](https://github.com/pushrax/OpenVR-SpaceCalibrator) by [pushrax](https://github.com/pushrax), along with the Continuous Calibration forks by [bdunderscore](https://github.com/bdunderscore/OpenVR-SpaceCalibrator) and [hyblocker](https://github.com/hyblocker/OpenVR-SpaceCalibrator) — for pioneering mixed-VR playspace calibration and relative mount transform persistence.
+- [**OVR Lighthouse Manager**](https://github.com/kurotu/OVR-Lighthouse-Manager) by [kurotu](https://github.com/kurotu) — for inspiring and remaining configuration-compatible with Lighthouse BLE base-station power management.
+- [**ShadowHook**](https://github.com/bytedance/android-inline-hook) (ByteDance), [**Magisk / Zygisk**](https://github.com/topjohnwu/Magisk) ([topjohnwu](https://github.com/topjohnwu)), and [**Valve OpenVR SDK**](https://github.com/ValveSoftware/openvr) — for the Android ARM64 inline-hooking, Zygisk module, and SteamVR driver ABI foundations.
 
 ## License & Notices
 

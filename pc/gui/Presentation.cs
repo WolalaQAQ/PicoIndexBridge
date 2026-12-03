@@ -53,8 +53,14 @@ internal sealed record VisualStatus(LinkMode Mode, string Label, string ShortLab
             return new(LinkMode.Idle,
                 L10n.T("待标定", "Uncalibrated"),
                 L10n.T("待标定", "Uncalibrated"),
-                L10n.T("未检测到头戴 Tracker 标定（SpaceSync），原生桌面暂无法锁定；仍可直接进 SteamVR。",
-                       "No head-tracker mount calibration (SpaceSync) found; PICO native tracking waits for calibration, SteamVR still works."),
+                state.Align.SpaceCalUncalibrated == true
+                    ? L10n.T("检测到 SpaceCalibrator 配置，但尚未保存头戴相对标定；请关闭 Lock relative transform 并运行连续标定直至完成，退出 SteamVR 后会自动同步，当前仍可直接进 SteamVR。",
+                             "SpaceCalibrator profile found without a saved relative mount; run Continuous Calibration with 'Lock relative transform' OFF until converged, then exit SteamVR (or reload). SteamVR still works.")
+                    : (state.Align.MountSource is null && state.Align.SpaceCalUncalibrated is null
+                        ? L10n.T("未检测到头戴 Tracker 标定，原生桌面暂无法锁定；仍可直接进 SteamVR。",
+                                 "No head-tracker mount calibration found; PICO native tracking waits for calibration, SteamVR still works.")
+                        : L10n.T("未检测到头戴 Tracker 标定（SpaceSync / SpaceCalibrator），原生桌面暂无法锁定；仍可直接进 SteamVR。",
+                                 "No head-tracker mount calibration (SpaceSync / SpaceCalibrator) found; PICO native tracking waits for calibration, SteamVR still works.")),
                 Palette.Warning);
         return new(LinkMode.Idle,
             L10n.T("待机在线", "Idle"),
@@ -216,6 +222,37 @@ internal static class TextFormat
         "no_optical_tracking" => L10n.T("无光学追踪，重试唤醒", "No optical tracking (retry wake)"),
         _ => reason ?? Unknown
     };
+
+    public static string MountSourceLabel(string? source) => source?.ToLowerInvariant() switch
+    {
+        "spacesync" => "SpaceSync",
+        "spacecalibrator" => "SpaceCalibrator",
+        "manual" => L10n.T("手动", "Manual"),
+        _ => ""
+    };
+
+    public static string MountSummary(Alignment? align)
+    {
+        string state;
+        if (align?.MountValid == true)
+        {
+            var src = MountSourceLabel(align.MountSource);
+            state = string.IsNullOrEmpty(src)
+                ? L10n.T("已标定", "Calibrated")
+                : L10n.T($"已标定（{src}）", $"Calibrated ({src})");
+        }
+        else if (align?.MountValid == false)
+        {
+            state = align.SpaceCalUncalibrated == true
+                ? L10n.T("未标定（SpaceCalibrator 缺相对标定）", "Uncalibrated (SpaceCalibrator missing relative mount)")
+                : L10n.T("未标定", "Uncalibrated");
+        }
+        else
+        {
+            state = Unknown;
+        }
+        return $"{state} · {L10n.T($"尺度 {Number(align?.HmdScale, "0.0000")}", $"Scale {Number(align?.HmdScale, "0.0000")}")}";
+    }
 
     public static string Power(PowerState? power)
     {

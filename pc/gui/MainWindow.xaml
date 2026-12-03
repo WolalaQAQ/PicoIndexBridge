@@ -218,7 +218,7 @@
                             <TextBlock x:Name="HeadsetAlignTitle" Text="头显与空间对齐" Style="{StaticResource Title}"/>
                             <DockPanel Style="{StaticResource DataRow}"><TextBlock x:Name="HeadsetLabel" Text="头显地址" Style="{StaticResource Key}"/><TextBlock x:Name="Headset" Style="{StaticResource Value}" Text="—"/></DockPanel>
                             <DockPanel Style="{StaticResource DataRow}"><TextBlock x:Name="PoseLabel" Text="6DoF" Style="{StaticResource Key}"/><TextBlock x:Name="Pose" Style="{StaticResource Value}" Text="—"/></DockPanel>
-                            <DockPanel Style="{StaticResource DataRow}"><TextBlock x:Name="MountLabel" Text="SpaceSync" Style="{StaticResource Key}"/><TextBlock x:Name="Mount" Style="{StaticResource Value}" Text="—"/></DockPanel>
+                            <DockPanel Style="{StaticResource DataRow}"><TextBlock x:Name="MountLabel" Text="头戴标定" Style="{StaticResource Key}"/><TextBlock x:Name="Mount" Style="{StaticResource Value}" Text="—"/></DockPanel>
                             <DockPanel Style="{StaticResource DataRow}"><TextBlock x:Name="AlignmentLabel" Text="对齐 / 残差" Style="{StaticResource Key}"/><TextBlock x:Name="AlignmentText" Style="{StaticResource Value}" Text="—"/></DockPanel>
                             <DockPanel Style="{StaticResource DataRow}"><TextBlock x:Name="PairingLabel" Text="配对 / 延迟" Style="{StaticResource Key}"/><TextBlock x:Name="Pairing" Style="{StaticResource Value}" Text="—"/></DockPanel>
                             <DockPanel><TextBlock x:Name="RejectsLabel" Text="拒收 / 重定位" Style="{StaticResource Key}"/><TextBlock x:Name="Rejects" Style="{StaticResource Value}" Text="—"/></DockPanel>

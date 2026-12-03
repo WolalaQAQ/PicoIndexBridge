@@ -3168,6 +3168,7 @@ void TestStatusHttpLoopback() {
     if (j.is_object() && j.contains("align") && j.contains("power") && j.contains("devices") &&
         j.contains("base_stations") && j.contains("logs")) {
         check_keys(j.at("align"), {"locked", "pos_err_mm", "rot_err_deg", "hmd_scale", "mount_valid",
+                                    "mount_source", "mount_spacecal_uncalibrated",
                                     "pair_mode", "pair_dt_ms", "reject_count", "relocal_count"});
         check_keys(j.at("power"), {"bs_state", "bs_state_code", "no_pose_sec", "no_pose_grace_sec",
                                     "bs_grace_remaining_sec", "bs_sleep_grace_sec", "last_reason"});
@@ -4177,6 +4178,343 @@ void TestPowerManagerChargingAndExternalSync() {
     }
 }
 
+void TestSpaceCalibratorMountCompat() {
+    // 1. Standard mixed-VR SpaceCalibrator profile (reference = HMD/oculus, target = lighthouse tracker)
+    // Verify exact Euler XYZ (roll->X, yaw->Y, pitch->Z in radians), meters translation, inversion S^-1, and scale 1/s.
+    const double roll = 0.25, yaw = -0.70, pitch = 0.40;
+    const pib::Vec3 s_trans{0.03, 0.11, -0.04};
+    const double sc_scale = 1.02;
+    const std::string sc_std = R"([
+      {
+        "reference_tracking_system": "oculus",
+        "target_tracking_system": "lighthouse",
+        "reference_device": { "tracking_system": "oculus", "model": "Quest/PICO", "serial": "WMHD-TEST-01" },
+        "target_device": { "tracking_system": "lighthouse", "model": "VIVE Tracker 3.0 MV", "serial": "LHR-SC-HEAD-1" },
+        "scale": 1.02,
+        "relative_pos_calibrated": true,
+        "lock_relative_position": true,
+        "relative_transform": {
+          "x": 0.03, "y": 0.11, "z": -0.04,
+          "roll": 0.25, "yaw": -0.70, "pitch": 0.40
+        }
+      }
+    ])";
+
+    pib::MountCalibration cal;
+    bool uncal = true;
+    EXPECT_TRUE(pib::ParseSpaceCalibratorConfigJson(sc_std, cal, {}, &uncal));
+    EXPECT_TRUE(cal.valid && !uncal && !cal.spacecal_uncalibrated_detected);
+    EXPECT_TRUE(cal.source == pib::MountCalibrationSource::SpaceCalibrator);
+    EXPECT_TRUE(std::string(pib::MountCalibrationSourceName(cal.source)) == "spacecalibrator");
+    EXPECT_TRUE(cal.head_tracker_serial == "LHR-SC-HEAD-1" && cal.hmd_serial == "WMHD-TEST-01");
+    EXPECT_NEAR(cal.hmd_scale, 1.0 / sc_scale, 1e-9);
+
+    // End-to-end SE(3) + non-unit scale check:
+    // In SpaceCalibrator, target (lighthouse) displacement scales by sc_scale into reference (SLAM):
+    //   delta_p_slam = R(C) * (sc_scale * delta_p_lh) = R(C) * delta_p_lh / hmd_scale, where hmd_scale = 1 / sc_scale.
+    {
+        const pib::Quat q_s = (pib::Quat::FromAxisAngle({1.0, 0.0, 0.0}, roll) *
+                               pib::Quat::FromAxisAngle({0.0, 1.0, 0.0}, yaw) *
+                               pib::Quat::FromAxisAngle({0.0, 0.0, 1.0}, pitch)).normalized();
+        const pib::Pose3 S{q_s, s_trans};
+        const pib::Pose3 C{pib::Quat::FromEulerDegYXZ(42.0, -7.0, 5.0), {0.35, -0.18, 0.92}};
+        const pib::Pose3 R_hmd_slam{pib::Quat::FromEulerDegYXZ(-15.0, 12.0, -3.0), {0.10, 1.62, -0.25}};
+        const pib::Pose3 T_tracker_lh = C.inverse() * R_hmd_slam * S;
+
+        // Rigid unit-scale check
+        pib::MountCalibration rigid_cal = cal;
+        rigid_cal.hmd_scale = 1.0;
+        pib::FollowSlamAligner rigid_aligner(rigid_cal);
+        EXPECT_TRUE(rigid_aligner.Update(T_tracker_lh, true, 0.0, R_hmd_slam, true, 0.011));
+        const pib::Pose3 knu_lh{pib::Quat::FromEulerDegYXZ(20.0, -30.0, 10.0), {-0.22, 1.10, 0.45}};
+        const pib::Pose3 knu_expected = C * knu_lh;
+        const pib::Pose3 knu_actual = rigid_aligner.TransformPose(knu_lh, {});
+        EXPECT_NEAR((knu_actual.p - knu_expected.p).norm(), 0.0, 1e-9);
+        EXPECT_NEAR(pib::Quat::AngleRad(knu_actual.q, knu_expected.q), 0.0, 1e-9);
+
+        // Non-unit scale absolute position check (sensitive to BOTH mount offset and scale direction):
+        // p_hmd_lh = (T_tracker_lh * S^-1).p; absolute SLAM pos = R_hmd_slam.p + R(C) * (knu_lh.p - p_hmd_lh) * sc_scale
+        pib::FollowSlamAligner scaled_aligner(cal);
+        EXPECT_TRUE(scaled_aligner.Update(T_tracker_lh, true, 0.0, R_hmd_slam, true, 0.011));
+        const pib::Vec3 p_hmd_lh = (T_tracker_lh * S.inverse()).p;
+        const pib::Vec3 expected_scaled_p = R_hmd_slam.p + C.q.rotate(knu_lh.p - p_hmd_lh) * sc_scale;
+        const pib::Pose3 slam_a = scaled_aligner.TransformPose(knu_lh, {});
+        EXPECT_NEAR((slam_a.p - expected_scaled_p).norm(), 0.0, 1e-9);
+        EXPECT_NEAR(pib::Quat::AngleRad(slam_a.q, (C.q * knu_lh.q).normalized()), 0.0, 1e-9);
+    }
+
+    // 2. Inverted SpaceCalibrator direction (reference = lighthouse head tracker, target = oculus HMD)
+    const std::string sc_inv = R"([
+      {
+        "reference_device": { "tracking_system": "lighthouse", "model": "Tundra Tracker", "serial": "LHR-SC-INV" },
+        "target_device": { "tracking_system": "oculus", "model": "HMD", "serial": "HMD-INV" },
+        "scale": 1.03,
+        "relative_pos_calibrated": true,
+        "relative_transform": {
+          "x": -0.02, "y": -0.09, "z": 0.05,
+          "roll": -0.15, "yaw": 0.50, "pitch": -0.20
+        }
+      }
+    ])";
+    pib::MountCalibration inv_cal;
+    EXPECT_TRUE(pib::ParseSpaceCalibratorConfigJson(sc_inv, inv_cal));
+    EXPECT_TRUE(inv_cal.valid && inv_cal.source == pib::MountCalibrationSource::SpaceCalibrator);
+    EXPECT_TRUE(inv_cal.head_tracker_serial == "LHR-SC-INV" && inv_cal.hmd_serial == "HMD-INV");
+    EXPECT_NEAR(inv_cal.hmd_scale, 1.03, 1e-9);
+    {
+        const pib::Quat q_s = (pib::Quat::FromAxisAngle({1.0, 0.0, 0.0}, -0.15) *
+                               pib::Quat::FromAxisAngle({0.0, 1.0, 0.0}, 0.50) *
+                               pib::Quat::FromAxisAngle({0.0, 0.0, 1.0}, -0.20)).normalized();
+        const pib::Pose3 S{q_s, {-0.02, -0.09, 0.05}};
+        const pib::Pose3 C_lh_to_slam{pib::Quat::FromEulerDegYXZ(-25.0, 4.0, -2.0), {-0.4, 0.2, 0.6}};
+        const pib::Pose3 T_tracker_lh{pib::Quat::FromEulerDegYXZ(10.0, 8.0, 1.0), {0.15, 1.70, -0.10}};
+        // Inverted: R = T_tracker_lh, T = R_hmd_slam, T_hmd_lh = T_tracker_lh * S
+        const pib::Pose3 R_hmd_slam = C_lh_to_slam * (T_tracker_lh * S);
+        const pib::Pose3 knu_lh{pib::Quat::FromEulerDegYXZ(-12.0, 18.0, 7.0), {0.30, 1.25, -0.35}};
+
+        pib::MountCalibration rigid_inv = inv_cal;
+        rigid_inv.hmd_scale = 1.0;
+        pib::FollowSlamAligner aligner(rigid_inv);
+        EXPECT_TRUE(aligner.Update(T_tracker_lh, true, 0.0, R_hmd_slam, true, 0.011));
+        const pib::Pose3 knu_expected = C_lh_to_slam * knu_lh;
+        const pib::Pose3 knu_actual = aligner.TransformPose(knu_lh, {});
+        EXPECT_NEAR((knu_actual.p - knu_expected.p).norm(), 0.0, 1e-9);
+        EXPECT_NEAR(pib::Quat::AngleRad(knu_actual.q, knu_expected.q), 0.0, 1e-9);
+
+        // Non-unit scale absolute position check in inverted direction (hmd_scale = 1.03)
+        pib::FollowSlamAligner scaled_inv(inv_cal);
+        EXPECT_TRUE(scaled_inv.Update(T_tracker_lh, true, 0.0, R_hmd_slam, true, 0.011));
+        const pib::Vec3 p_hmd_lh = (T_tracker_lh * S).p;
+        const pib::Vec3 expected_inv_p = R_hmd_slam.p + C_lh_to_slam.q.rotate(knu_lh.p - p_hmd_lh) / 1.03;
+        const pib::Pose3 inv_actual = scaled_inv.TransformPose(knu_lh, {});
+        EXPECT_NEAR((inv_actual.p - expected_inv_p).norm(), 0.0, 1e-9);
+    }
+
+    // 3. Uncalibrated SpaceCalibrator profile (explicit relative_pos_calibrated = false on valid HMD+tracker pair)
+    // must NOT become valid, must NOT leak head_tracker_serial, and must set spacecal_uncalibrated_detected = true.
+    const std::string sc_uncal = R"([
+      {
+        "reference_tracking_system": "oculus",
+        "target_tracking_system": "lighthouse",
+        "reference_device": { "tracking_system": "oculus", "model": "PICO 4 Pro", "serial": "WMHD-1" },
+        "target_device": { "tracking_system": "lighthouse", "model": "VIVE Tracker 3.0 MV", "serial": "LHR-UNCAL" },
+        "relative_pos_calibrated": false,
+        "relative_transform": { "x": 0, "y": 0, "z": 0, "roll": 0, "yaw": 0, "pitch": 0 }
+      }
+    ])";
+    pib::MountCalibration bad_cal;
+    uncal = false;
+    EXPECT_TRUE(!pib::ParseSpaceCalibratorConfigJson(sc_uncal, bad_cal, {}, &uncal));
+    EXPECT_TRUE(!bad_cal.valid && bad_cal.head_tracker_serial.empty() && uncal && bad_cal.spacecal_uncalibrated_detected);
+
+    // Preferred serial mismatch on uncalibrated profile must NOT trigger false uncalibrated warning
+    uncal = false;
+    EXPECT_TRUE(!pib::ParseSpaceCalibratorConfigJson(sc_uncal, bad_cal, "LHR-OTHER", &uncal));
+    EXPECT_TRUE(!bad_cal.valid && !uncal && !bad_cal.spacecal_uncalibrated_detected);
+
+    // 4. Reject same-system, missing transform fields, and >2 m absurd translation
+    const std::string sc_same_sys = R"([{
+      "reference_device": { "tracking_system": "lighthouse", "serial": "LHR-A" },
+      "target_device": { "tracking_system": "lighthouse", "serial": "LHR-B" },
+      "relative_pos_calibrated": true,
+      "relative_transform": { "x": 0.01, "y": 0.02, "z": 0.03, "roll": 0, "yaw": 0, "pitch": 0 }
+    }])";
+    EXPECT_TRUE(!pib::ParseSpaceCalibratorConfigJson(sc_same_sys, bad_cal, {}, &uncal) && !uncal);
+
+    const std::string sc_huge_t = R"([{
+      "reference_device": { "tracking_system": "oculus", "serial": "HMD" },
+      "target_device": { "tracking_system": "lighthouse", "serial": "LHR-HUGE" },
+      "relative_pos_calibrated": true,
+      "relative_transform": { "x": 5.0, "y": 0.0, "z": 0.0, "roll": 0, "yaw": 0, "pitch": 0 }
+    }])";
+    EXPECT_TRUE(!pib::ParseSpaceCalibratorConfigJson(sc_huge_t, bad_cal));
+
+    // 5. Auto-selection priority: SpaceSync > SpaceCalibrator; per-tracker fallback works across tools
+    const std::string ss_a = R"([{
+      "tracker_serial": "LHR-SS-A", "hmd_serial": "HMD-A", "validProfile": true,
+      "hmdScale": 1.01, "rel_qw": 1, "rel_qx": 0, "rel_qy": 0, "rel_qz": 0,
+      "rel_tx": 0.01, "rel_ty": -0.08, "rel_tz": 0.02
+    }])";
+    pib::MountCalibration selected;
+    EXPECT_TRUE(pib::SelectAutoMountCalibration(ss_a, sc_std, selected));
+    EXPECT_TRUE(selected.valid && selected.source == pib::MountCalibrationSource::SpaceSync &&
+                selected.head_tracker_serial == "LHR-SS-A");
+    // Explicit preferred tracker present only in SpaceCalibrator falls back cleanly to SpaceCalibrator
+    EXPECT_TRUE(pib::SelectAutoMountCalibration(ss_a, sc_std, selected, "LHR-SC-HEAD-1"));
+    EXPECT_TRUE(selected.valid && selected.source == pib::MountCalibrationSource::SpaceCalibrator &&
+                selected.head_tracker_serial == "LHR-SC-HEAD-1");
+    // SpaceSync absent + SpaceCalibrator uncalibrated surfaces diagnostic flag
+    EXPECT_TRUE(!pib::SelectAutoMountCalibration("", sc_uncal, selected));
+    EXPECT_TRUE(!selected.valid && selected.spacecal_uncalibrated_detected);
+    // SpaceSync absent + SpaceCalibrator valid selects SpaceCalibrator
+    EXPECT_TRUE(pib::SelectAutoMountCalibration("", sc_std, selected));
+    EXPECT_TRUE(selected.valid && selected.source == pib::MountCalibrationSource::SpaceCalibrator);
+
+    // 6. SpaceSync profile without saved rel_q*/rel_t* must NOT mask a valid SpaceCalibrator profile!
+    const std::string ss_missing_rel = R"([{
+      "tracker_serial": "LHR-SC-HEAD-1", "hmd_serial": "HMD-A", "validProfile": true, "hmdScale": 1.01
+    }])";
+    EXPECT_TRUE(!pib::ParseSpaceSyncConfigJson(ss_missing_rel, bad_cal));
+    EXPECT_TRUE(pib::SelectAutoMountCalibration(ss_missing_rel, sc_std, selected));
+    EXPECT_TRUE(selected.valid && selected.source == pib::MountCalibrationSource::SpaceCalibrator &&
+                selected.head_tracker_serial == "LHR-SC-HEAD-1");
+
+    // 7. SpaceSync active element [0] rule + legacy absent validProfile + malformed entry skip + invalid scale rejection:
+    // Auto mode follows upstream SpaceSync element [0] only so an inactive [1] never masks SpaceCalibrator!
+    const std::string ss_inactive_zero_with_second = R"([
+      {"tracker_serial": "LHR-BAD", "validProfile": "not-a-bool", "rel_qw": 1, "rel_qx": 0, "rel_qy": 0, "rel_qz": 0, "rel_tx": 0, "rel_ty": 0, "rel_tz": 0},
+      {"tracker_serial": "LHR-LEGACY", "hmd_serial": "HMD-L", "rel_qw": 1, "rel_qx": 0, "rel_qy": 0, "rel_qz": 0, "rel_tx": 0.01, "rel_ty": -0.05, "rel_tz": 0.02}
+    ])";
+    EXPECT_TRUE(!pib::ParseSpaceSyncConfigJson(ss_inactive_zero_with_second, bad_cal));
+    EXPECT_TRUE(pib::SelectAutoMountCalibration(ss_inactive_zero_with_second, sc_std, selected));
+    EXPECT_TRUE(selected.valid && selected.source == pib::MountCalibrationSource::SpaceCalibrator);
+    // Explicit preferred serial still skips malformed [0] and finds legacy [1]
+    EXPECT_TRUE(pib::ParseSpaceSyncConfigJson(ss_inactive_zero_with_second, selected, "LHR-LEGACY"));
+    EXPECT_TRUE(selected.valid && selected.head_tracker_serial == "LHR-LEGACY");
+    // Legacy single profile / active [0] without validProfile succeeds
+    const std::string ss_legacy_zero = R"([
+      {"tracker_serial": "LHR-LEGACY-0", "hmd_serial": "HMD-L", "rel_qw": 1, "rel_qx": 0, "rel_qy": 0, "rel_qz": 0, "rel_tx": 0.01, "rel_ty": -0.05, "rel_tz": 0.02}
+    ])";
+    EXPECT_TRUE(pib::ParseSpaceSyncConfigJson(ss_legacy_zero, selected) && selected.head_tracker_serial == "LHR-LEGACY-0");
+    // Out-of-range hmdScale in SpaceSync must be rejected (never silently coerced to 1.0)
+    const std::string ss_bad_scale = R"([
+      {"tracker_serial": "LHR-SC", "hmd_serial": "HMD-L", "validProfile": true, "hmdScale": 2.5,
+       "rel_qw": 1, "rel_qx": 0, "rel_qy": 0, "rel_qz": 0, "rel_tx": 0.01, "rel_ty": -0.05, "rel_tz": 0.02}
+    ])";
+    EXPECT_TRUE(!pib::ParseSpaceSyncConfigJson(ss_bad_scale, bad_cal));
+
+    // 8. SpaceCalibrator safety filters: reject controller-to-tracker, empty models in auto mode, empty HMD serial,
+    // conflicting system, unsupported scale, bdunderscore format without relative_pos_calibrated, inactive [1], and missing transform
+    const std::string sc_omitted_models = R"([{
+      "reference_device": { "tracking_system": "oculus", "serial": "HMD-OR-CTRL" },
+      "target_device": { "tracking_system": "lighthouse", "serial": "LHR-AMBIG" },
+      "relative_pos_calibrated": true,
+      "relative_transform": { "x": 0.01, "y": 0.02, "z": 0.03, "roll": 0, "yaw": 0, "pitch": 0 }
+    }])";
+    EXPECT_TRUE(!pib::ParseSpaceCalibratorConfigJson(sc_omitted_models, bad_cal, {}, &uncal) && !uncal);
+
+    const std::string sc_unknown_model = R"([{
+      "reference_device": { "tracking_system": "oculus", "model": "Unknown", "serial": "DEV-UNK" },
+      "target_device": { "tracking_system": "lighthouse", "model": "VIVE Tracker 3.0", "serial": "LHR-UNK" },
+      "relative_pos_calibrated": true,
+      "relative_transform": { "x": 0.01, "y": 0.02, "z": 0.03, "roll": 0, "yaw": 0, "pitch": 0 }
+    }])";
+    EXPECT_TRUE(!pib::ParseSpaceCalibratorConfigJson(sc_unknown_model, bad_cal, {}, &uncal) && !uncal);
+    EXPECT_TRUE(!pib::ParseSpaceCalibratorConfigJson(sc_unknown_model, bad_cal, "LHR-UNK", &uncal) && !uncal);
+
+    const std::string sc_bad_scale = R"([{
+      "reference_device": { "tracking_system": "oculus", "model": "PICO 4 Pro", "serial": "HMD-1" },
+      "target_device": { "tracking_system": "lighthouse", "model": "VIVE Tracker 3.0", "serial": "LHR-TRK" },
+      "scale": 2.1,
+      "relative_pos_calibrated": true,
+      "relative_transform": { "x": 0.01, "y": 0.02, "z": 0.03, "roll": 0, "yaw": 0, "pitch": 0 }
+    }])";
+    EXPECT_TRUE(!pib::ParseSpaceCalibratorConfigJson(sc_bad_scale, bad_cal, {}, &uncal) && !uncal);
+
+    const std::string sc_bdunderscore_legacy = R"([{
+      "reference_device": { "tracking_system": "oculus", "model": "PICO 4 Pro", "serial": "HMD-1" },
+      "target_device": { "tracking_system": "lighthouse", "model": "VIVE Tracker 3.0", "serial": "LHR-BD" },
+      "scale": 1.0
+    }])";
+    EXPECT_TRUE(!pib::ParseSpaceCalibratorConfigJson(sc_bdunderscore_legacy, bad_cal, {}, &uncal) && !uncal);
+    const std::string sc_controller_pair = R"([{
+      "reference_device": { "tracking_system": "oculus", "model": "Quest Touch Controller", "serial": "CTRL-1" },
+      "target_device": { "tracking_system": "lighthouse", "model": "VIVE Tracker 3.0", "serial": "LHR-TRK" },
+      "relative_pos_calibrated": true,
+      "relative_transform": { "x": 0.01, "y": 0.02, "z": 0.03, "roll": 0, "yaw": 0, "pitch": 0 }
+    }])";
+    EXPECT_TRUE(!pib::ParseSpaceCalibratorConfigJson(sc_controller_pair, bad_cal, {}, &uncal) && !uncal);
+
+    const std::string sc_knuckles_target = R"([{
+      "reference_device": { "tracking_system": "oculus", "model": "PICO 4 Pro", "serial": "HMD-1" },
+      "target_device": { "tracking_system": "lighthouse", "model": "Knuckles Right", "serial": "LHR-KNU" },
+      "relative_pos_calibrated": true,
+      "relative_transform": { "x": 0.01, "y": 0.02, "z": 0.03, "roll": 0, "yaw": 0, "pitch": 0 }
+    }])";
+    EXPECT_TRUE(!pib::ParseSpaceCalibratorConfigJson(sc_knuckles_target, bad_cal, {}, &uncal) && !uncal);
+
+    const std::string sc_empty_hmd_serial = R"([{
+      "reference_device": { "tracking_system": "oculus", "model": "PICO 4 Pro", "serial": "" },
+      "target_device": { "tracking_system": "lighthouse", "model": "VIVE Tracker", "serial": "LHR-TRK" },
+      "relative_pos_calibrated": true,
+      "relative_transform": { "x": 0.01, "y": 0.02, "z": 0.03, "roll": 0, "yaw": 0, "pitch": 0 }
+    }])";
+    EXPECT_TRUE(!pib::ParseSpaceCalibratorConfigJson(sc_empty_hmd_serial, bad_cal, {}, &uncal));
+
+    const std::string sc_conflict_sys = R"([{
+      "reference_tracking_system": "pico",
+      "reference_device": { "tracking_system": "oculus", "model": "HMD", "serial": "HMD-1" },
+      "target_tracking_system": "lighthouse",
+      "target_device": { "tracking_system": "lighthouse", "model": "VIVE Tracker", "serial": "LHR-TRK" },
+      "relative_pos_calibrated": true,
+      "relative_transform": { "x": 0.01, "y": 0.02, "z": 0.03, "roll": 0, "yaw": 0, "pitch": 0 }
+    }])";
+    EXPECT_TRUE(!pib::ParseSpaceCalibratorConfigJson(sc_conflict_sys, bad_cal, {}, &uncal));
+
+    const std::string sc_active_zero_only = R"([
+      {
+        "reference_device": { "tracking_system": "oculus", "model": "HMD", "serial": "HMD-1" },
+        "target_device": { "tracking_system": "lighthouse", "model": "VIVE Tracker", "serial": "LHR-INACTIVE-0" },
+        "relative_pos_calibrated": false
+      },
+      {
+        "reference_device": { "tracking_system": "oculus", "model": "HMD", "serial": "HMD-1" },
+        "target_device": { "tracking_system": "lighthouse", "model": "VIVE Tracker", "serial": "LHR-SECOND-1" },
+        "relative_pos_calibrated": true,
+        "relative_transform": { "x": 0.01, "y": 0.02, "z": 0.03, "roll": 0, "yaw": 0, "pitch": 0 }
+      }
+    ])";
+    // Default (no preferred serial) follows upstream v1.5.1 active element [0] only
+    EXPECT_TRUE(!pib::ParseSpaceCalibratorConfigJson(sc_active_zero_only, bad_cal, {}, &uncal) && uncal);
+    // Explicit preferred serial can still match element [1]
+    EXPECT_TRUE(pib::ParseSpaceCalibratorConfigJson(sc_active_zero_only, selected, "LHR-SECOND-1") &&
+                selected.head_tracker_serial == "LHR-SECOND-1");
+
+    const std::string sc_missing_transform = R"([{
+      "reference_device": { "tracking_system": "oculus", "model": "HMD", "serial": "HMD-1" },
+      "target_device": { "tracking_system": "lighthouse", "model": "VIVE Tracker", "serial": "LHR-NO-XFORM" },
+      "relative_pos_calibrated": true
+    }])";
+    EXPECT_TRUE(!pib::ParseSpaceCalibratorConfigJson(sc_missing_transform, bad_cal, {}, &uncal) && !uncal);
+
+    // 9. Manual override validation: reject zero/overflow quaternion & huge translation; accept valid identity and roundtrip
+    pib::BridgeConfig manual_cfg;
+    std::string cfg_err;
+    EXPECT_TRUE(!pib::LoadBridgeConfigFromJson(
+        R"({"mount":{"override_spacesync":true,"rel_qw":0,"rel_qx":0,"rel_qy":0,"rel_qz":0}})", manual_cfg, &cfg_err));
+    EXPECT_TRUE(!pib::LoadBridgeConfigFromJson(
+        R"({"mount":{"override_spacesync":true,"rel_qw":1e200,"rel_qx":0,"rel_qy":0,"rel_qz":0}})", manual_cfg, &cfg_err));
+    EXPECT_TRUE(!pib::LoadBridgeConfigFromJson(
+        R"({"mount":{"override_spacesync":true,"rel_tx":5.0,"rel_ty":0,"rel_tz":0}})", manual_cfg, &cfg_err));
+    EXPECT_TRUE(!pib::LoadBridgeConfigFromJson(
+        R"({"mount":{"override_spacesync":true,"hmd_scale":3.0}})", manual_cfg, &cfg_err));
+    EXPECT_TRUE(!pib::LoadBridgeConfigFromJson(
+        R"({"mount":{"override_spacesync":"yes"}})", manual_cfg, &cfg_err));
+
+    const std::string manual_json = R"({
+      "head_tracker_serial": "LHR-MANUAL",
+      "mount": {
+        "override_spacesync": true,
+        "hmd_scale": 1.015,
+        "rel_qw": 1.0, "rel_qx": 0.0, "rel_qy": 0.0, "rel_qz": 0.0,
+        "rel_tx": 0.0, "rel_ty": -0.09, "rel_tz": 0.03
+      }
+    })";
+    EXPECT_TRUE(pib::LoadBridgeConfigFromJson(manual_json, manual_cfg, &cfg_err));
+    EXPECT_TRUE(manual_cfg.head_tracker_explicit &&
+                manual_cfg.mount.valid &&
+                manual_cfg.mount.source == pib::MountCalibrationSource::Manual &&
+                !manual_cfg.mount.spacecal_uncalibrated_detected);
+    const std::string manual_tmp = (std::filesystem::temp_directory_path() / "pib_manual_mount_roundtrip.json").string();
+    EXPECT_TRUE(pib::SaveBridgeConfig(manual_tmp, manual_cfg, &cfg_err));
+    pib::BridgeConfig manual_reloaded;
+    EXPECT_TRUE(pib::LoadBridgeConfig(manual_tmp, manual_reloaded, &cfg_err));
+    EXPECT_TRUE(manual_reloaded.mount.valid && manual_reloaded.mount.source == pib::MountCalibrationSource::Manual &&
+                std::abs(manual_reloaded.mount.rel_t.y + 0.09) < 1e-6);
+    std::error_code rm_ec;
+    std::filesystem::remove(manual_tmp, rm_ec);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4196,6 +4534,7 @@ int main(int argc, char** argv) {
     TestSteamVrTakeover();
     TestCryptoAndProtocol();
     TestConfigParsersAndLiveDiscovery();
+    TestSpaceCalibratorMountCompat();
     TestFollowSlamAligner();
     TestTrackerHistoryAndTimedAlignment();
     TestBlePackets();

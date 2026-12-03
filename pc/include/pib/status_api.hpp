@@ -33,6 +33,8 @@ struct StatusSnapshot {
     unsigned active_mask = 0, phys_pico_mask = 0;
     ControllerSource active_source = ControllerSource::None;
     bool align_locked = false, mount_valid = false;
+    std::string mount_source = "none";
+    bool mount_spacecal_uncalibrated = false;
     double pos_err_mm = 0, rot_err_deg = 0, hmd_scale = 1, pair_dt_ms = 0;
     std::string_view pair_mode = "none";
     uint64_t reject_count = 0, relocal_count = 0;

@@ -281,8 +281,13 @@ void PrintDiscoveredSummary(const pib::BridgeConfig& cfg) {
     std::cout << "=== PicoIndexBridge Auto-Discovery Summary ===" << std::endl;
     std::cout << "  Head tracker : " << (cfg.head_tracker_serial.empty() ? "(none)" : cfg.head_tracker_serial) << std::endl;
     std::cout << "  Mount valid  : " << (cfg.mount.valid ? "yes" : "no")
-              << " (hmdScale=" << cfg.mount.hmd_scale << ", rel_t=["
-              << cfg.mount.rel_t.x << ", " << cfg.mount.rel_t.y << ", " << cfg.mount.rel_t.z << "])" << std::endl;
+              << " (source=" << pib::MountCalibrationSourceName(cfg.mount.source)
+              << ", hmdScale=" << cfg.mount.hmd_scale << ", rel_t=["
+              << cfg.mount.rel_t.x << ", " << cfg.mount.rel_t.y << ", " << cfg.mount.rel_t.z << "])";
+    if (!cfg.mount.valid && cfg.mount.spacecal_uncalibrated_detected) {
+        std::cout << " [OpenVR-SpaceCalibrator profile found without relative_pos_calibrated=true]";
+    }
+    std::cout << std::endl;
     std::cout << "  Keep-on list : ";
     for (const auto& s : cfg.keep_on_serials) std::cout << s << " ";
     std::cout << std::endl;
@@ -846,6 +851,106 @@ int main(int argc, char** argv) {
             prev_bridge_active = prev_suppress_only = false;
             openvr_relay.Stop();
             steamvr_takeover.Reset();
+            const auto prev_head_before_exit = cfg.head_tracker_serial;
+            if (cfg.mount.source != pib::MountCalibrationSource::Manual) {
+                pib::MountCalibration refreshed{};
+                bool transient_err = false;
+                const std::string preferred = cfg.head_tracker_explicit ? cfg.head_tracker_serial : std::string{};
+                pib::DiscoverMountCalibration(refreshed, preferred, &transient_err);
+                if (transient_err && cfg.mount.valid) {
+                    log("[ALIGN]", "Skipped mount calibration refresh on SteamVR exit due to transient registry read error; keeping existing mount.");
+                } else {
+                    if (cfg.head_tracker_explicit && !refreshed.valid) {
+                        refreshed.head_tracker_serial = cfg.head_tracker_serial;
+                    }
+                    const bool mount_changed = !MountEqual(cfg.mount, refreshed) ||
+                                               cfg.mount.source != refreshed.source ||
+                                               cfg.mount.spacecal_uncalibrated_detected != refreshed.spacecal_uncalibrated_detected;
+                    if (mount_changed) {
+                        cfg.mount = refreshed;
+                        if (!cfg.head_tracker_explicit) {
+                            cfg.head_tracker_serial = cfg.mount.valid ? cfg.mount.head_tracker_serial : std::string{};
+                        }
+                        log("[ALIGN]", std::string("Refreshed mount calibration on SteamVR exit: valid=") +
+                            (cfg.mount.valid ? "1" : "0") + " source=" + pib::MountCalibrationSourceName(cfg.mount.source) +
+                            " head=" + (cfg.head_tracker_serial.empty() ? "none" : cfg.head_tracker_serial));
+                    }
+                }
+            }
+            {
+                // Refresh SteamVR-discovered controller & body-tracker roles independently of mount changes.
+                // Only replace cached roles when at least one Steam Lighthouse cache directory was scanned successfully.
+                const auto prev_left = cfg.left_controller_serial;
+                const auto prev_right = cfg.right_controller_serial;
+                const auto prev_body = cfg.body_tracker_serials;
+                const auto prev_keep = cfg.keep_on_serials;
+
+                std::vector<std::string> controllers;
+                std::vector<std::string> discovered_body;
+                std::string left_ctrl, right_ctrl;
+                const bool roles_scanned = pib::DiscoverSteamLighthouseRoles(
+                    cfg.head_tracker_serial, controllers, discovered_body,
+                    left_ctrl, right_ctrl, cfg.steam_config_dir);
+                if (roles_scanned) {
+                    cfg.left_controller_serial = left_ctrl;
+                    cfg.right_controller_serial = right_ctrl;
+
+                    if (cfg.body_trackers_explicit) {
+                        cfg.body_tracker_serials = cfg.configured_body_tracker_serials;
+                    } else {
+                        cfg.body_tracker_serials = std::move(discovered_body);
+                    }
+                    if (!cfg.head_tracker_serial.empty()) {
+                        std::erase(cfg.body_tracker_serials, cfg.head_tracker_serial);
+                    }
+                    if (!cfg.left_controller_serial.empty()) std::erase(cfg.body_tracker_serials, cfg.left_controller_serial);
+                    if (!cfg.right_controller_serial.empty()) std::erase(cfg.body_tracker_serials, cfg.right_controller_serial);
+
+                    if (!cfg.keep_on_explicit) {
+                        cfg.keep_on_serials.clear();
+                        auto add_unique = [](std::vector<std::string>& v, const std::string& s) {
+                            if (!s.empty() && std::find(v.begin(), v.end(), s) == v.end()) v.push_back(s);
+                        };
+                        add_unique(cfg.keep_on_serials, cfg.head_tracker_serial);
+                        for (const auto& c : controllers) add_unique(cfg.keep_on_serials, c);
+                        add_unique(cfg.keep_on_serials, cfg.left_controller_serial);
+                        add_unique(cfg.keep_on_serials, cfg.right_controller_serial);
+                        for (const auto& b : cfg.body_tracker_serials) {
+                            if (b != cfg.left_controller_serial && b != cfg.right_controller_serial) {
+                                std::erase(cfg.keep_on_serials, b);
+                            }
+                        }
+                    }
+                } else if (cfg.head_tracker_serial != prev_head_before_exit) {
+                    // Cache scan failed; keep last known controllers/body trackers, only reflect the new head tracker.
+                    if (cfg.body_trackers_explicit) {
+                        cfg.body_tracker_serials = cfg.configured_body_tracker_serials;
+                        if (!cfg.left_controller_serial.empty()) std::erase(cfg.body_tracker_serials, cfg.left_controller_serial);
+                        if (!cfg.right_controller_serial.empty()) std::erase(cfg.body_tracker_serials, cfg.right_controller_serial);
+                    }
+                    if (!cfg.head_tracker_serial.empty()) {
+                        std::erase(cfg.body_tracker_serials, cfg.head_tracker_serial);
+                    }
+                    if (!cfg.keep_on_explicit) {
+                        if (!prev_head_before_exit.empty() && prev_head_before_exit != cfg.head_tracker_serial &&
+                            prev_head_before_exit != cfg.left_controller_serial &&
+                            prev_head_before_exit != cfg.right_controller_serial) {
+                            std::erase(cfg.keep_on_serials, prev_head_before_exit);
+                        }
+                        if (!cfg.head_tracker_serial.empty() &&
+                            std::find(cfg.keep_on_serials.begin(), cfg.keep_on_serials.end(),
+                                      cfg.head_tracker_serial) == cfg.keep_on_serials.end()) {
+                            cfg.keep_on_serials.push_back(cfg.head_tracker_serial);
+                        }
+                    }
+                }
+                if (cfg.head_tracker_serial != prev_head_before_exit ||
+                    cfg.left_controller_serial != prev_left || cfg.right_controller_serial != prev_right ||
+                    cfg.body_tracker_serials != prev_body || cfg.keep_on_serials != prev_keep) {
+                    power.UpdateConfig(cfg);
+                    arbiter.UpdateConfig(cfg);
+                }
+            }
             reset_alignment(cfg.mount);
             tracker_origin_epoch.reset();
             left_input_state.Reset();
@@ -1218,6 +1323,8 @@ int main(int argc, char** argv) {
             s.rot_err_deg = st.last_rot_residual_deg;
             s.hmd_scale = cfg.mount.hmd_scale;
             s.mount_valid = cfg.mount.valid;
+            s.mount_source = pib::MountCalibrationSourceName(cfg.mount.source);
+            s.mount_spacecal_uncalibrated = cfg.mount.spacecal_uncalibrated_detected;
             s.pair_mode = TrackerPairName(st.pair_mode);
             s.pair_dt_ms = st.pair_skew_ms;
             s.reject_count = st.outliers_rejected;
