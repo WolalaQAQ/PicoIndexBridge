@@ -24,7 +24,7 @@ Verified on **PICO 4 Pro** (PICO OS 5.13.7, Android 10, Magisk + ReZygisk, SELin
 
 ### Native PICO OS Control (No SteamVR Needed)
 - **Direct Lighthouse decoding**: `pib_daemon.exe` embeds OpenHouse `liblh` to track the head-mounted Lighthouse tracker and both Knuckles directly over USB HID at 120 Hz.
-- **Follow-SLAM alignment**: Reads your existing `OpenVR-SpaceSync` or `OpenVR-SpaceCalibrator` (Continuous Calibration) head-tracker mount calibration in read-only mode and aligns Knuckles to PICO SLAM continuously.
+- **Follow-SLAM alignment**: Reads your existing `OpenVR-SpaceSync` (**recommended**) or `OpenVR-SpaceCalibrator` (Continuous Calibration, experimental / not yet extensively tested on hardware) head-tracker mount calibration in read-only mode and aligns Knuckles to PICO SLAM continuously.
 - **Articulated Knuckles visuals**: Displays articulated Valve Index controller models with live trigger, grip, thumbstick, and button animation, per-hand battery percentage, and LED indicators in XRShell, Unity HOME, and PICO Settings.
 - **Native PICO controller coexistence**: Physical PICO controllers remain available; picking up a PICO controller automatically hands control back without ghost double controllers.
 
@@ -47,7 +47,7 @@ Verified on **PICO 4 Pro** (PICO OS 5.13.7, Android 10, Magisk + ReZygisk, SELin
 ## Requirements
 
 - **Headset**: Rooted **PICO 4 Pro** running **PICO OS 5.13.7** with Magisk + Zygisk (verified with ReZygisk) and SELinux Enforcing.
-- **PC**: Windows 10/11 x64 with Bluetooth LE (for optional base-station power control), SteamVR, Valve Index Knuckles, and a head-mounted Lighthouse tracker calibrated in `OpenVR-SpaceSync` or `OpenVR-SpaceCalibrator` (Continuous Calibration with relative transform saved).
+- **PC**: Windows 10/11 x64 with Bluetooth LE (for optional base-station power control), SteamVR, Valve Index Knuckles, and a head-mounted Lighthouse tracker calibrated in `OpenVR-SpaceSync` (**recommended**) or `OpenVR-SpaceCalibrator` (Continuous Calibration with saved relative transform; experimental, not yet extensively tested on hardware).
 - **Desktop GUI (optional)**: [.NET 10 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/10.0) for `pib_gui.exe`. `pib_daemon.exe` and `driver_pib_observer.dll` are native binaries with no external runtime dependencies.
 - **ADB**: Android platform-tools (`adb.exe`) with USB or wireless ADB authorized on the headset.
 
@@ -116,6 +116,9 @@ After the headset reboots, launch **PicoIndexBridge** from the Start Menu (or ru
 ## Configuration
 
 `pib_config.json` sits next to `pib_daemon.exe` (`%LOCALAPPDATA%\PicoIndexBridge\app\pib_config.json`) and automatically merges discovered `OVRLighthouseManager` base stations, head-tracker mount calibration, and Steam Lighthouse device roles when those fields are omitted. Head-mount resolution follows **manual `mount.override_spacesync: true` → valid `SpaceSync` mount → valid `OpenVR-SpaceCalibrator` mount** (matching `head_tracker_serial` exactly when specified) and refreshes automatically on SteamVR exit or config reload.
+
+> [!NOTE]
+> `OpenVR-SpaceCalibrator` support has not yet been extensively tested on real hardware. **`OpenVR-SpaceSync` is recommended** for daily use.
 
 | Key | Default | Description |
 |---|---|---|

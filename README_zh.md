@@ -24,7 +24,7 @@ PicoIndexBridge 让你无需启动 SteamVR，就能用 Valve Index 指虎（Knuc
 
 ### PICO 原生系统直连（无需 SteamVR）
 - **Lighthouse 独立解码**：`pib_daemon.exe` 内嵌 OpenHouse `liblh`，在 SteamVR 关闭时直接通过 USB HID 以 120 Hz 解码指虎和头戴 Tracker 位姿与输入。
-- **Follow-SLAM 空间对齐**：只读读取本机 `OpenVR-SpaceSync` 或 `OpenVR-SpaceCalibrator`（连续标定）的头戴安装标定参数，结合头显 SLAM 实时对齐指虎空间。
+- **Follow-SLAM 空间对齐**：只读读取本机 `OpenVR-SpaceSync`（**推荐**）或 `OpenVR-SpaceCalibrator`（连续标定，实验性兼容，尚未经过充分实机测试）的头戴安装标定参数，结合头显 SLAM 实时对齐指虎空间。
 - **头显端完整指虎模型与电量显示**：在 XRShell、Unity HOME 和系统设置中显示可动 Valve Index 指虎模型（扳机、握持、摇杆、按键联动）、分侧电量百分比及 LED 状态。
 - **原装 PICO 手柄共存**：拿起实体 PICO 手柄时自动礼让，不会出现双幽灵手柄。
 
@@ -47,7 +47,7 @@ PicoIndexBridge 让你无需启动 SteamVR，就能用 Valve Index 指虎（Knuc
 ## 使用要求
 
 - **头显**：已 root 且开启 Zygisk（已验证 ReZygisk）的 **PICO 4 Pro**，系统为 **PICO OS 5.13.7**（SELinux Enforcing）。
-- **电脑**：Windows 10/11 x64，配备蓝牙（用于基站电源管理，可选）、SteamVR、Valve Index 指虎，以及已在 `OpenVR-SpaceSync` 或 `OpenVR-SpaceCalibrator`（连续标定，保存了相对安装变换）中标定好的头戴 Lighthouse Tracker。
+- **电脑**：Windows 10/11 x64，配备蓝牙（用于基站电源管理，可选）、SteamVR、Valve Index 指虎，以及已在 `OpenVR-SpaceSync`（**推荐**）或 `OpenVR-SpaceCalibrator`（连续标定并保存相对安装变换；实验性兼容，尚未经过充分实机测试）中标定好的头戴 Lighthouse Tracker。
 - **托盘 GUI（可选）**：[`pib_gui.exe`](https://dotnet.microsoft.com/download/dotnet/10.0) 需要 .NET 10 Desktop Runtime (x64)；`pib_daemon.exe` 和 `driver_pib_observer.dll` 为原生程序，无外部运行时依赖。
 - **ADB**：电脑具备可用的 `adb.exe`，并已在头显上授权 USB 或无线调试及 root 权限。
 
@@ -116,6 +116,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install-pico-index-bridge.
 ## 配置说明
 
 配置文件位于 `%LOCALAPPDATA%\PicoIndexBridge\app\pib_config.json`（与 `pib_daemon.exe` 同目录），缺省字段会自动从本机 `OVRLighthouseManager`、头戴安装标定与 Steam Lighthouse 配置读取合并。头戴标定解析优先级为 **手动 `mount.override_spacesync: true` → 有效 `SpaceSync` 标定 → 有效 `OpenVR-SpaceCalibrator` 标定**（指定 `head_tracker_serial` 时按精确序列号匹配），并在退出 SteamVR 或热重载配置时自动刷新。
+
+> [!NOTE]
+> `OpenVR-SpaceCalibrator` 兼容支持尚未经过充分实机测试，日常使用**推荐优先使用 `OpenVR-SpaceSync`**。
 
 | 配置项 | 默认值 | 说明 |
 |---|---|---|
