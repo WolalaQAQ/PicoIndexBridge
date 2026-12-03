@@ -17,7 +17,6 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
-  OPENHOUSE_COMMIT: 370c0e03ed4b0eb307c6667dd97bd0b67100adf6
   OPENVR_COMMIT: 91825305130f446f82054c1ec3d416321ace0072
   VCPKG_BASELINE: a5f736224e85b32e25a8ffc52562333180396642
 
@@ -30,10 +29,11 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - name: Check out PicoIndexBridge
+      - name: Check out PicoIndexBridge (with OpenHouse submodule)
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+          submodules: true
 
       - name: Set up .NET 10
         uses: actions/setup-dotnet@v4
@@ -54,13 +54,16 @@ jobs:
           sdkmanager "ndk;26.1.10909125" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0"
           if ($LASTEXITCODE) { throw "sdkmanager failed ($LASTEXITCODE)" }
 
-      - name: Check out pinned OpenHouse and OpenVR headers
+      - name: Verify OpenHouse submodule and check out pinned OpenVR headers
         run: |
-          $ohDir = Join-Path $env:RUNNER_TEMP 'openhouse'
-          git init $ohDir
-          git -C $ohDir remote add origin https://github.com/YusufOzmen01/openhouse.git
-          git -C $ohDir fetch --depth 1 origin $env:OPENHOUSE_COMMIT
-          git -C $ohDir checkout --detach FETCH_HEAD
+          $ohDir = Join-Path $env:GITHUB_WORKSPACE 'third_party\openhouse'
+          if (-not (Test-Path (Join-Path $ohDir 'CMakeLists.txt'))) {
+            throw "OpenHouse submodule missing at $ohDir"
+          }
+          $ohCommit = (git -C $ohDir rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -or -not $ohCommit) {
+            throw "Failed to resolve OpenHouse submodule commit"
+          }
 
           $ovrDir = Join-Path $env:RUNNER_TEMP 'openvr'
           git init $ovrDir
@@ -69,6 +72,7 @@ jobs:
           git -C $ovrDir checkout --detach FETCH_HEAD
 
           "OPENHOUSE_DIR=$ohDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "OPENHOUSE_COMMIT=$ohCommit" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "PIB_OPENVR_DIR=$ovrDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Set up pinned vcpkg

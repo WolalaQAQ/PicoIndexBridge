@@ -1,0 +1,3 @@
+[submodule "third_party/openhouse"]
+	path = third_party/openhouse
+	url = https://github.com/YusufOzmen01/openhouse.git

@@ -15,7 +15,16 @@ if(MSVC)
 endif()
 
 option(PIB_BUILD_WITH_OPENHOUSE "Embed openhouse liblh runtime in pib_daemon" ON)
-set(PIB_OPENHOUSE_DIR "$ENV{USERPROFILE}/Documents/openhouse" CACHE PATH "Path to YusufOzmen01/openhouse checkout")
+set(PIB_OPENHOUSE_DIR "" CACHE PATH "Path to YusufOzmen01/openhouse checkout (defaults to third_party/openhouse submodule)")
+if(NOT PIB_OPENHOUSE_DIR)
+    if(DEFINED ENV{PIB_OPENHOUSE_DIR} AND NOT "$ENV{PIB_OPENHOUSE_DIR}" STREQUAL "")
+        set(PIB_OPENHOUSE_DIR "$ENV{PIB_OPENHOUSE_DIR}")
+    elseif(DEFINED ENV{OPENHOUSE_DIR} AND NOT "$ENV{OPENHOUSE_DIR}" STREQUAL "")
+        set(PIB_OPENHOUSE_DIR "$ENV{OPENHOUSE_DIR}")
+    else()
+        set(PIB_OPENHOUSE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/openhouse")
+    endif()
+endif()
 
 find_package(nlohmann_json REQUIRED)
 option(PIB_BUILD_WITH_OPENVR "Enable read-only SteamVR OpenVR relay in pib_daemon" ON)
@@ -28,7 +37,13 @@ if(NOT PIB_OPENVR_DIR)
     endif()
 endif()
 
-if(PIB_BUILD_WITH_OPENHOUSE AND EXISTS "${PIB_OPENHOUSE_DIR}/CMakeLists.txt")
+if(PIB_BUILD_WITH_OPENHOUSE)
+    if(NOT EXISTS "${PIB_OPENHOUSE_DIR}/CMakeLists.txt")
+        message(FATAL_ERROR
+            "OpenHouse (liblh) not found at '${PIB_OPENHOUSE_DIR}'. "
+            "Run 'git submodule update --init third_party/openhouse', pass -DPIB_OPENHOUSE_DIR=<path>, "
+            "or set -DPIB_BUILD_WITH_OPENHOUSE=OFF for a liblh-free test build.")
+    endif()
     # Build ONLY liblh + its tracking/usb libraries (skip tests/viewer/tools/driver)
     set(LH_BUILD_USB ON CACHE BOOL "" FORCE)
     set(LH_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
@@ -78,7 +93,10 @@ if(PIB_HAS_LIBLH AND WIN32)
     add_custom_command(TARGET pib_daemon POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             $<TARGET_FILE:lh>
-            $<TARGET_FILE_DIR:pib_daemon>)
+            $<TARGET_FILE_DIR:pib_daemon>
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${PIB_OPENHOUSE_DIR}/LICENSE"
+            "$<TARGET_FILE_DIR:pib_daemon>/OPENHOUSE-LICENSE.txt")
 endif()
 
 # Host unit + loopback integration test (also compiles headset/hook/src/virtual_state.cpp!)

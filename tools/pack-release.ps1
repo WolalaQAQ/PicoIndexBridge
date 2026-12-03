@@ -40,6 +40,7 @@ $files = [ordered]@{
     'THIRD_PARTY_NOTICES.md'        = Join-Path $root 'THIRD_PARTY_NOTICES.md'
     'pc/pib_daemon.exe'             = Join-Path $PcBuildDir 'pib_daemon.exe'
     'pc/lh.dll'                     = Join-Path $PcBuildDir 'lh.dll'
+    'pc/OPENHOUSE-LICENSE.txt'      = Join-Path $PcBuildDir 'OPENHOUSE-LICENSE.txt'
     'pc/pib_gui.exe'                = Join-Path $GuiBuildDir 'pib_gui.exe'
     'pc/pib_gui.dll'                = Join-Path $GuiBuildDir 'pib_gui.dll'
     'pc/pib_gui.deps.json'          = Join-Path $GuiBuildDir 'pib_gui.deps.json'

@@ -19,7 +19,17 @@ set "NINJA_BIN=%USERPROFILE%\.cache\pico-android\sdk\cmake\3.22.1\bin\ninja.exe"
 if not exist "%CMAKE_BIN%" set "CMAKE_BIN=cmake"
 if not exist "%NINJA_BIN%" set "NINJA_BIN=ninja"
 if not defined VCPKG_ROOT set "VCPKG_ROOT=%USERPROFILE%\.cache\openhouse-vcpkg"
-if not defined OPENHOUSE_DIR set "OPENHOUSE_DIR=%USERPROFILE%\Documents\openhouse"
+if defined PIB_OPENHOUSE_DIR (
+  set "OPENHOUSE_DIR=%PIB_OPENHOUSE_DIR%"
+) else if not defined OPENHOUSE_DIR (
+  for %%I in ("%SCRIPT_DIR%..\third_party\openhouse") do set "OPENHOUSE_DIR=%%~fI"
+)
+if not exist "%OPENHOUSE_DIR%\CMakeLists.txt" (
+  echo [ERR] OpenHouse submodule/checkout not found at "%OPENHOUSE_DIR%".
+  echo       Run: git submodule update --init third_party/openhouse
+  echo       Or set PIB_OPENHOUSE_DIR / OPENHOUSE_DIR to an existing openhouse checkout.
+  exit /b 1
+)
 
 set "OPENVR_ARG="
 if defined PIB_OPENVR_DIR set "OPENVR_ARG=-DPIB_OPENVR_DIR=%PIB_OPENVR_DIR%"
