@@ -21,5 +21,6 @@ fi
 mkdir -p "$MODPATH/config"
 cp "$STATE_DIR/token.txt" "$MODPATH/config/token.txt"
 chmod 600 "$MODPATH/config/token.txt"
+chcon u:object_r:system_file:s0 "$MODPATH/config/token.txt" 2>/dev/null || true
 ui_print "- Shared auth token ready at $STATE_DIR/token.txt"
 ui_print "- Copy this 64-hex token into PC pib_config.json before live testing."

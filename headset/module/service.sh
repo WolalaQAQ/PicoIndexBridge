@@ -24,6 +24,7 @@ if [ ! -s "$MODDIR/config/token.txt" ]; then
     mkdir -p "$MODDIR/config"
     cp "$TOKEN_FILE" "$MODDIR/config/token.txt"
     chmod 600 "$MODDIR/config/token.txt"
+    chcon u:object_r:system_file:s0 "$MODDIR/config/token.txt" 2>/dev/null || true
 fi
 
 # Start root companion daemon (loopback 127.0.0.1:29756 hand-tracking lease controller).

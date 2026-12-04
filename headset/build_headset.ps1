@@ -134,6 +134,16 @@ Copy-Item "$BuildDir\xrshell\libpib_xrshell.so" "$StageDir\payload\libpib_xrshel
 Copy-Item "$BuildDir\settings\libpib_settings.so" "$StageDir\payload\libpib_settings.so"
 Copy-Item "$BuildDir\vrshell\libpib_vrshell.so" "$StageDir\payload\libpib_vrshell.so"
 Copy-Item "$BuildDir\tracking_proxy\libpib_tracking_proxy.so" "$StageDir\payload\libpib_tracking_proxy.so"
+
+# Enforce runtime memory-staging loader bounds on the four Zygisk-loaded payload DSOs.
+$MaxZygiskPayloadBytes = 16 * 1024 * 1024
+foreach ($soName in @("libpib_hook.so", "libpib_xrshell.so", "libpib_settings.so", "libpib_vrshell.so")) {
+    $soPath = Join-Path "$StageDir\payload" $soName
+    $soLen = (Get-Item -LiteralPath $soPath).Length
+    if ($soLen -le 0 -or $soLen -gt $MaxZygiskPayloadBytes) {
+        throw "Zygisk payload $soName size $soLen bytes violates loader bounds (1..$MaxZygiskPayloadBytes bytes)"
+    }
+}
 Copy-Item "$JavaBuild\pib_settings_ui.dex" "$StageDir\payload\pib_settings_ui.dex"
 Copy-Item "$BuildDir\companion\pib_companion" "$StageDir\bin\pib_companion"
 Copy-Item "$JavaBuild\tracking_control.jar" "$StageDir\bin\tracking_control.jar"
