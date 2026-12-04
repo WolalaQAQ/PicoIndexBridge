@@ -40,12 +40,12 @@ if ($steamCfg) {
         $po = $j.power.powerOffOnExit
     }
     if ($null -eq $po) {
-        Write-Host "  steamvr.vrsettings power.powerOffOnExit = <unset> (SteamVR/OpenHouse v1.0.4 default: true)"
+        Write-Host "  steamvr.vrsettings power.powerOffOnExit = <unset> (SteamVR/OpenHouse default: true)"
     } else {
         Write-Host "  steamvr.vrsettings power.powerOffOnExit = $po"
     }
     if ($null -eq $po -or $po -eq $true) {
-        Write-Host "  [NOTE] OpenHouse v1.0.4 powers off all Lighthouse devices in EnterStandby() unless power.powerOffOnExit=false or LH_NO_POWER_OFF_ON_EXIT=1."
+        Write-Host "  [NOTE] OpenHouse powers off all Lighthouse devices in EnterStandby() unless power.powerOffOnExit=false or LH_NO_POWER_OFF_ON_EXIT=1."
         Write-Host "         For seamless SteamVR -> PICO OS handoff, disable SteamVR 'Turn off controllers when SteamVR exits' (or set LH_NO_POWER_OFF_ON_EXIT=1) so pib_daemon selectively powers off only body trackers."
     }
 }

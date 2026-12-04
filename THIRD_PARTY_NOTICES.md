@@ -9,7 +9,7 @@ original license.
 ## OpenHouse (`liblh`)
 
 - Path: `third_party/openhouse/` (Git submodule)
-- Upstream: <https://github.com/YusufOzmen01/openhouse> (pinned commit `370c0e03ed4b0eb307c6667dd97bd0b67100adf6`)
+- Upstream: <https://github.com/YusufOzmen01/openhouse> (tag `v1.0.5`, pinned commit `efe5f3e186fc6444570b2415c2043b5a37878de4`)
 - License: MIT (redistributed as `OPENHOUSE-LICENSE.txt` beside `lh.dll`)
 - Usage: Built from source as `lh.dll` and linked by `pib_daemon.exe` to communicate
   with Lighthouse 1.0/2.0 optical receivers and Valve Index Knuckles when SteamVR is
