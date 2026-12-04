@@ -174,9 +174,11 @@ flowchart LR
 
 ### 构建环境
 - Visual Studio 2022（MSVC x64 C++20）、CMake 3.22+、Ninja
-- [vcpkg](https://github.com/microsoft/vcpkg)（使用 OpenHouse 的 `x64-windows-static-avx2` triplet 安装 `ceres[core,schur]`、`eigen3`、`hidapi`、`nlohmann-json`、`zlib`）
-- [`YusufOzmen01/openhouse`](https://github.com/YusufOzmen01/openhouse) 已作为 Git Submodule 引入在 `third_party/openhouse`（请使用 `git clone --recursive` 克隆或运行 `git submodule update --init`；仍支持通过环境变量 `OPENHOUSE_DIR` 覆盖）
-- [`ValveSoftware/openvr`](https://github.com/ValveSoftware/openvr)（环境变量 `PIB_OPENVR_DIR`）
+- [vcpkg](https://github.com/microsoft/vcpkg)（设置 `VCPKG_ROOT`；C++ 依赖通过 `pc/vcpkg.json` 清单模式自动按 OpenHouse 的 `x64-windows-static-avx2` triplet 安装）
+- Git Submodule（请使用 `git clone --recursive` 克隆，或运行 `git submodule update --init`）：
+  - `third_party/openhouse`（[`YusufOzmen01/openhouse`](https://github.com/YusufOzmen01/openhouse)；支持通过环境变量 `OPENHOUSE_DIR` 覆盖）
+  - `headset/third_party/shadowhook`（[`WolalaQAQ/shadowhook-static`](https://github.com/WolalaQAQ/shadowhook-static)，ByteDance ShadowHook `v2.0.1` 静态构建封装）
+- [`ValveSoftware/openvr`](https://github.com/ValveSoftware/openvr) 头文件（`v2.12.14`）— CMake 自动按固定 SHA-256 下载校验（可选通过 `PIB_OPENVR_DIR` 或 `OPENVR_ROOT` 指定本地离线目录）
 - .NET 10 SDK（构建 `pib_gui.exe`）
 - JDK 17 + Android SDK（`ndk;26.1.10909125`、`cmake;3.22.1`、`platforms;android-35`、`build-tools;35.0.0`）
 

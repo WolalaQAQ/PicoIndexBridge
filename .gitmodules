@@ -1,3 +1,6 @@
 [submodule "third_party/openhouse"]
 	path = third_party/openhouse
 	url = https://github.com/YusufOzmen01/openhouse.git
+[submodule "headset/third_party/shadowhook"]
+	path = headset/third_party/shadowhook
+	url = https://github.com/WolalaQAQ/shadowhook-static.git

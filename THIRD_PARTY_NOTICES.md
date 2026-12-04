@@ -32,10 +32,11 @@ original license.
 
 ## ShadowHook 2.0.1
 
-- Path: `headset/third_party/shadowhook-2.0.1/`
+- Path: `headset/third_party/shadowhook/` (Git submodule)
+- Packaging repo: <https://github.com/WolalaQAQ/shadowhook-static> (tag `v2.0.1-static.1`, pinned commit `b9168ca49bcf06b74fac95ee161ba44448cc9632`)
 - Upstream: <https://github.com/bytedance/android-inline-hook> (`v2.0.1`)
-- License: MIT (see `headset/third_party/shadowhook-2.0.1/LICENSE`)
-- Usage: Vendored static inline-hooking library for the Android ARM64 payloads.
+- License: MIT (see `headset/third_party/shadowhook/LICENSE`)
+- Usage: Static/object inline-hooking library for the Android ARM64 payloads.
   Includes `xdl` and `linux_syscall_support` under their original MIT/BSD licenses.
 
 ## Zygisk Module API (`zygisk.hpp`)

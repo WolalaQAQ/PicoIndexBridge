@@ -16,10 +16,6 @@ concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
-env:
-  OPENVR_COMMIT: 91825305130f446f82054c1ec3d416321ace0072
-  VCPKG_BASELINE: a5f736224e85b32e25a8ffc52562333180396642
-
 jobs:
   build:
     name: Build PC daemon, GUI, observer driver & headset modules
@@ -29,7 +25,7 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - name: Check out PicoIndexBridge (with OpenHouse submodule)
+      - name: Check out PicoIndexBridge (with submodules)
         uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -54,7 +50,7 @@ jobs:
           sdkmanager "ndk;26.1.10909125" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0"
           if ($LASTEXITCODE) { throw "sdkmanager failed ($LASTEXITCODE)" }
 
-      - name: Verify OpenHouse submodule and check out pinned OpenVR headers
+      - name: Verify submodules and read vcpkg manifest baseline
         run: |
           $ohDir = Join-Path $env:GITHUB_WORKSPACE 'third_party\openhouse'
           if (-not (Test-Path (Join-Path $ohDir 'CMakeLists.txt'))) {
@@ -65,15 +61,20 @@ jobs:
             throw "Failed to resolve OpenHouse submodule commit"
           }
 
-          $ovrDir = Join-Path $env:RUNNER_TEMP 'openvr'
-          git init $ovrDir
-          git -C $ovrDir remote add origin https://github.com/ValveSoftware/openvr.git
-          git -C $ovrDir fetch --depth 1 origin $env:OPENVR_COMMIT
-          git -C $ovrDir checkout --detach FETCH_HEAD
+          $shDir = Join-Path $env:GITHUB_WORKSPACE 'headset\third_party\shadowhook'
+          if (-not (Test-Path (Join-Path $shDir 'CMakeLists.txt'))) {
+            throw "ShadowHook submodule missing at $shDir"
+          }
+
+          $manifest = Get-Content -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'pc\vcpkg.json') -Raw | ConvertFrom-Json
+          $baseline = $manifest.'builtin-baseline'
+          if (-not $baseline) {
+            throw "Missing builtin-baseline in pc/vcpkg.json"
+          }
 
           "OPENHOUSE_DIR=$ohDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "OPENHOUSE_COMMIT=$ohCommit" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "PIB_OPENVR_DIR=$ovrDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "VCPKG_BASELINE=$baseline" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Set up pinned vcpkg
         run: |
@@ -95,24 +96,25 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}\vcpkg-cache
-          key: vcpkg-win-avx2-${{ env.VCPKG_BASELINE }}-${{ env.OPENHOUSE_COMMIT }}
+          key: vcpkg-win-avx2-${{ hashFiles('pc/vcpkg.json') }}-${{ env.OPENHOUSE_COMMIT }}
           restore-keys: |
-            vcpkg-win-avx2-${{ env.VCPKG_BASELINE }}-
+            vcpkg-win-avx2-${{ hashFiles('pc/vcpkg.json') }}-
 
-      - name: Install OpenHouse vcpkg dependencies (x64-windows-static-avx2)
+      - name: Install PC vcpkg manifest dependencies (x64-windows-static-avx2)
         run: |
           & (Join-Path $env:VCPKG_ROOT 'vcpkg.exe') install `
+            --x-manifest-root=pc `
+            --x-install-root=pc/build/vcpkg_installed `
             --triplet=x64-windows-static-avx2 `
-            --overlay-triplets="$env:OPENHOUSE_DIR\triplets" `
-            "ceres[core,schur]" eigen3 hidapi nlohmann-json zlib
-          if ($LASTEXITCODE) { throw "vcpkg install failed ($LASTEXITCODE)" }
+            --overlay-triplets="$env:OPENHOUSE_DIR\triplets"
+          if ($LASTEXITCODE) { throw "vcpkg manifest install failed ($LASTEXITCODE)" }
 
       - name: Save vcpkg binary cache
         if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}\vcpkg-cache
-          key: vcpkg-win-avx2-${{ env.VCPKG_BASELINE }}-${{ env.OPENHOUSE_COMMIT }}
+          key: vcpkg-win-avx2-${{ hashFiles('pc/vcpkg.json') }}-${{ env.OPENHOUSE_COMMIT }}
 
       - name: Build & test PC daemon, observer driver & unit tests
         run: |

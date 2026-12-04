@@ -174,9 +174,11 @@ flowchart LR
 
 ### Prerequisites
 - Visual Studio 2022 (MSVC x64 C++20), CMake 3.22+, Ninja
-- [vcpkg](https://github.com/microsoft/vcpkg) with `ceres[core,schur]`, `eigen3`, `hidapi`, `nlohmann-json`, `zlib` installed for `x64-windows-static-avx2` (using OpenHouse's overlay triplet)
-- [`YusufOzmen01/openhouse`](https://github.com/YusufOzmen01/openhouse) is included as the `third_party/openhouse` Git submodule (clone with `git clone --recursive`, or run `git submodule update --init`; optional override via `OPENHOUSE_DIR`)
-- Checkout of [`ValveSoftware/openvr`](https://github.com/ValveSoftware/openvr) (`PIB_OPENVR_DIR`)
+- [vcpkg](https://github.com/microsoft/vcpkg) (`VCPKG_ROOT`; C++ dependencies are installed automatically via `pc/vcpkg.json` manifest mode using OpenHouse's `x64-windows-static-avx2` overlay triplet)
+- Git submodules (`git clone --recursive` or `git submodule update --init`):
+  - `third_party/openhouse` ([`YusufOzmen01/openhouse`](https://github.com/YusufOzmen01/openhouse); optional override via `OPENHOUSE_DIR`)
+  - `headset/third_party/shadowhook` ([`WolalaQAQ/shadowhook-static`](https://github.com/WolalaQAQ/shadowhook-static), static packaging of ByteDance ShadowHook `v2.0.1`)
+- [`ValveSoftware/openvr`](https://github.com/ValveSoftware/openvr) headers (`v2.12.14`) — fetched and SHA-256 verified automatically by CMake (optional offline override via `PIB_OPENVR_DIR` or `OPENVR_ROOT`)
 - .NET 10 SDK (for `pib_gui.exe`)
 - JDK 17 + Android SDK (`ndk;26.1.10909125`, `cmake;3.22.1`, `platforms;android-35`, `build-tools;35.0.0`)
 

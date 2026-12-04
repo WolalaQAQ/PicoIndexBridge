@@ -1,0 +1,20 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "builtin-baseline": "a5f736224e85b32e25a8ffc52562333180396642",
+  "dependencies": [
+    {
+      "name": "ceres",
+      "default-features": false,
+      "features": [
+        "schur"
+      ]
+    },
+    "eigen3",
+    {
+      "name": "hidapi",
+      "platform": "windows"
+    },
+    "nlohmann-json",
+    "zlib"
+  ]
+}
