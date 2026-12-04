@@ -2,6 +2,20 @@
 
 **English** | [简体中文](CHANGELOG_zh.md)
 
+## [1.0.6] - 2026-12-05
+
+### Updates & Dependencies
+
+- **OpenHouse `liblh` updated to `v1.0.5`** (`third_party/openhouse` pinned to `efe5f3e186fc6444570b2415c2043b5a37878de4`):
+  - Updates the bundled standalone `lh.dll` runtime from OpenHouse `v1.0.4` to `v1.0.5`, bringing OpenHouse's tracking accuracy improvements, reduced latency and packet loss, Doorman 10-device & repeater firmware compatibility, and Valve Index Radio support when running outside SteamVR.
+  - Verified full compatibility with the OpenHouse `v1.0.5` SteamVR Lighthouse driver.
+- **Reproducible dependency & build pipeline**:
+  - Replaces the vendored ShadowHook 2.0.1 tree with the `headset/third_party/shadowhook` Git submodule (`v2.0.1-static.1`), switches PC C++ dependencies to `pc/vcpkg.json` manifest mode, and fetches pinned Valve OpenVR SDK headers automatically during CMake configuration.
+
+### Notes & Caveats
+
+- Headset native payloads (`.so` binaries and Zygisk loader) are unchanged from `v1.0.5`. Users already running `v1.0.5` on the headset only need to update the PC side with `install-pico-index-bridge.ps1 -PcOnly` (no headset reboot required).
+
 ## [1.0.5] - 2026-12-04
 
 ### Fixes & Hardening

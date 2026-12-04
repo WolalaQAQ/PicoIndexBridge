@@ -2,6 +2,20 @@
 
 [English](CHANGELOG.md) | **简体中文**
 
+## [1.0.6] - 2026-12-05
+
+### 更新与依赖升级
+
+- **OpenHouse `liblh` 升级至 `v1.0.5`**（`third_party/openhouse` 子模块锁定 `efe5f3e186fc6444570b2415c2043b5a37878de4`）：
+  - 将随包内置的独立追踪库 `lh.dll` 由 OpenHouse `v1.0.4` 升级至 `v1.0.5`，在脱离 SteamVR 直连时同步获得 OpenHouse 1.0.5 的追踪精度改进、低延迟与降丢包优化、Doorman 10 设备与中继器新固件兼容及 Valve Index 内置 Radio 支持。
+  - 已验证与 OpenHouse `v1.0.5` SteamVR 驱动完全兼容。
+- **构建与依赖可复现化**：
+  - 将内置的 ShadowHook 2.0.1 源码迁移为 `headset/third_party/shadowhook` Git 子模块（`v2.0.1-static.1`），PC 端 C++ 依赖切换为 `pc/vcpkg.json` 清单模式，并在 CMake 配置阶段自动获取锁定版本的 Valve OpenVR SDK 头文件。
+
+### 注意事项
+
+- 头显端原生载荷（各 `.so` 与 Zygisk 加载器）与 `v1.0.5` 完全一致。头显端已安装 `v1.0.5` 的用户可直接执行 `install-pico-index-bridge.ps1 -PcOnly` 仅升级 PC 端（无需重启头显）。
+
 ## [1.0.5] - 2026-12-04
 
 ### 修复与加固
