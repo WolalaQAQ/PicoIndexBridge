@@ -2,6 +2,24 @@
 
 **English** | [简体中文](CHANGELOG_zh.md)
 
+## [1.0.5] - 2026-12-04
+
+### Fixes & Hardening
+
+- **ReZygisk non-USAP ABI compatibility (memory-based Zygisk payload staging)**:
+  - Replaces cross-specialization payload FD carrying and `api->exemptFd()` in `headset/zygisk/src/module.cpp` with memory-based staging (`O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK`, regular-file & 16 MiB bounds check, exact-size EOF verification, immediate `close()`, and atomic `mkostemp(..., O_CLOEXEC)` + `fchmod(0700)` + `rename()` publication in `postAppSpecialize`).
+  - Fixes injection failures under ReZygisk (`v1.0.0` / `515-333d423` and `main`) on non-USAP launches where ReZygisk's `void api_exempt_fd(int)` ABI mismatch caused even FDs to be misclassified as `exemptFd` failures.
+- **Loader & packaging hardening**:
+  - Reads authentication tokens into a local buffer and publishes to `g_token` only after a complete, non-truncated read passes 64-hex validation; rejects oversized `bridge.conf` files instead of parsing a truncated prefix.
+  - Labels `$MODPATH/config/token.txt` with `u:object_r:system_file:s0` in `customize.sh` and `service.sh` for SELinux Enforcing readability.
+  - Fails closed on non-`ENOENT` `killswitch` lookup errors, rejects overlong supplied `app_data_dir` values without silently redirecting to user 0, preserves primary `dlerror()` across the `__loader_dlopen` fallback, guards `api_`/`env_`/`is_child_zygote`, and enforces the 16 MiB loader payload bound during `headset/build_headset.ps1` packaging.
+
+### Notes & Caveats
+
+- This update changes the headset Zygisk loader (`zygisk/arm64-v8a.so`). Users upgrading the headset module should reboot the headset once after installing.
+- PC daemon, SteamVR observer driver, and tray GUI behavior are unchanged from `v1.0.4`.
+- Verified on PICO 4 Pro / PICO OS 5.13.7 (SELinux Enforcing) with ReZygisk `v1.0.0 (515-333d423-release)`: all four target processes (`com.pico.xr.openxr_runtime`, `com.picoxr.xrshell`, `com.pvr.vrshell`, `com.picovr.settings`) stage and initialize cleanly with zero SELinux denials.
+
 ## [1.0.4] - 2026-12-04
 
 ### Features

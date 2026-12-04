@@ -2,6 +2,24 @@
 
 [English](CHANGELOG.md) | **简体中文**
 
+## [1.0.5] - 2026-12-04
+
+### 修复与加固
+
+- **ReZygisk 非 USAP 路径 ABI 兼容（Zygisk 内存暂存重构）**：
+  - 将 `headset/zygisk/src/module.cpp` 的载荷暂存由跨特化 FD 传递与 `api->exemptFd()` 重构为内存暂存（`O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK`、普通文件与 16 MiB 上限及精确长度 EOF 校验、立即关闭 FD；`postAppSpecialize` 内经 `mkostemp(..., O_CLOEXEC)` + `fchmod(0700)` + `rename()` 原子落盘并全路径释放）。
+  - 修复在 ReZygisk（`v1.0.0` / `515-333d423` 及 `main`）非 USAP 启动路径下，因 ReZygisk `void api_exempt_fd(int)` ABI 差异导致偶数 FD 被误判失败、跳过注入的问题。
+- **加载器与打包加固**：
+  - 改为先读入局部缓冲并通过完整无截断的 64 位十六进制校验后再发布认证密钥，避免读失败残留半截前缀；超长 `bridge.conf` 直接拒绝不再截断解析。
+  - 在 `customize.sh` 与 `service.sh` 中为 `$MODPATH/config/token.txt` 显式设置 `u:object_r:system_file:s0` 标签以兼容 SELinux Enforcing。
+  - `killswitch` 遇非 `ENOENT` 查询错误改为 fail-closed；传入超长 `app_data_dir` 直接拒绝不再静默回退至 user 0；`__loader_dlopen` 回退期间保留原始 `dlerror()`；补全 `api_`/`env_`/`is_child_zygote` 守卫，并在 `headset/build_headset.ps1` 打包前强制校验 4 个载荷 `.so` 均不超过 16 MiB。
+
+### 注意事项
+
+- 本次更新涉及头显端 Zygisk 加载器（`zygisk/arm64-v8a.so`），升级头显模块后需重启一次头显使其生效。
+- PC 端守护进程、SteamVR 观察驱动与托盘 GUI 功能与 `v1.0.4` 一致。
+- 已在 PICO 4 Pro / PICO OS 5.13.7（SELinux Enforcing）与 ReZygisk `v1.0.0 (515-333d423-release)` 上验证：全部 4 个目标进程（`com.pico.xr.openxr_runtime`、`com.picoxr.xrshell`、`com.pvr.vrshell`、`com.picovr.settings`）均正常内存暂存并完成初始化，零 SELinux 拒绝。
+
 ## [1.0.4] - 2026-12-04
 
 ### 新增功能

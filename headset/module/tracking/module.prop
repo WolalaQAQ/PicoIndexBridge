@@ -1,6 +1,6 @@
 id=pico_index_bridge_tracking
 name=PicoIndexBridge Tracking Overlay
-version=v1.0.4
-versionCode=104
+version=v1.0.5
+versionCode=105
 author=WolalaQAQ
 description=Magisk mounts for the PicoIndexBridge tracking proxy. Requires the matching PicoIndexBridge module; contains no Zygisk payload.
